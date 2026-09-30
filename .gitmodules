@@ -1,0 +1,3 @@
+[submodule "vendor/orin_bcap"]
+	path = vendor/orin_bcap
+	url = https://github.com/DENSORobot/orin_bcap.git
