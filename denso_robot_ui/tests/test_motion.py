@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from denso_robot_ui.robot.denso_client import DensoRobotClient
-from denso_robot_ui.robot.motion import MotionPermission, MotionRejected, MotionUncertain
+from denso_robot_ui.robot.motion import MotionRejected, MotionUncertain
 from denso_robot_ui.robot.rc7_transport import RC7Client
 
 
@@ -29,7 +29,6 @@ class MotionTests(unittest.TestCase):
         self.wire.robot_execute.side_effect = self.execute
         self.client = DensoRobotClient()
         self.client.connect("fake", 5007)
-        self.token = self.client.permission.set_enabled(True)
         self.targets = self.values["@CURRENT_ANGLE"][:6]
         self.targets[5] += 0.5
 
@@ -46,8 +45,41 @@ class MotionTests(unittest.TestCase):
         elif command != "MotionSkip":
             self.fail(f"Unexpected write: {command}")
 
+    def test_stop_robs_slave_requires_motors_off_and_confirms_reset(self):
+        with self.assertRaises(MotionRejected):
+            self.client.stop_robs_slave()
+        self.wire.task_stop.assert_not_called()
+        self.values["@SERVO_ON"] = 0
+        self.wire.task_stop.side_effect = lambda *args: self.values.update({"@STATUS": 2})
+        self.client.stop_robs_slave()
+        self.wire.task_stop.assert_called_once_with(self.client._task, 4, "")
+        status = self.client.motion_status()
+        self.assertFalse(status.motors_on)
+        self.assertFalse(status.robs_slave_running)
+        self.assertTrue(status.safety_ok)
+
+    def test_stop_robs_slave_blocks_active_motion_and_unconfirmed_stop(self):
+        self.values["@SERVO_ON"] = 0
+        self.client._motion_active = True
+        with self.assertRaises(MotionRejected):
+            self.client.stop_robs_slave()
+        self.wire.task_stop.assert_not_called()
+        self.client._motion_active = False
+        with patch("denso_robot_ui.config.ROBSLAVE_STOP_TIMEOUT_SECONDS", 0):
+            with self.assertRaises(MotionUncertain):
+                self.client.stop_robs_slave()
+
+    def test_feedback_fields_do_not_depend_on_readiness_message(self):
+        self.values["@SERVO_ON"] = 0
+        status = self.client.motion_status()
+        self.assertFalse(status.motors_on)
+        self.assertTrue(status.robs_slave_running)
+        self.assertTrue(status.safety_ok)
+        self.values["@PROTECTIVE_STOP"] = 0
+        self.assertFalse(self.client.motion_status().safety_ok)
+
     def test_single_documented_joint_move_and_speed_type(self):
-        self.client.move_joints(self.targets, 1., self.token)
+        self.client.move_joints(self.targets, 1.)
         self.wire.robot_move.assert_called_once_with(
             self.client._robot, 1,
             "@0 J(-80.00000000,-31.00000000,83.00000000,14.00000000,66.00000000,140.50000000)", "NEXT")
@@ -55,7 +87,7 @@ class MotionTests(unittest.TestCase):
         self.assertEqual(commands, ["MotionComp", "ExtSpeed"])
         self.assertEqual(self.values["@EXTSPEED"], 1.)
         with self.assertRaises(MotionRejected):
-            self.client.move_joints(self.targets, 1., self.token)
+            self.client.move_joints(self.targets, 1.)
         # Inspect actual upstream serializer: VT_ARRAY | VT_R4, not R8/VARIANT.
         c = RC7Client.__new__(RC7Client)
         c._sock = None
@@ -68,7 +100,7 @@ class MotionTests(unittest.TestCase):
                 old = self.values[key]
                 self.values[key] = value
                 with self.assertRaises(MotionRejected):
-                    self.client.move_joints(self.targets, 1., self.token)
+                    self.client.move_joints(self.targets, 1.)
                 self.values[key] = old
         self.wire.robot_execute.assert_not_called()
         self.wire.robot_move.assert_not_called()
@@ -79,7 +111,7 @@ class MotionTests(unittest.TestCase):
                 self.values["@PROTECTIVE_STOP"] = value
                 self.assertFalse(self.client.motion_status().ready)
                 with self.assertRaisesRegex(MotionRejected, "Protective Stop input is not ON"):
-                    self.client.move_joints(self.targets, 1., self.token)
+                    self.client.move_joints(self.targets, 1.)
         self.wire.robot_execute.assert_not_called()
         self.wire.robot_move.assert_not_called()
 
@@ -87,7 +119,7 @@ class MotionTests(unittest.TestCase):
         self.assertTrue(self.client.motion_status().ready)
 
     def test_protective_stop_open_during_motion_loses_readiness(self):
-        self.client.move_joints(self.targets, 1., self.token)
+        self.client.move_joints(self.targets, 1.)
         self.values["@PROTECTIVE_STOP"] = 0
         with self.assertRaisesRegex(MotionUncertain, "Protective Stop input is not ON"):
             self.client.motion_status()
@@ -101,82 +133,60 @@ class MotionTests(unittest.TestCase):
             (self.targets, 100.1), (self.targets, float("nan")),
         ):
             with self.subTest(targets=targets, speed=speed), self.assertRaises(ValueError):
-                self.client.move_joints(targets, speed, self.token)
+                self.client.move_joints(targets, speed)
         self.values["@CURRENT_ANGLE"][6] = 1.
         with self.assertRaises(MotionRejected):
-            self.client.move_joints(self.targets, 1., self.token)
+            self.client.move_joints(self.targets, 1.)
         self.wire.robot_execute.assert_not_called()
         self.wire.robot_move.assert_not_called()
 
     def test_move_over_one_degree_sends_selected_targets(self):
         self.targets[0] += 20.
         self.targets[5] = 142.
-        self.client.move_joints(self.targets, 1., self.token)
+        self.client.move_joints(self.targets, 1.)
         self.wire.robot_move.assert_called_once_with(
             self.client._robot, 1,
             "@0 J(-60.00000000,-31.00000000,83.00000000,14.00000000,66.00000000,142.00000000)", "NEXT")
 
-    def test_revoked_and_stale_permission_tokens(self):
-        self.client.permission.set_enabled(False)
-        self.client.permission.set_enabled(True)
-        with self.assertRaises(MotionRejected):
-            self.client.move_joints(self.targets, 1., self.token)
-        self.wire.robot_move.assert_not_called()
-        self.wire.robot_execute.assert_not_called()
-
-    def test_revocation_during_preflight_cancels_move(self):
-        def execute(robot, command, param=None):
-            result = self.execute(robot, command, param)
-            if command == "ExtSpeed":
-                self.client.permission.set_enabled(False)
-            return result
-        self.wire.robot_execute.side_effect = execute
-        with self.assertRaises(MotionRejected):
-            self.client.move_joints(self.targets, 1., self.token)
-        self.wire.robot_move.assert_not_called()
-
     def test_requested_speed_replaces_existing_lower_speed(self):
         self.values["@EXTSPEED"] = 0.5
-        self.client.move_joints(self.targets, 1., self.token)
+        self.client.move_joints(self.targets, 1.)
         self.assertEqual([c.args[1] for c in self.wire.robot_execute.call_args_list], ["MotionComp", "ExtSpeed"])
         self.assertEqual(self.values["@EXTSPEED"], 1.)
 
     def test_full_speed_limit_is_accepted(self):
         self.values["@EXTSPEED"] = 100.
-        self.client.move_joints(self.targets, 100., self.token)
+        self.client.move_joints(self.targets, 100.)
         self.wire.robot_move.assert_called_once()
         self.assertEqual(self.values["@EXTSPEED"], 100.)
 
     def test_speed_readback_failure_does_not_move(self):
         self.wire.robot_execute.side_effect = lambda *args: 1
         with self.assertRaisesRegex(MotionRejected, "speed verification"):
-            self.client.move_joints(self.targets, 1., self.token)
+            self.client.move_joints(self.targets, 1.)
         self.wire.robot_move.assert_not_called()
 
     def test_timeout_is_not_retried_and_disconnect_requests_stop(self):
         self.wire.robot_move.side_effect = TimeoutError("lost reply")
         with self.assertRaises(MotionUncertain):
-            self.client.move_joints(self.targets, 1., self.token)
+            self.client.move_joints(self.targets, 1.)
         self.assertEqual(self.wire.robot_move.call_count, 1)
         self.assertFalse(self.client.motion_status().ready)
         self.client.disconnect()
         self.assertIn("MotionSkip", [c.args[1] for c in self.wire.robot_execute.call_args_list])
         self.wire.close.assert_called_once()
 
-    def test_halt_works_with_permission_off_and_completion_polling(self):
-        self.client.move_joints(self.targets, 1., self.token)
+    def test_halt_and_completion_polling(self):
+        self.client.move_joints(self.targets, 1.)
         self.wire.robot_execute.side_effect = lambda robot, cmd, param=None: 0 if cmd == "MotionComp" else None
         self.assertTrue(self.client.motion_status().moving)
-        self.client.permission.set_enabled(False)
         self.client.halt()
         self.wire.robot_execute.assert_called_with(self.client._robot, "MotionSkip")
         self.wire.robot_execute.side_effect = self.execute
         self.assertTrue(self.client.motion_status().ready)
-        with self.assertRaises(MotionRejected):
-            self.client.permission.require(self.token)
 
     def test_long_running_motion_keeps_polling_until_controller_reports_complete(self):
-        self.client.move_joints(self.targets, 1., self.token)
+        self.client.move_joints(self.targets, 1.)
         self.wire.robot_execute.side_effect = lambda robot, cmd, param=None: 0 if cmd == "MotionComp" else None
         self.client._motion_started = 0.0  # Far beyond the former 15-second deadline.
         status = self.client.motion_status()

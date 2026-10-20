@@ -1,0 +1,60 @@
+{
+  "USE_MOCK_ROBOT": false,
+  "CONTROLLER_IP": "192.168.1.101",
+  "CONTROLLER_PORT": 5007,
+  "ROBOT_NAME": "Robot0",
+  "TIMEOUT_SECONDS": 10.0,
+  "ROBSLAVE_START_TIMEOUT_SECONDS": 5.0,
+  "POLL_HZ": 5,
+  "DEFAULT_SPEED_PERCENT": 50.0,
+  "MAX_MOTION_SPEED_PERCENT": 100.0,
+  "ROBOT_MODEL": "VP-6242E",
+  "JOINT_LIMITS_VERIFIED": true,
+  "JOINT_LIMITS": {
+    "J1": [
+      -160.0,
+      160.0
+    ],
+    "J2": [
+      -120.0,
+      120.0
+    ],
+    "J3": [
+      19.0,
+      160.0
+    ],
+    "J4": [
+      -160.0,
+      160.0
+    ],
+    "J5": [
+      -120.0,
+      120.0
+    ],
+    "J6": [
+      -360.0,
+      360.0
+    ]
+  },
+  "POSE_LABELS": [
+    "X",
+    "Y",
+    "Z",
+    "Rx*",
+    "Ry*",
+    "Rz*"
+  ],
+  "POSE_UNITS": [
+    "",
+    "",
+    "",
+    "",
+    "",
+    ""
+  ],
+  "JOINT_UNIT": "°",
+  "SHOW_JOINT_CENTERS": true,
+  "SHOW_TCP_AXES": true,
+  "TOOL_DOWN_AXIS": 3,
+  "ROBSLAVE_STOP_TIMEOUT_SECONDS": 5.0
+}

@@ -1,7 +1,6 @@
-"""Local motion validation and a thread-safe, revocable UI permission."""
+"""Local motion validation."""
 from dataclasses import dataclass
 import math
-from threading import Lock
 
 from .. import config
 from .models import numeric_values
@@ -20,28 +19,14 @@ class MotionStatus:
     ready: bool
     reason: str
     moving: bool = False
+    motors_on: bool | None = None
+    robs_slave_running: bool | None = None
+    safety_ok: bool | None = None
+    ready_except_motors: bool = False
 
-
-class MotionPermission:
-    def __init__(self):
-        self._lock = Lock()
-        self._generation = 0
-        self._enabled = False
-
-    def set_enabled(self, enabled):
-        with self._lock:
-            self._generation += 1
-            self._enabled = bool(enabled)
-            return self._generation
-
-    def token(self):
-        with self._lock:
-            return self._generation
-
-    def require(self, token):
-        with self._lock:
-            if not self._enabled or token != self._generation:
-                raise MotionRejected("Motion permission was disabled or replaced; request cancelled")
+    @property
+    def can_execute(self):
+        return not self.moving and (self.ready or self.ready_except_motors)
 
 
 def validate_move(targets, current, speed):

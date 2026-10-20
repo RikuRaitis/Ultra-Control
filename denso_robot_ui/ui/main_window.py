@@ -17,10 +17,9 @@ class MainWindow(QMainWindow):
     connect_requested = Signal(str, int, int)
     disconnect_requested = Signal()
     rate_requested = Signal(int)
-    motion_requested = Signal(bool)
     robs_slave_start_requested = Signal()
     motor_requested = Signal(bool)
-    move_requested = Signal(object, float, int)
+    move_requested = Signal(object, float)
     halt_requested = Signal()
     shutdown_requested = Signal()
 
@@ -30,7 +29,6 @@ class MainWindow(QMainWindow):
         self.connection_state = "Disconnected"
         self._closing = self._disconnecting = self._have_state = False
         self._initialized_targets = self._edited_targets = False
-        self.permission = client.permission
         self._move_pending = False
         self._robs_slave_start_pending = False
         self._motor_pending = False
@@ -101,7 +99,6 @@ class MainWindow(QMainWindow):
         self.start_robs_slave_button = QPushButton("Start RobSlave")
         self.motor_on_button = QPushButton("Motor ON")
         self.motor_off_button = QPushButton("Motor OFF")
-        self.motion_enabled = QCheckBox("Motion Enabled — physical movement")
         self.speed = QDoubleSpinBox()
         self.speed.setRange(0.1, config.MAX_MOTION_SPEED_PERCENT)
         self.speed.setValue(config.DEFAULT_SPEED_PERCENT)
@@ -109,7 +106,7 @@ class MainWindow(QMainWindow):
         self.move_button = QPushButton("Move Targets")
         self.halt_button = QPushButton("Stop (MotionSkip)")
         for widget in (self.start_robs_slave_button, self.motor_on_button, self.motor_off_button,
-                       self.motion_enabled, QLabel("Speed"), self.speed, self.move_button, self.halt_button):
+                       QLabel("Speed"), self.speed, self.move_button, self.halt_button):
             controls.addWidget(widget)
         motion_layout.addLayout(controls)
         motion_note = QLabel("Motor buttons use the controller's documented command and verify feedback. They cannot bypass E-stop, safety circuits, or controller mode. Software Stop is not an E-stop.")
@@ -132,7 +129,6 @@ class MainWindow(QMainWindow):
         self.connect_requested.connect(self.worker.connect_robot)
         self.disconnect_requested.connect(self.worker.disconnect_robot)
         self.rate_requested.connect(self.worker.set_poll_hz)
-        self.motion_requested.connect(self.worker.enable_motion)
         self.robs_slave_start_requested.connect(self.worker.start_robs_slave)
         self.motor_requested.connect(self.worker.set_motors)
         self.move_requested.connect(self.worker.move)
@@ -145,14 +141,12 @@ class MainWindow(QMainWindow):
         self.worker.request_finished.connect(self.move_finished)
         self.worker.robs_slave_finished.connect(self.robs_slave_start_finished)
         self.worker.motor_finished.connect(self.motor_finished)
-        self.worker.disarmed.connect(self.disarm)
         self.thread.finished.connect(self.worker.deleteLater)
         self.thread.finished.connect(self.thread_finished)
         self.thread.start()
         self.connect_button.clicked.connect(self.connect_robot)
         self.disconnect_button.clicked.connect(self.disconnect_robot)
         self.rate.valueChanged.connect(self.rate_requested.emit)
-        self.motion_enabled.toggled.connect(self.toggle_motion)
         self.start_robs_slave_button.clicked.connect(self.start_robs_slave)
         self.motor_on_button.clicked.connect(lambda: self.request_motor(True))
         self.motor_off_button.clicked.connect(lambda: self.request_motor(False))
@@ -197,9 +191,7 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def disconnect_robot(self):
-        self.permission.set_enabled(False)
         self._disconnecting = True
-        self.motion_enabled.setChecked(False)
         self.disconnect_button.setEnabled(False)
         self.clear_state()
         self.status.setText("Disconnecting…")
@@ -222,9 +214,6 @@ class MainWindow(QMainWindow):
         self.disconnect_button.setEnabled(not idle)
         self.ip.setEnabled(idle)
         self.port.setEnabled(idle)
-        if status != "Connected":
-            self.motion_enabled.setChecked(False)
-        self.motion_enabled.setEnabled(status == "Connected")
         self.start_robs_slave_button.setEnabled(status == "Connected")
         self.motor_on_button.setEnabled(status == "Connected")
         self.motor_off_button.setEnabled(status == "Connected")
@@ -236,16 +225,6 @@ class MainWindow(QMainWindow):
     def add_message(self, text):
         self.log_area.appendPlainText(f"{time.strftime('%H:%M:%S')}  {text}")
         LOG.info("%s", text)
-
-    @Slot(bool)
-    def toggle_motion(self, enabled):
-        # Revoke immediately in the GUI thread, including commands currently
-        # queued or still performing worker-side prerequisite checks.
-        self.permission.set_enabled(enabled)
-        self.motion_requested.emit(enabled)
-        if not enabled and (self._move_pending or (self._last_state and self._last_state.motion and self._last_state.motion.moving)):
-            self.halt_requested.emit()
-        self.update_move_button()
 
     def update_move_button(self):
         reasons = []
@@ -263,8 +242,6 @@ class MainWindow(QMainWindow):
             reasons.append("Waiting for motor confirmation")
         if self._move_pending:
             reasons.append("Waiting for move acknowledgement")
-        if not self.motion_enabled.isChecked():
-            reasons.append("Check Motion Enabled to allow Move Targets (motor commands turn it off)")
         message = "Move Targets disabled: " + "; ".join(reasons) if reasons else "Ready — click Move Targets to move at the selected speed limit"
         self.move_button.setEnabled(not reasons)
         self.move_button.setToolTip(message)
@@ -311,7 +288,6 @@ class MainWindow(QMainWindow):
             self.add_message(f"Motor {'ON' if enabled else 'OFF'} cancelled")
             return
         self._motor_pending = True
-        self.disarm()
         self.update_move_button()
         self.motor_requested.emit(enabled)
 
@@ -325,7 +301,7 @@ class MainWindow(QMainWindow):
         if self.move_button.isEnabled():
             self._move_pending = True
             self.update_move_button()
-            self.move_requested.emit(tuple(row.spin.value() for row in self.rows), self.speed.value(), self.permission.token())
+            self.move_requested.emit(tuple(row.spin.value() for row in self.rows), self.speed.value())
 
     @Slot()
     def move_finished(self):
@@ -333,18 +309,7 @@ class MainWindow(QMainWindow):
         self.update_move_button()
 
     @Slot()
-    def disarm(self):
-        # Do not recursively send another Stop when the worker disarms us.
-        from PySide6.QtCore import QSignalBlocker
-        with QSignalBlocker(self.motion_enabled):
-            self.motion_enabled.setChecked(False)
-        self.permission.set_enabled(False)
-        self.update_move_button()
-
-    @Slot()
     def stop_motion(self):
-        self.disarm()
-        self.motion_requested.emit(False)
         self.halt_requested.emit()
 
     @Slot()
@@ -407,7 +372,6 @@ class MainWindow(QMainWindow):
             return
         event.ignore()
         if not self._closing:
-            self.permission.set_enabled(False)
             self._closing = True
             self.centralWidget().setEnabled(False)
             self.status.setText("Closing — releasing connection…")

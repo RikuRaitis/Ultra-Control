@@ -1,30 +1,44 @@
-"""VP-6242E defaults. Physical motion also requires explicit UI permission."""
-USE_MOCK_ROBOT = False
-CONTROLLER_IP = "192.168.1.101"
-CONTROLLER_PORT = 5007
-ROBOT_NAME = "Robot0"
-# RC7 b-CAP has no fixed response-time guarantee.  A controller may need a
-# moment to release a prior diagnostic client such as RobMaster.
-TIMEOUT_SECONDS = 10.0
-ROBSLAVE_START_TIMEOUT_SECONDS = 5.0
-POLL_HZ = 5
-DEFAULT_SPEED_PERCENT = 1.0
-MAX_MOTION_SPEED_PERCENT = 100.0
+﻿"""Application settings loaded from the repository-root settings.json."""
+import json
+import os
+from pathlib import Path
+import tempfile
 
-# Manufacturer VP-6242 limits; user confirmed VP-6242E on the nameplate.
-# https://www.denso-wave.com/en/robot/product/five-six/vp.html
-# Narrow these if the installed controller has reduced limits. Never widen
-# past the manufacturer's envelope. Controller limits remain authoritative.
-ROBOT_MODEL = "VP-6242E"
-JOINT_LIMITS_VERIFIED = True
-JOINT_LIMITS = {
-    "J1": (-160.0, 160.0), "J2": (-120.0, 120.0),
-    "J3": (19.0, 160.0), "J4": (-160.0, 160.0),
-    "J5": (-120.0, 120.0), "J6": (-360.0, 360.0),
-}
+SETTINGS_PATH = Path(__file__).resolve().parents[1] / "settings.json"
 
-# The RC7 English guide p.46 duplicates Ry. Labels below are provisional;
-# units/order must be reconciled with the controller's P/J-type definition.
-POSE_LABELS = ("X", "Y", "Z", "Rx*", "Ry*", "Rz*")
-POSE_UNITS = ("", "", "", "", "", "")
-JOINT_UNIT = "°"  # VP-6242 rotary axes; RC7 J(j1,...,j8) order, Guide p.49.
+
+def load_settings():
+    """Load settings independently of the launcher's working directory."""
+    with SETTINGS_PATH.open(encoding="utf-8") as source:
+        values = json.load(source)
+    if not isinstance(values, dict):
+        raise ValueError(f"{SETTINGS_PATH} must contain a JSON object")
+    for key, value in values.items():
+        if key.isupper() and key != "SETTINGS_PATH":
+            globals()[key] = value
+
+
+def save_settings(**changes):
+    """Preserve other settings and replace the file atomically."""
+    with SETTINGS_PATH.open(encoding="utf-8") as source:
+        values = json.load(source)
+    if not isinstance(values, dict):
+        raise ValueError(f"{SETTINGS_PATH} must contain a JSON object")
+    values.update(changes)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=SETTINGS_PATH.parent,
+                prefix=".settings-", suffix=".tmp", delete=False) as target:
+            temporary = Path(target.name)
+            json.dump(values, target, indent=2, ensure_ascii=False, allow_nan=False)
+            target.write("\n")
+            target.flush()
+            os.fsync(target.fileno())
+        os.replace(temporary, SETTINGS_PATH)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+load_settings()

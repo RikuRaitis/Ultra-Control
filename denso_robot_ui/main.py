@@ -30,12 +30,15 @@ def main():
     else:
         from denso_robot_ui.robot.denso_client import DensoRobotClient
         client = DensoRobotClient()
-    logging.info("Startup: %s; Python %s; Motion Enabled defaults OFF", "MOCK" if mock else "LIVE", sys.executable)
+    logging.info("Startup: %s; Python %s", "MOCK" if mock else "LIVE", sys.executable)
     app = QApplication(sys.argv[:1])
     app.setStyle("Fusion")
     window = UltraWindow(client, mock=mock)
     window.show()
-    return app.exec()
+    try:
+        return app.exec()
+    finally:
+        window.save_settings()
 
 
 if __name__ == "__main__":

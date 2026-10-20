@@ -1,7 +1,7 @@
 """Offline joint simulation. Never imports or connects to b-CAP."""
 import time
 import logging
-from .motion import MotionPermission, MotionRejected, MotionStatus, validate_move
+from .motion import MotionRejected, MotionStatus, validate_move
 
 LOG = logging.getLogger(__name__)
 
@@ -10,7 +10,6 @@ class MockRobotClient:
     def __init__(self):
         self._connected = False
         self._start = time.monotonic()
-        self.permission = MotionPermission()
         self._joints = [-80.0, -31.0, 83.0, 14.0, 66.0, 140.0]
         self._target = None
         self._speed = 1.0
@@ -22,7 +21,6 @@ class MockRobotClient:
         LOG.info("MOCK Robot0 acquired (no network connection)")
 
     def disconnect(self):
-        self.permission.set_enabled(False)
         self._target = None
         self._motors_on = False
         self._robs_slave_running = False
@@ -51,11 +49,24 @@ class MockRobotClient:
         return (200 + j[0], j[1], 400 + j[2], j[3], j[4], j[5], 5.0)
 
     def motion_status(self):
+        def status(ready, reason, moving=False):
+            return MotionStatus(ready, reason, moving, self._motors_on,
+                                self._robs_slave_running, True if self._connected else None,
+                                self._connected and self._robs_slave_running
+                                and not self._motors_on and self._target is None)
         if not self._robs_slave_running:
-            return MotionStatus(False, "MOCK: RobSlave not running")
+            return status(False, "MOCK: RobSlave not running")
         if not self._motors_on:
-            return MotionStatus(False, "MOCK: motors OFF")
-        return MotionStatus(self._target is None, "MOCK: moving" if self._target else "MOCK: ready", self._target is not None)
+            return status(False, "MOCK: motors OFF")
+        return status(self._target is None, "MOCK: moving" if self._target else "MOCK: ready", self._target is not None)
+
+    def stop_robs_slave(self):
+        if not self._connected:
+            raise ConnectionError("Mock disconnected")
+        if self._target is not None or self._motors_on:
+            raise MotionRejected("Stop motion and turn motors OFF before stopping RobSlave")
+        self._robs_slave_running = False
+        return "MOCK: RobSlave stopped"
 
     def start_robs_slave(self):
         if not self._connected:
@@ -73,8 +84,9 @@ class MockRobotClient:
             self._target = None
         return f"MOCK: motors {'ON' if enabled else 'OFF'} confirmed"
 
-    def move_joints(self, targets, speed, token=None):
-        self.permission.require(token)
+    def move_joints(self, targets, speed):
+        if not self._connected or not self.motion_status().ready:
+            raise MotionRejected("Robot is not ready for motion")
         if self._target is not None:
             raise MotionRejected("Mock move already in progress")
         self._target = validate_move(targets, self.get_joint_positions(), speed)
@@ -83,7 +95,6 @@ class MockRobotClient:
         return "MOCK move accepted (simulation only)"
 
     def halt(self):
-        self.permission.set_enabled(False)
         self.get_joint_positions()
         self._target = None
         LOG.info("MOCK motion stopped")

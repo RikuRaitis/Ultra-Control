@@ -6,7 +6,7 @@ from ctypes import c_float, c_short
 from .. import config
 from .models import numeric_values
 from .rc7_transport import RC7Client
-from .motion import MotionPermission, MotionRejected, MotionUncertain, MotionStatus, validate_move
+from .motion import MotionRejected, MotionUncertain, MotionStatus, validate_move
 
 LOG = logging.getLogger(__name__)
 
@@ -17,7 +17,6 @@ class DensoRobotClient:
         self._cleanup = []
         self._pose = self._joints = None
         self._connected = False
-        self.permission = MotionPermission()
         self._robot = self._controller = self._task = self._task_status = None
         self._variables = {}
         self._motion_active = False
@@ -67,7 +66,6 @@ class DensoRobotClient:
             raise
 
     def disconnect(self):
-        self.permission.set_enabled(False)
         # Disconnect is not a physical E-stop. Request MotionSkip for our own
         # in-flight move before releasing the session; never start any task.
         stop_error = None
@@ -178,6 +176,26 @@ class DensoRobotClient:
             time.sleep(0.05)
         return f"RobSlave started (@STATUS={state}); motors remain unchanged"
 
+    def stop_robs_slave(self):
+        """Reset only RobSlave after confirming motors OFF and no active motion."""
+        self._require_connection()
+        if self._motion_active or self._motion_uncertain:
+            raise MotionRejected("Stop motion before stopping RobSlave")
+        if self._robot_value("@SERVO_ON") != 0:
+            raise MotionRejected("Turn motors OFF before stopping RobSlave")
+        state = self._task_state()
+        if state in (1, 2):
+            return "RobSlave already stopped"
+        # DENSO RC7 b-CAP Guide section 6.4.5: mode 4 resets this task.
+        # Mode 5 affects all tasks and must never be used here.
+        self._client.task_stop(self._task, 4, "")
+        deadline = time.monotonic() + config.ROBSLAVE_STOP_TIMEOUT_SECONDS
+        while self._task_state() not in (1, 2):
+            if time.monotonic() >= deadline:
+                raise MotionUncertain("RobSlave stop not confirmed; check controller state")
+            time.sleep(0.05)
+        return "RobSlave stopped; motors remain OFF"
+
     def set_motors(self, enabled):
         """Request Motor ON/OFF and verify @SERVO_ON; never bypass RC7 safety."""
         self._require_connection()
@@ -231,6 +249,12 @@ class DensoRobotClient:
             if self._motion_active:
                 raise MotionUncertain(f"Motion prerequisites lost (HRESULT 0x{hr & 0xffffffff:08X}); use physical stop") from exc
             return MotionStatus(False, f"Cannot read motion prerequisites: HRESULT 0x{hr & 0xffffffff:08X}. Check RobSlave installation.")
+        def status(ready, reason, moving=False):
+            return MotionStatus(ready, reason, moving, servo == 1,
+                                task in (3, 4), auto_enable == 1 and protective_stop == 1,
+                                servo == 0 and task in (3, 4) and mode == 4
+                                and auto_enable == 1 and protective_stop == 1
+                                and not self._motion_active and not self._motion_uncertain)
         missing = []
         if servo != 1:
             missing.append("Motors OFF (use Motor ON or controller controls)")
@@ -251,27 +275,26 @@ class DensoRobotClient:
         if missing:
             if self._motion_active:
                 raise MotionUncertain("Motion prerequisites lost: " + "; ".join(missing))
-            return MotionStatus(False, "; ".join(missing))
+            return status(False, "; ".join(missing))
         if self._motion_active:
             if self._motion_uncertain:
-                return MotionStatus(False, "Command outcome uncertain: stop and reconnect; use physical controls if needed", True)
+                return status(False, "Command outcome uncertain: stop and reconnect; use physical controls if needed", True)
             complete = self._client.robot_execute(self._robot, "MotionComp")
             if complete not in (0, 1):
                 raise MotionUncertain(f"Unexpected MotionComp response: {complete!r}")
             if complete == 1:
                 self._motion_active = False
                 LOG.info("Controller reports motion complete%s", " after MotionSkip" if self._stop_requested else "")
-                return MotionStatus(True, "Controller reports motion complete")
+                return status(True, "Controller reports motion complete")
             # Motion duration depends on distance and controller-wide speed. A
             # fixed client-side deadline falsely faults valid long, low-speed
             # moves. MotionComp remains the controller-authoritative completion
             # signal; transport failures and prerequisite loss still fault.
-            return MotionStatus(False, "Stopping…" if self._stop_requested else "Moving…", True)
-        return MotionStatus(True, "Motors ON; RobSlave running. Ready for a joint move.")
+            return status(False, "Stopping…" if self._stop_requested else "Moving…", True)
+        return status(True, "Motors ON; RobSlave running. Ready for a joint move.")
 
-    def move_joints(self, targets, speed, token=None):
+    def move_joints(self, targets, speed):
         self._require_connection()
-        self.permission.require(token)
         if self._motion_active or self._motion_uncertain:
             raise MotionRejected("A move is already active or its outcome is uncertain")
         # Validate fresh actual positions, not the GUI's potentially old sample.
@@ -281,7 +304,6 @@ class DensoRobotClient:
             raise MotionRejected(status.reason)
         if self._client.robot_execute(self._robot, "MotionComp") != 1:
             raise MotionRejected("Controller already has a motion in progress")
-        self.permission.require(token)
         # RC7 Guide pp.53-54: ExtSpeed takes VT_ARRAY|VT_R4. Only the speed
         # element is supplied; acceleration/deceleration remain untouched.
         existing = self._robot_value("@EXTSPEED")
@@ -298,7 +320,6 @@ class DensoRobotClient:
             raise MotionRejected("External speed verification failed; no move sent")
         # Recheck after prerequisite reads/speed update.
         targets = validate_move(targets, self.get_joint_positions(), speed)
-        self.permission.require(token)
         pose = "@0 J(" + ",".join(format(v, ".8f") for v in targets) + ")"
         self._motion_active = True  # Set before sending: timeout is ambiguous.
         self._motion_started = time.monotonic()
@@ -310,13 +331,11 @@ class DensoRobotClient:
             self._client.robot_move(self._robot, 1, pose, "NEXT")
         except Exception as exc:
             self._motion_uncertain = True
-            self.permission.set_enabled(False)
             raise MotionUncertain("Move response failed; outcome unknown. Do not retry; use Stop/physical controls.") from exc
         return "Move accepted; waiting for controller MotionComp"
 
     def halt(self):
         self._require_connection()
-        self.permission.set_enabled(False)
         # RC7 has no documented function 70 Robot_Halt. Robot_Execute
         # MotionSkip is documented on p.55; it aborts current RobSlave motion.
         LOG.info("Sending RC7 MotionSkip (software stop request)")

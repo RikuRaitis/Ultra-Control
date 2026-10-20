@@ -2,7 +2,7 @@ import logging
 from PySide6.QtCore import QObject, QThread, QTimer, Signal, Slot
 
 from .models import RobotState
-from .motion import MotionRejected, MotionUncertain
+from .motion import MotionRejected, MotionUncertain, validate_move
 
 LOG = logging.getLogger(__name__)
 
@@ -15,18 +15,15 @@ class RobotWorker(QObject):
     request_finished = Signal()
     robs_slave_finished = Signal()
     motor_finished = Signal()
-    disarmed = Signal()
 
     def __init__(self, client):
         super().__init__()
         self.client = client
         self.timer = None
-        self.motion_enabled = False
 
     @Slot(str, int, int)
     def connect_robot(self, ip, port, hz):
         self.status.emit("Connecting")
-        self.motion_enabled = False
         try:
             self.client.connect(ip, port)
             if self.timer is None:
@@ -34,6 +31,13 @@ class RobotWorker(QObject):
                 self.timer.timeout.connect(self.poll)
             self.timer.setInterval(round(1000 / hz))
             # Require a successful initial snapshot before reporting Connected.
+            self.read_state()
+            self.message.emit("Connection verified; starting RobSlave")
+            try:
+                self.message.emit(self.client.start_robs_slave())
+            except (ValueError, MotionRejected) as exc:
+                # Keep a usable connection when the controller rejects start.
+                self.message.emit(f"Automatic RobSlave start rejected: {exc}")
             snapshot = self.read_state()
             self.status.emit("Connected")
             self.message.emit("Robot0 acquired; live pose and joint reads available")
@@ -61,15 +65,11 @@ class RobotWorker(QObject):
         hr = getattr(exc, "hresult", None)
         detail = f" (HRESULT 0x{hr & 0xffffffff:08X})" if hr is not None else ""
         self.stale.emit()
-        self.client.permission.set_enabled(False)
-        self.disarmed.emit()
         self.message.emit(f"{context}: {type(exc).__name__}: {exc}{detail}")
         self.cleanup()
         self.status.emit("Error")
 
     def cleanup(self):
-        self.motion_enabled = False
-        self.client.permission.set_enabled(False)
         if self.timer is not None:
             self.timer.stop()
         try:
@@ -91,10 +91,6 @@ class RobotWorker(QObject):
         if self.timer is not None:
             self.timer.setInterval(round(1000 / max(1, min(hz, 20))))
 
-    @Slot(bool)
-    def enable_motion(self, enabled):
-        self.motion_enabled = enabled and self.client.is_connected()
-
     @Slot()
     def start_robs_slave(self):
         if not self.client.is_connected():
@@ -112,14 +108,26 @@ class RobotWorker(QObject):
             self.robs_slave_finished.emit()
 
     @Slot(bool)
+    def set_robs_slave(self, enabled):
+        if enabled:
+            self.start_robs_slave()
+            return
+        try:
+            self.message.emit(self.client.stop_robs_slave())
+            self.state.emit(self.read_state())
+        except (ValueError, MotionRejected) as exc:
+            self.message.emit(f"RobSlave stop rejected: {exc}")
+        except Exception as exc:
+            self.fail("RobSlave stop failed", exc)
+        finally:
+            self.robs_slave_finished.emit()
+
+    @Slot(bool)
     def set_motors(self, enabled):
         if not self.client.is_connected():
             self.message.emit("Motor request rejected: robot disconnected")
             self.motor_finished.emit()
             return
-        self.client.permission.set_enabled(False)
-        self.motion_enabled = False
-        self.disarmed.emit()
         try:
             self.message.emit(self.client.set_motors(enabled))
             self.state.emit(self.read_state())
@@ -132,14 +140,26 @@ class RobotWorker(QObject):
         finally:
             self.motor_finished.emit()
 
-    @Slot(object, float, int)
-    def move(self, targets, speed, token):
-        if not self.motion_enabled or not self.client.is_connected():
-            self.message.emit("Move rejected: Motion Enabled is off or robot disconnected")
+    @Slot(object, float)
+    def move(self, targets, speed):
+        if not self.client.is_connected():
+            self.message.emit("Move rejected: robot disconnected")
             self.request_finished.emit()
             return
         try:
-            self.message.emit(self.client.move_joints(targets, speed, token))
+            # Validate the requested target before changing motor state.
+            validate_move(targets, self.client.get_joint_positions(), speed)
+            status = self.client.motion_status()
+            if not status.can_execute:
+                raise MotionRejected(status.reason)
+            if status.motors_on is False:
+                self.message.emit("Execute target: turning motors ON")
+                self.message.emit(self.client.set_motors(True))
+                snapshot = self.read_state()
+                self.state.emit(snapshot)
+                if snapshot.motion.motors_on is not True or not snapshot.motion.ready:
+                    raise MotionRejected("Motor ON or motion readiness not confirmed; no move sent")
+            self.message.emit(self.client.move_joints(targets, speed))
             self.state.emit(self.read_state())
         except (ValueError, MotionRejected) as exc:
             self.message.emit(f"Move rejected: {exc}")
@@ -152,9 +172,6 @@ class RobotWorker(QObject):
 
     @Slot()
     def halt(self):
-        self.client.permission.set_enabled(False)
-        self.motion_enabled = False
-        self.disarmed.emit()
         try:
             self.message.emit(self.client.halt())
             self.state.emit(self.read_state())
