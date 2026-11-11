@@ -1,4 +1,5 @@
 import logging
+from threading import Event
 from PySide6.QtCore import QObject, QThread, QTimer, Signal, Slot
 
 from .models import RobotState
@@ -16,10 +17,47 @@ class RobotWorker(QObject):
     robs_slave_finished = Signal()
     motor_finished = Signal()
 
-    def __init__(self, client):
+    def __init__(self, client, collision_checker=None, collision_guard_enabled=False):
         super().__init__()
         self.client = client
         self.timer = None
+        self.collision_checker = collision_checker
+        self.collision_guard_enabled = collision_guard_enabled
+        self._move_cancelled = Event()
+
+    @Slot()
+    def prepare_move(self):
+        self._move_cancelled.clear()
+
+    @Slot()
+    def cancel_pending_move(self):
+        # Called directly from the GUI thread; Event is thread-safe and interrupts
+        # geometric preflight even while the worker's Qt event queue is occupied.
+        self._move_cancelled.set()
+
+    def _check_move_cancelled(self):
+        if self._move_cancelled.is_set():
+            raise MotionRejected("Move cancelled before execution")
+
+    @Slot(bool)
+    def set_collision_guard(self, enabled):
+        self.collision_guard_enabled = enabled
+
+    def _validate_collision_path(self, current, targets):
+        if not self.collision_guard_enabled:
+            return
+        if self.collision_checker is None:
+            raise MotionRejected("Self-collision guard unavailable; no move sent")
+        try:
+            self.collision_checker.validate_path(current, targets, cancelled=self._move_cancelled.is_set)
+            self._check_move_cancelled()
+            fresh = self.client.get_joint_positions()
+            if len(fresh) < 6 or not all(abs(a - b) <= 0.01 for a, b in zip(current[:6], fresh[:6])):
+                raise MotionRejected("Robot moved during self-collision check; no move sent")
+        except MotionRejected:
+            raise
+        except Exception as exc:
+            raise MotionRejected(f"Self-collision check failed; no move sent: {exc}") from exc
 
     @Slot(str, int, int)
     def connect_robot(self, ip, port, hz):
@@ -148,10 +186,13 @@ class RobotWorker(QObject):
             return
         try:
             # Validate the requested target before changing motor state.
-            validate_move(targets, self.client.get_joint_positions(), speed)
+            current = self.client.get_joint_positions()
+            validate_move(targets, current, speed)
             status = self.client.motion_status()
             if not status.can_execute:
                 raise MotionRejected(status.reason)
+            self._validate_collision_path(current, targets)
+            self._check_move_cancelled()
             if status.motors_on is False:
                 self.message.emit("Execute target: turning motors ON")
                 self.message.emit(self.client.set_motors(True))
@@ -159,6 +200,10 @@ class RobotWorker(QObject):
                 self.state.emit(snapshot)
                 if snapshot.motion.motors_on is not True or not snapshot.motion.ready:
                     raise MotionRejected("Motor ON or motion readiness not confirmed; no move sent")
+                # Re-check if enabling the motors changed the measured starting pose.
+                if any(abs(a - b) > 0.01 for a, b in zip(current[:6], snapshot.joints[:6])):
+                    self._validate_collision_path(snapshot.joints, targets)
+            self._check_move_cancelled()
             self.message.emit(self.client.move_joints(targets, speed))
             self.state.emit(self.read_state())
         except (ValueError, MotionRejected) as exc:

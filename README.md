@@ -47,7 +47,8 @@ the connection stays available and the application log reports the reason.
 All application settings are stored in the repository-root `settings.json`.
 They load at startup, regardless of the working directory. On normal exit,
 the app saves the IP address, port, polling rate, speed, joint-center and TCP-axis
-visibility, and tool down-axis selection. Other configuration values in the file
+visibility, live/target robot opacity, self-collision guard, and tool down-axis
+selection. Other configuration values in the file
 are preserved. The `--mock` flag is a temporary override.
 
 Edit `settings.json` while the app is closed to change controller timeouts,
@@ -58,8 +59,39 @@ Motor state, connection state, and target poses are not
 preferences and are not restored.
 
 - 3D VP-6242 model with live (solid) and target (translucent) poses.
+- A centimetre scale bar updates with zoom at the view centre; floor-grid squares
+  measure 5 × 5 cm. Perspective changes the apparent size of nearer/farther objects.
+- Independent live robot and target preview opacity sliders in the 3D view,
+  from 0% (invisible) to 100% (opaque), restored on startup.
 - Target joint sliders, target numeric values, and read-only live joint feedback.
 - Cartesian target preview with inverse kinematics and a tool-axis-down choice.
+- Editing a joint angle updates Cartesian X/Y/Z immediately and selects **None**
+  under Restrictions. Cartesian edits continue to use the selected restriction.
+- Optional **Self-collision guard (approximate)** below the motion controls. When
+  enabled, suspected target collisions turn the affected preview links red and
+  block Move. Before enabling motors, the worker checks a joint-interpolated path
+  from fresh controller feedback, including intermediate poses at intervals of at
+  most 1 degree. Stop cancels a pending check. Errors in the checker block motion.
+  The checkbox is saved as `SELF_COLLISION_GUARD_ENABLED` and defaults to off.
+- The guard uses convex envelopes of the full visual meshes with 2 mm padding;
+  the URDF's referenced collision meshes are not included in this repository.
+  It may reject clear poses around concave shapes. Adjacent links, attached tools,
+  cables outside the model, and the environment are excluded. The sampled path is
+  an estimate of motion, not a validated RC7 trajectory or a safety-rated function.
+  It rejects suspect moves and does not plan a detour.
+- **Draw reachable area** scans X/Y at the entered Cartesian Z and selected restriction,
+  displaying a cyan surface in the left 3D view. The background calculation can be
+  cancelled; **Clear area** removes the overlay. Changing Z or the restriction
+  clears the old result. Toggling the self-collision guard also clears the result
+  and cancels a running scan. X/Y edits leave it visible for comparison. When the
+  guard is enabled, each retained point must have an IK pose that passes the same
+  self-collision check used by the preview; colliding configurations are rejected
+  and alternate IK seeds are tried. An unavailable or failing checker prevents
+  drawing a result. With the guard off, only IK and joint limits are checked.
+  The caption identifies the mode. This is a 10 mm sampled endpoint-pose estimate,
+  not an exact boundary or a validated path from the current pose or between grid
+  points. Move separately checks a sampled joint-interpolated path to the
+  requested target. Drawing does not change targets or move the robot.
 - Background RC7M polling through b-CAP; controller communication does not run on the UI thread.
 - RobSlave, motor, readiness, external-speed, Move, MotionComp, and MotionSkip handling.
 

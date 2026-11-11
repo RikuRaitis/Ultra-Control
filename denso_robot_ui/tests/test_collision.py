@@ -1,0 +1,237 @@
+"""Offline geometry and motion-gating checks; no hardware is contacted."""
+import os
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from pathlib import Path
+from threading import Event
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+import numpy as np
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication
+
+from denso_robot_ui.robot.collision import SelfCollisionChecker, boxes_overlap
+from denso_robot_ui.robot.mock_client import MockRobotClient
+from denso_robot_ui.robot.motion import MotionRejected, MotionStatus
+from denso_robot_ui.robot.robot_worker import RobotWorker
+from denso_robot_ui.ui.robot_model import VP6242Model, rpy_matrix
+from denso_robot_ui.ui.ultra_window import UltraWindow
+
+
+CLEAR = [0., 0., 19., 0., 0., 0.]
+COLLIDING = [0., 120., 120., 0., 0., 0.]
+PATH_START = [0., -113.057, 139.259, 65.685, -81.077, 0.]
+PATH_END = [0., -93.701, 20.241, -139.615, -100.651, 0.]
+_checker = None
+
+
+def checker():
+    global _checker
+    if _checker is None:
+        model = VP6242Model(Path(__file__).resolve().parents[1] / "model" / "vp6242.urdf")
+        _checker = SelfCollisionChecker(model)
+    return _checker
+
+
+class CollisionGeometryTests(unittest.TestCase):
+    def test_oriented_box_separation_and_containment(self):
+        rotation = rpy_matrix(np.radians([0, 0, 45]))
+        half = np.array([1., .1, .1])
+        self.assertFalse(boxes_overlap(np.zeros(3), rotation, half,
+                                       np.array([-.3, .3, 0]), rotation, half))
+        self.assertTrue(boxes_overlap(np.zeros(3), np.eye(3), np.ones(3),
+                                      np.zeros(3), rotation, np.ones(3) * .1))
+
+    def test_clear_and_colliding_robot_poses(self):
+        guard = checker()
+        self.assertEqual(guard.collisions(CLEAR), ())
+        self.assertEqual(guard.collisions([-80, -31, 83, 14, 66, 140]), ())
+        self.assertIn(("base_link", "link4"), guard.collisions(COLLIDING))
+
+    def test_clear_endpoints_do_not_allow_colliding_path(self):
+        guard = checker()
+        self.assertEqual(guard.collisions(PATH_START), ())
+        self.assertEqual(guard.collisions(PATH_END), ())
+        with self.assertRaisesRegex(MotionRejected, "path at"):
+            guard.validate_path(PATH_START, PATH_END)
+
+    def test_invalid_geometry_solver_failure_and_cancellation(self):
+        guard = checker()
+        with self.assertRaises(ValueError):
+            guard.collisions([float("nan")] * 6)
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            SelfCollisionChecker(SimpleNamespace(visuals=[]))
+        with patch.object(guard, "_linprog", return_value=SimpleNamespace(status=4)):
+            with self.assertRaisesRegex(ValueError, "could not be completed"):
+                guard.collisions(COLLIDING)
+        with self.assertRaisesRegex(MotionRejected, "cancelled"):
+            guard.validate_path(CLEAR, PATH_END, cancelled=lambda: True)
+
+
+class CollisionWorkerTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self.client = MockRobotClient()
+        self.client.connect("mock", 5007)
+        self.client.start_robs_slave()
+        self.client.set_motors = Mock(wraps=self.client.set_motors)
+        self.client.move_joints = Mock(wraps=self.client.move_joints)
+        self.worker = RobotWorker(self.client, checker(), True)
+        self.messages = []
+        self.worker.message.connect(self.messages.append)
+        self.addCleanup(self.client.disconnect)
+
+    def assert_no_motion_writes(self):
+        self.client.set_motors.assert_not_called()
+        self.client.move_joints.assert_not_called()
+        self.assertTrue(any("Self-collision" in text for text in self.messages))
+
+    def test_target_and_fresh_current_collision_block_before_motors(self):
+        self.worker.move(COLLIDING, 1)
+        self.assert_no_motion_writes()
+        self.client._joints = list(COLLIDING)
+        self.worker.move(CLEAR, 1)
+        self.assert_no_motion_writes()
+        self.assertTrue(any("current pose" in text for text in self.messages))
+
+    def test_intermediate_collision_blocks_before_motors(self):
+        self.client._joints = list(PATH_START)
+        self.worker.move(PATH_END, 1)
+        self.assert_no_motion_writes()
+        self.assertTrue(any("path at" in text for text in self.messages))
+
+    def test_unavailable_or_failing_checker_blocks_motion(self):
+        target = list(self.client._joints)
+        target[5] += 1
+        for guard in (None, Mock(validate_path=Mock(side_effect=RuntimeError("geometry failure")))):
+            self.worker.collision_checker = guard
+            self.worker.move(target, 1)
+            self.assert_no_motion_writes()
+
+    def test_clear_path_and_disabled_guard(self):
+        target = list(self.client._joints)
+        target[5] += 1
+        self.worker.move(target, 1)
+        self.client.move_joints.assert_called_once()
+        self.client.halt()
+        self.worker.set_collision_guard(False)
+        self.worker.move(COLLIDING, 1)
+        self.assertEqual(self.client.move_joints.call_count, 2)
+
+    def test_changed_pose_after_motor_enable_is_rechecked(self):
+        original = self.client.set_motors
+
+        def enable_and_change_pose(enabled):
+            message = original(enabled)
+            self.client._joints = list(COLLIDING)
+            return message
+
+        self.client.set_motors = enable_and_change_pose
+        target = list(self.client._joints)
+        target[5] += 1
+        self.worker.move(target, 1)
+        self.client.move_joints.assert_not_called()
+        self.assertTrue(any("current pose" in text for text in self.messages))
+
+    def test_pose_change_during_check_rejects_stale_path(self):
+        target = list(self.client._joints)
+        target[5] += 1
+        guard = Mock()
+        guard.validate_path.side_effect = lambda *args, **kwargs: setattr(self.client, "_joints", list(COLLIDING))
+        self.worker.collision_checker = guard
+        self.worker.move(target, 1)
+        self.client.set_motors.assert_not_called()
+        self.client.move_joints.assert_not_called()
+        self.assertTrue(any("Robot moved during" in text for text in self.messages))
+
+
+class CollisionGuiTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+        cls.app.setQuitOnLastWindowClosed(False)
+
+    def setUp(self):
+        self.client = MockRobotClient()
+        guard = checker()
+        with patch("denso_robot_ui.config.SELF_COLLISION_GUARD_ENABLED", False), \
+                patch("denso_robot_ui.ui.robot_view.VP6242Model", return_value=guard.model), \
+                patch("denso_robot_ui.ui.ultra_window.SelfCollisionChecker", return_value=guard):
+            self.window = UltraWindow(self.client, mock=True)
+
+    def wait_for(self, predicate):
+        deadline = time.monotonic() + 5
+        while not predicate() and time.monotonic() < deadline:
+            QTest.qWait(10)
+        self.assertTrue(predicate(), "Timed out waiting for worker")
+
+    def tearDown(self):
+        self.window.close()
+        self.wait_for(lambda: not self.window.thread.isRunning())
+        self.app.processEvents()
+
+    def test_highlight_move_gating_and_stop_remains_available(self):
+        window = self.window
+        window.state = "Connected"
+        window.have_state = True
+        window.snapshot = SimpleNamespace(motion=MotionStatus(True, "ready", False, True, True, True))
+        window.self_collision_guard.setChecked(True)
+        window._copy_joint_targets(COLLIDING)
+        self.assertFalse(window.execute.isEnabled())
+        self.assertIn("possible self-collision", window.collision_status.text())
+        window.target_opacity.setValue(30)
+        red_links = [item for visual, item in window.robot_view.target_items if visual.link == "link4"]
+        self.assertTrue(all(item.opts["color"] == (1., .18, .12, .3) for item in red_links))
+        window.move_pending = True
+        window._update_controls()
+        self.assertEqual(window.execute.text(), "Stop")
+        self.assertTrue(window.execute.isEnabled())
+        window.move_pending = False
+        window._update_controls()
+        window.self_collision_guard.setChecked(False)
+        self.assertTrue(window.execute.isEnabled())
+        self.assertTrue(all(item.opts["color"][0] != 1. for item in red_links))
+
+    def test_checker_failure_blocks_move(self):
+        window = self.window
+        window.state = "Connected"
+        window.have_state = True
+        window.snapshot = SimpleNamespace(motion=MotionStatus(True, "ready", False, True, True, True))
+        window._collision_checker = None
+        window._collision_setup_error = "missing geometry"
+        window.self_collision_guard.setChecked(True)
+        self.assertFalse(window.execute.isEnabled())
+        self.assertIn("missing geometry", window.collision_status.text())
+
+    def test_stop_interrupts_preflight_before_motor_or_move(self):
+        window = self.window
+        window.connection_button.click()
+        self.wait_for(lambda: window.have_state)
+        window.self_collision_guard.setChecked(True)
+        window.joint_spins[5].setValue(window.joint_spins[5].value() + 1)
+        started = Event()
+
+        def validate(*args, cancelled):
+            started.set()
+            while not cancelled():
+                time.sleep(.002)
+            raise MotionRejected("Move cancelled during self-collision check")
+
+        with patch.object(checker(), "validate_path", side_effect=validate):
+            window.execute.click()
+            self.wait_for(started.is_set)
+            self.assertEqual(window.execute.text(), "Stop")
+            window.execute.click()
+            self.wait_for(lambda: not window.move_pending)
+        self.assertFalse(self.client._motors_on)
+        self.assertIsNone(self.client._target)
+
+
+if __name__ == "__main__":
+    unittest.main()

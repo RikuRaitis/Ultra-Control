@@ -43,7 +43,10 @@ class SettingsTests(unittest.TestCase):
                     window.speed.setValue(2.5)
                     window.show_joint_centers.setChecked(False)
                     window.show_tcp_axes.setChecked(False)
+                    window.live_opacity.setValue(25)
+                    window.target_opacity.setValue(70)
                     window.axis_down.setCurrentIndex(2)
+                    window.self_collision_guard.setChecked(True)
                     QTimer.singleShot(100, window.close)
                     return window
 
@@ -55,6 +58,9 @@ class SettingsTests(unittest.TestCase):
                 saved = json.loads(settings.read_text(encoding="utf-8"))
                 self.assertEqual(saved["CONTROLLER_IP"], "192.0.2.42")
                 self.assertFalse(saved["USE_MOCK_ROBOT"])
+                self.assertEqual(saved["LIVE_ROBOT_OPACITY"], 0.25)
+                self.assertEqual(saved["TARGET_ROBOT_OPACITY"], 0.70)
+                self.assertTrue(saved["SELF_COLLISION_GUARD_ENABLED"])
                 self.assertEqual(saved["JOINT_LIMITS"],
                                  json.loads(original.read_text(encoding="utf-8"))["JOINT_LIMITS"])
                 # Restart in a fresh process, matching a real application restart.
@@ -78,6 +84,11 @@ assert restored.port.value() == 5010
 assert restored.rate.value() == 7
 assert restored.speed.value() == 2.5
 assert restored.axis_down.currentIndex() == 2
+assert restored.live_opacity.value() == 25
+assert restored.target_opacity.value() == 70
+assert restored.self_collision_guard.isChecked()
+assert all(item.opts['color'][3] == 0.25 for _, item in restored.robot_view.solid_items)
+assert all(item.opts['color'][3] == 0.70 for _, item in restored.robot_view.target_items)
 assert not hasattr(restored, "motion")
 assert not restored.show_joint_centers.isChecked()
 assert not restored.show_tcp_axes.isChecked()

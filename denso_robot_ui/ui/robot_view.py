@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 from pathlib import Path
+import math
 import numpy as np
 import pyqtgraph as pg
 import pyqtgraph.opengl as gl
-from PySide6.QtGui import QVector3D, QColor, QFont
-from PySide6.QtCore import Qt
+from pyqtgraph.opengl import shaders
+from PySide6.QtGui import QVector3D, QColor, QFont, QPainter, QPen
+from PySide6.QtCore import Qt, QPointF, QRectF
 from PySide6.QtWidgets import QWidget, QVBoxLayout, QPushButton
 
 from .robot_model import VP6242Model
@@ -20,16 +22,90 @@ LINK_COLORS = {
 AXIS_COLORS = ((1.0, 0.2, 0.2), (0.2, 1.0, 0.2), (0.3, 0.5, 1.0))
 
 
+def _register_robot_lighting():
+    # Reuse the library's vertex shader so both legacy and modern PyQtGraph
+    # OpenGL attribute conventions work with the brighter lighting.
+    vertex = shaders.getShaderProgram("shaded").shaders[0]
+    modern = "v_normal" in vertex.code
+    normal, color = ("v_normal", "v_color") if modern else ("normal", "color")
+    shaders.ShaderProgram("robotLighting", [vertex, shaders.FragmentShader("""
+        #ifdef GL_ES
+        precision mediump float;
+        #endif
+        varying vec3 NORMAL;
+        varying vec4 COLOR;
+        void main() {
+            vec3 n = normalize(NORMAL);
+            float key = max(dot(n, normalize(vec3(0.4, -0.5, 1.0))), 0.0);
+            float fill = max(dot(n, normalize(vec3(-0.6, 0.3, 0.5))), 0.0);
+            float light = 0.60 + 0.30 * key + 0.20 * fill;
+            gl_FragColor = vec4(min(COLOR.rgb * light, vec3(1.0)), COLOR.a);
+        }
+    """.replace("NORMAL", normal).replace("COLOR", color))])
+
+
+_register_robot_lighting()
+
+
+class ScaledGLViewWidget(gl.GLViewWidget):
+    """A perspective view with a centimetre reference at the camera centre depth."""
+
+    def scale_bar(self):
+        cm_per_pixel = self.pixelSize(self.opts["center"]) * 100.0
+        available = min(160.0, self.width() - 64.0)
+        if available <= 0 or not math.isfinite(cm_per_pixel) or cm_per_pixel <= 0:
+            return None
+        maximum_cm = available * cm_per_pixel
+        magnitude = 10.0 ** math.floor(math.log10(maximum_cm))
+        length_cm = max(step * magnitude for step in (1, 2, 5)
+                        if step * magnitude <= maximum_cm)
+        return length_cm, length_cm / cm_per_pixel
+
+    def paintGL(self):
+        super().paintGL()
+        if self.width() < 120 or self.height() < 120:
+            return
+        scale = self.scale_bar()
+        if scale is None:
+            return
+        length_cm, width = scale
+        painter = QPainter(self)
+        try:
+            painter.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
+            painter.translate(12, self.height() - 106)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(24, 26, 28, 225))
+            painter.drawRoundedRect(QRectF(0, 0, min(240, self.width() - 24), 94), 6, 6)
+            painter.setPen(QColor(235, 240, 245))
+            painter.setFont(QFont("Segoe UI", 9))
+            painter.drawText(QPointF(12, 20), "Scale at view centre")
+            painter.setPen(QPen(QColor(235, 240, 245), 2))
+            painter.drawLine(QPointF(20, 40), QPointF(20 + width, 40))
+            for fraction in (0, 0.5, 1):
+                x = 20 + width * fraction
+                painter.drawLine(QPointF(x, 35), QPointF(x, 45))
+            painter.drawText(QRectF(12, 48, 20, 18), Qt.AlignLeft, "0")
+            painter.drawText(QRectF(20 + width - 40, 48, 80, 18), Qt.AlignHCenter,
+                             f"{length_cm:g} cm")
+            painter.setPen(QColor(190, 200, 210))
+            painter.drawText(QPointF(12, 82), "Grid squares: 5 \u00d7 5 cm")
+        finally:
+            painter.end()
+
+
 class RobotView(QWidget):
-    """Solid feedback pose plus an intentionally-visible target-pose ghost."""
+    """Live feedback and target poses with independent opacity controls."""
     def __init__(self, parent=None):
         super().__init__(parent)
         model_file = Path(__file__).resolve().parents[1] / "model" / "vp6242.urdf"
         self.model = VP6242Model(model_file)
         self.current = {j.name: max(j.lower_deg, min(j.upper_deg, 0.0)) for j in self.model.arm_joints}
         self.target = dict(self.current)
-        self.view = gl.GLViewWidget()
+        self.view = ScaledGLViewWidget()
         self.view.setBackgroundColor((24, 26, 28))
+        self.reach_surface_item = None
+        self.reach_points_item = None
+        self._target_collision_links = set()
         self.reset_camera()
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -38,7 +114,7 @@ class RobotView(QWidget):
         self.overlay.setObjectName("viewSettings")
         self.overlay.setStyleSheet(
             "#viewSettings { background: rgba(40, 43, 47, 220); border-radius: 8px; }"
-            "#viewSettings QCheckBox { color: white; }")
+            "#viewSettings QCheckBox, #viewSettings QLabel { color: white; }")
         self.overlay_layout = QVBoxLayout(self.overlay)
         self.reset_button = QPushButton("Reset 3D camera")
         self.reset_button.clicked.connect(self.reset_camera)
@@ -59,9 +135,9 @@ class RobotView(QWidget):
         for visual in self.model.simplified_visuals:
             mesh = gl.MeshData(vertexes=visual.vertices, faces=visual.faces)
             color = LINK_COLORS.get(visual.link, (0.75, 0.77, 0.79, 1.0))
-            solid = gl.GLMeshItem(meshdata=mesh, smooth=False, drawEdges=False, color=color, shader="shaded")
+            solid = gl.GLMeshItem(meshdata=mesh, smooth=False, drawEdges=False, color=color, shader="robotLighting")
             ghost = gl.GLMeshItem(meshdata=mesh, smooth=False, drawEdges=False,
-                                  color=(*color[:3], 0.55), shader="shaded", glOptions="translucent")
+                                  color=(*color[:3], 0.55), shader="robotLighting", glOptions="translucent")
             ghost.setDepthValue(1)
             self.view.addItem(solid)
             self.view.addItem(ghost)
@@ -117,6 +193,53 @@ class RobotView(QWidget):
     def set_joint_centers_visible(self, visible):
         for item in self.joint_center_items:
             item.setVisible(visible)
+
+    def _set_robot_opacity(self, items, overlay_index, alpha):
+        alpha = max(0.0, min(1.0, float(alpha)))
+        for visual, item in items:
+            color = LINK_COLORS.get(visual.link, (0.75, 0.77, 0.79, 1.0))
+            if overlay_index == 1 and visual.link in self._target_collision_links:
+                color = (1.0, 0.18, 0.12, 1.0)
+            item.setColor((*color[:3], alpha))
+            item.setGLOptions("opaque" if alpha == 1.0 else "translucent")
+            item.setVisible(alpha > 0.0)
+        # Preserve the preview's dimmer markers, and fade them with its meshes.
+        marker_alpha = alpha if overlay_index == 0 else alpha * (0.45 / 0.55)
+        self.joint_center_items[overlay_index].setData(color=(1.0, 0.8, 0.15, marker_alpha))
+        self.tcp_axis_items[overlay_index].setData(
+            color=np.repeat(np.array([(*color, marker_alpha) for color in AXIS_COLORS]), 2, axis=0))
+
+    def set_live_opacity(self, alpha):
+        self._set_robot_opacity(self.solid_items, 0, alpha)
+
+    def set_target_opacity(self, alpha):
+        self._set_robot_opacity(self.target_items, 1, alpha)
+
+    def set_target_collisions(self, links):
+        self._target_collision_links = set(links)
+        for visual, item in self.target_items:
+            color = ((1.0, 0.18, 0.12, 1.0) if visual.link in self._target_collision_links else
+                     LINK_COLORS.get(visual.link, (0.75, 0.77, 0.79, 1.0)))
+            item.setColor((*color[:3], item.opts["color"][3]))
+
+    def clear_reach_surface(self):
+        for item in (self.reach_surface_item, self.reach_points_item):
+            if item is not None:
+                self.view.removeItem(item)
+        self.reach_surface_item = self.reach_points_item = None
+
+    def set_reach_surface(self, surface):
+        self.clear_reach_surface()
+        if len(surface.faces):
+            self.reach_surface_item = gl.GLMeshItem(
+                vertexes=surface.vertices, faces=surface.faces, smooth=False,
+                color=(0.1, 0.75, 0.95, 0.4), drawEdges=False, glOptions="translucent")
+            self.view.addItem(self.reach_surface_item)
+        if surface.reachable.any():
+            self.reach_points_item = gl.GLScatterPlotItem(
+                pos=surface.vertices[surface.reachable], color=(0.2, 0.85, 1., 0.65),
+                size=2, pxMode=True, glOptions="translucent")
+            self.view.addItem(self.reach_points_item)
 
     def set_tcp_axes_visible(self, visible):
         for item in self.tcp_axis_items:
