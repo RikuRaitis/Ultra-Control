@@ -111,12 +111,36 @@ class PointsTests(unittest.TestCase):
         self.add_points()
         window.points_table.selectRow(0)
         window.delete_selected_point()  # Two points keep the test quick.
+        self.assertEqual(window.cycle_points.text(), "Cycle all")
         window.cycle_points.click()
+        self.assertEqual(window.cycle_points.text(), "Stop")
+        self.assertTrue(window.cycle_points.isEnabled())
         self.wait_for(lambda: window.sequence is not None and window.sequence["cycle"] >= 2, timeout=40)
-        window.execute.click()  # Stop
+        window.cycle_points.click()  # Stop
         self.assertIsNone(window.sequence)
+        self.assertEqual(window.cycle_points.text(), "Cycle all")
         self.wait_for(lambda: self.client._target is None)
         self.assertIn("stopped by user", window.sequence_status.text())
+
+    def test_sequence_waits_for_settling_after_motion_complete(self):
+        window = self.window
+        window.sequence = {"names": ["A", "B"], "joints": [(10.0,) * 6, (20.0,) * 6], "index": 0,
+                           "repeat": True, "cycle": 1, "phase": "moving", "kind": "Cycle",
+                           "moved": True, "last_joints": None}
+        sent = []
+        window._send_sequence_move = lambda: sent.append(window.sequence["index"])
+        window._sequence_feedback((9.5,) * 6)    # MotionComp done, still 0.5° away.
+        self.assertEqual(window.sequence["phase"], "settling")
+        window._sequence_feedback((9.98,) * 6)   # Within tolerance but still moving.
+        self.assertEqual(sent, [])
+        window._sequence_feedback((9.985,) * 6)  # Settled on the point.
+        self.assertEqual(sent, [1])
+        window.sequence.update(phase="moving", last_joints=None)
+        with patch("denso_robot_ui.ui.ultra_window.time.monotonic", side_effect=[0.0, 99.0]):
+            window._sequence_feedback((15.0,) * 6)
+            window._sequence_feedback((15.0,) * 6)
+        self.assertIsNone(window.sequence)
+        self.assertIn("point B was not reached (off by 5.00°)", window.sequence_status.text())
 
     def test_go_to_selected_and_unreachable_point_rejected(self):
         window = self.window

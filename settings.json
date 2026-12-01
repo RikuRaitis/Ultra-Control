@@ -58,11 +58,11 @@
   "SELF_COLLISION_GUARD_ENABLED": true,
   "LIVE_ROBOT_OPACITY": 0.0,
   "TARGET_ROBOT_OPACITY": 1.0,
-  "TOOL_DOWN_AXIS": 2,
+  "TOOL_DOWN_AXIS": 1,
   "ROBSLAVE_STOP_TIMEOUT_SECONDS": 5.0,
   "SHOW_TOOL_AXES": true,
   "SHOW_POINTS": true,
-  "CARTESIAN_TARGET_AT_TOOL": true,
+  "CARTESIAN_TARGET_AT_TOOL": false,
   "TOOL_OFFSET_MM": [
     50.0,
     0.0,
@@ -74,13 +74,13 @@
       "name": "A",
       "x": 336.7,
       "y": 21.1,
-      "z": 78.8
+      "z": 100.0
     },
     {
       "name": "B",
-      "x": 335.4,
-      "y": 326.4,
-      "z": 79.3
+      "x": 334.8,
+      "y": 150.0,
+      "z": 100.0
     }
   ]
 }

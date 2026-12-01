@@ -22,6 +22,10 @@ from .point_paths import tool_path_mm
 LOG = logging.getLogger(__name__)
 STATUS_HISTORY = 10
 SEQUENCE_REACHED_DEG = 0.1  # Every joint within this of the point before moving on.
+# MotionComp can report completion while the servos are still settling; the next
+# move is only sent once two consecutive samples agree within SEQUENCE_STILL_DEG.
+SEQUENCE_STILL_DEG = 0.01
+SEQUENCE_SETTLE_S = 2.0
 WARNING_WORDS = re.compile(r"reject|fail|error|blocked|uncertain|unavailable|cancel|lost", re.IGNORECASE)
 PATH_TYPES = (("Joint (arc)", "joint"), ("Linear (straight line)", "linear"))
 
@@ -265,7 +269,7 @@ class UltraWindow(QMainWindow):
         self.point_down.clicked.connect(lambda: self.move_selected_point(1))
         self.go_point.clicked.connect(lambda: self.start_sequence(selected_only=True))
         self.run_points.clicked.connect(lambda: self.start_sequence())
-        self.cycle_points.clicked.connect(lambda: self.start_sequence(repeat=True))
+        self.cycle_points.clicked.connect(self.cycle_or_stop)
         self.points_table.itemSelectionChanged.connect(self._update_controls)
         self.points_table.itemChanged.connect(self._schedule_points_view)  # Renamed point.
         self.points_table.model().rowsRemoved.connect(self._schedule_points_view)
@@ -460,7 +464,7 @@ class UltraWindow(QMainWindow):
         # Already at this point (duplicate point, Go to the current point, one-point
         # cycle): the controller would reject a zero-length move, so count it as reached.
         if self.snapshot and max(abs(a - b) for a, b in zip(self.snapshot.joints[:6], joints)) < 0.01:
-            self._advance_sequence(self.snapshot.joints)
+            self._advance_sequence()
             return
         if not self._can_run:
             self.stop_sequence(f"stopped before point {seq['names'][seq['index']]}: controller not ready "
@@ -468,6 +472,7 @@ class UltraWindow(QMainWindow):
             return
         seq["phase"] = "sent"
         seq["moved"] = True
+        seq["last_joints"] = None
         self._update_sequence_status()
         self.move_pending = True; self._update_controls()
         self.move_requested.emit(tuple(joints), self.speed.value(), self.path_type.currentData())
@@ -482,12 +487,25 @@ class UltraWindow(QMainWindow):
         else:
             self.stop_sequence(f"move to point {seq['names'][seq['index']]} was rejected")
 
-    def _advance_sequence(self, joints):
+    def _sequence_feedback(self, joints):
+        """Advance once the robot has settled on the point after MotionComp."""
         seq = self.sequence
         target = seq["joints"][seq["index"]]
-        if max(abs(a - b) for a, b in zip(joints[:6], target)) > SEQUENCE_REACHED_DEG:
-            self.stop_sequence(f"point {seq['names'][seq['index']]} was not reached")
+        error = max(abs(a - b) for a, b in zip(joints[:6], target))
+        last, seq["last_joints"] = seq.get("last_joints"), tuple(joints[:6])
+        still = last is not None and max(abs(a - b) for a, b in zip(joints[:6], last)) < SEQUENCE_STILL_DEG
+        if error <= SEQUENCE_REACHED_DEG and still:
+            self._advance_sequence()
             return
+        if seq["phase"] == "moving":
+            seq["phase"] = "settling"
+            seq["settle_deadline"] = time.monotonic() + SEQUENCE_SETTLE_S
+        elif time.monotonic() >= seq["settle_deadline"]:
+            state = "still moving" if not still else f"off by {error:.2f}°"
+            self.stop_sequence(f"point {seq['names'][seq['index']]} was not reached ({state})")
+
+    def _advance_sequence(self):
+        seq = self.sequence
         seq["index"] += 1
         if seq["index"] >= len(seq["joints"]):
             if not seq["repeat"]:
@@ -784,6 +802,12 @@ class UltraWindow(QMainWindow):
         else:
             self.execute_target()
 
+    def cycle_or_stop(self):
+        if self.sequence is not None and self.sequence["repeat"]:
+            self.stop()
+        else:
+            self.start_sequence(repeat=True)
+
     def execute_target(self):
         if self.execute.isEnabled():
             joints=tuple(s.value() for s in self.joint_spins)
@@ -815,8 +839,9 @@ class UltraWindow(QMainWindow):
         m=state.motion
         self.readiness.setText(m.reason if m else "No motion readiness data");self._update_controls()
         seq=self.sequence
-        if seq is not None and seq["phase"] == "moving" and m and not m.moving and not self.move_pending:
-            self._advance_sequence(state.joints)
+        if seq is not None and seq["phase"] in ("moving", "settling") and m and not m.moving \
+                and not self.move_pending:
+            self._sequence_feedback(state.joints)
     @Slot()
     def clear_state(self):
         self.stop_sequence("stopped: controller feedback lost")
@@ -888,7 +913,10 @@ class UltraWindow(QMainWindow):
         can_start = self._can_run and not running and not moving and has_points
         self.go_point.setEnabled(can_start and selected)
         self.run_points.setEnabled(can_start)
-        self.cycle_points.setEnabled(can_start)
+        cycling = connected and running and self.sequence["repeat"]
+        self.cycle_points.setText("Stop" if cycling else "Cycle all")
+        self.cycle_points.setToolTip("Stop the cycle" if cycling else "Repeat all points in order until Stop.")
+        self.cycle_points.setEnabled(cycling or can_start)
         for button in (self.update_point, self.preview_point, self.delete_point,
                        self.point_up, self.point_down):
             button.setEnabled(selected and not running)
