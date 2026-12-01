@@ -84,15 +84,19 @@ class MockRobotClient:
             self._target = None
         return f"MOCK: motors {'ON' if enabled else 'OFF'} confirmed"
 
-    def move_joints(self, targets, speed):
+    def move_joints(self, targets, speed, path="joint"):
+        if path not in ("joint", "linear"):
+            raise MotionRejected(f"Unknown path type {path!r}")
         if not self._connected or not self.motion_status().ready:
             raise MotionRejected("Robot is not ready for motion")
         if self._target is not None:
             raise MotionRejected("Mock move already in progress")
         self._target = validate_move(targets, self.get_joint_positions(), speed)
         self._speed = speed
-        LOG.info("MOCK move: targets=%s speed=%s%%", targets, speed)
-        return "MOCK move accepted (simulation only)"
+        self.last_path = path
+        # The simulation always steps joints; it does not draw a straight line.
+        LOG.info("MOCK %s move: targets=%s speed=%s%%", path, targets, speed)
+        return f"MOCK {path} move accepted (simulation only)"
 
     def halt(self):
         self.get_joint_positions()

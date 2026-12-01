@@ -3,7 +3,8 @@
 The supplied URDF's collision mesh files are absent. Convex envelopes are built
 from the full visual meshes instead; they can reject clear poses near concave
 surfaces. Adjacent links share joints and are excluded. Tooling, surroundings
-and the controller's actual PTP trajectory are not modelled.
+and the controller's actual trajectory are not modelled: joint moves are sampled
+as joint interpolation, linear moves as a straight J6-flange line.
 """
 from dataclasses import dataclass
 from itertools import combinations, product
@@ -115,17 +116,94 @@ class SelfCollisionChecker:
                 raise ValueError("Self-collision geometry check could not be completed")
         return tuple(sorted(collisions))
 
-    def validate_path(self, current, target, cancelled=lambda: False):
+    def _joint_dict(self, joints):
+        return dict(zip((f"joint{i}" for i in range(1, 7)), joints))
+
+    def _solve_pose(self, seed, position, rotation, iterations=25):
+        """Full-pose damped least-squares IK (degrees) for the J6 flange."""
+        q = np.asarray(seed, dtype=float).copy()
+
+        def residual(values):
+            pose = self.model.tcp_pose(self._joint_dict(values))
+            error = rotation @ pose[:3, :3].T
+            angle = np.arccos(np.clip((np.trace(error) - 1) / 2, -1, 1))
+            axis = np.array([error[2, 1] - error[1, 2], error[0, 2] - error[2, 0], error[1, 0] - error[0, 1]])
+            rotvec = axis * (angle / (2 * np.sin(angle))) if angle > 1e-9 else axis / 2
+            return np.concatenate((position - pose[:3, 3], rotvec))
+
+        for _ in range(iterations):
+            error = residual(q)
+            if np.linalg.norm(error[:3]) < 1e-5 and np.linalg.norm(error[3:]) < 1e-4:
+                break
+            jacobian = np.empty((6, 6))
+            for column in range(6):
+                stepped = q.copy()
+                stepped[column] += 1e-3
+                jacobian[:, column] = (residual(stepped) - error) / -1e-3
+            delta = jacobian.T @ np.linalg.solve(jacobian @ jacobian.T + 1e-6 * np.eye(6), error)
+            q += delta
+        error = residual(q)
+        return q, float(np.linalg.norm(error[:3])), float(np.degrees(np.linalg.norm(error[3:])))
+
+    def linear_path(self, start, end, cancelled=lambda: False):
+        """Joint samples for a straight J6-flange line with interpolated orientation.
+
+        Rejects the move when the model cannot follow the line: a sample outside
+        joint limits, an unreachable pose, a large joint jump (near a singularity)
+        or a final configuration different from the requested joint target.
+        """
+        from scipy.spatial.transform import Rotation, Slerp
+        from .. import config
+
+        first = self.model.tcp_pose(self._joint_dict(start))
+        last = self.model.tcp_pose(self._joint_dict(end))
+        distance = np.linalg.norm(last[:3, 3] - first[:3, 3])
+        turn = np.degrees((Rotation.from_matrix(last[:3, :3]) * Rotation.from_matrix(first[:3, :3]).inv()).magnitude())
+        steps = max(1, int(np.ceil(max(distance / self.linear_step_m, turn / self.step_deg))))
+        slerp = Slerp([0.0, 1.0], Rotation.from_matrix([first[:3, :3], last[:3, :3]]))
+        limits = np.array([config.JOINT_LIMITS[f"J{i}"] for i in range(1, 7)], dtype=float)
+        samples, q = [], start.copy()
+        for index in range(1, steps + 1):
+            if cancelled():
+                raise MotionRejected("Move cancelled during self-collision check")
+            fraction = index / steps
+            position = first[:3, 3] + (last[:3, 3] - first[:3, 3]) * fraction
+            solved, position_error, rotation_error = self._solve_pose(
+                q, position, slerp([fraction]).as_matrix()[0])
+            where = f"linear path at {fraction:.0%}"
+            if position_error > 0.0005 or rotation_error > 0.5:
+                raise MotionRejected(f"Linear path not reachable in the model at {where}; no move sent")
+            if np.max(np.abs(solved - q)) > self.max_linear_joint_step_deg:
+                raise MotionRejected(f"Linear path passes near a singularity at {where}; no move sent")
+            if np.any(solved < limits[:, 0]) or np.any(solved > limits[:, 1]):
+                raise MotionRejected(f"Linear path exceeds joint limits at {where}; no move sent")
+            samples.append(solved)
+            q = solved
+        if np.max(np.abs(q - end)) > 1.0:
+            raise MotionRejected("Linear path ends in a different arm configuration than the target; no move sent")
+        return samples
+
+    linear_step_m = 0.002
+    max_linear_joint_step_deg = 5.0
+
+    def validate_path(self, current, target, cancelled=lambda: False, path="joint"):
         start, end = np.asarray(current[:6], dtype=float), np.asarray(target, dtype=float)
         if start.shape != (6,) or end.shape != (6,) or not np.isfinite([start, end]).all():
             raise MotionRejected("Self-collision check requires six finite joint angles")
-        steps = max(1, int(np.ceil(np.max(np.abs(end - start)) / self.step_deg)))
+        if path not in ("joint", "linear"):
+            raise MotionRejected(f"Unknown path type {path!r}; no move sent")
         # Endpoints first, then the interior: a clear target alone is insufficient.
-        fractions = [1.0, 0.0, *(index / steps for index in range(1, steps))]
-        for fraction in fractions:
+        checks = [(1.0, end), (0.0, start)]
+        if path == "linear":
+            samples = self.linear_path(start, end, cancelled)
+            checks += [(index / len(samples), q) for index, q in enumerate(samples[:-1], 1)]
+        else:
+            steps = max(1, int(np.ceil(np.max(np.abs(end - start)) / self.step_deg)))
+            checks += [(index / steps, start + (end - start) * (index / steps)) for index in range(1, steps)]
+        for fraction, joints in checks:
             if cancelled():
                 raise MotionRejected("Move cancelled during self-collision check")
-            collisions = self.collisions(start + (end - start) * fraction)
+            collisions = self.collisions(joints)
             if collisions:
                 pairs = ", ".join(f"{a} / {b}" for a, b in collisions)
                 location = "target" if fraction == 1 else "current pose" if fraction == 0 else f"path at {fraction:.0%}"

@@ -56,6 +56,15 @@ def transformed_points(points: np.ndarray, t: np.ndarray) -> np.ndarray:
     return points @ t[:3, :3].T + t[:3, 3]
 
 
+def tool_pose(flange: np.ndarray, tool_offset=None) -> np.ndarray:
+    """Translate a flange pose by a tool offset (metres) given in the flange frame."""
+    if tool_offset is None:
+        return flange
+    pose = np.array(flange, dtype=float, copy=True)
+    pose[:3, 3] = flange[:3, 3] + flange[:3, :3] @ np.asarray(tool_offset, dtype=float)
+    return pose
+
+
 def rotation_to_rpy_deg(r: np.ndarray) -> tuple[float, float, float]:
     # Same convention as rpy_matrix: R = Rz(yaw) Ry(pitch) Rx(roll)
     sy = math.hypot(r[0, 0], r[1, 0])
@@ -384,9 +393,14 @@ class VP6242Model:
             out[joint.name] = link_poses[joint.parent] @ joint.origin
         return out
 
-    def tcp_pose(self, joint_deg: dict[str, float]) -> np.ndarray:
+    def tcp_pose(self, joint_deg: dict[str, float], tool_offset=None) -> np.ndarray:
+        """J6 flange (tool0) pose, optionally moved by a tool offset in metres.
+
+        The offset is expressed in the flange frame and only translates the
+        point; the tool frame keeps the flange orientation.
+        """
         poses = self.forward_kinematics(joint_deg)
-        return poses.get("tool0", poses.get("link6", np.eye(4)))
+        return tool_pose(poses.get("tool0", poses.get("link6", np.eye(4))), tool_offset)
 
     def solve_tcp_ik(
         self,
@@ -395,6 +409,7 @@ class VP6242Model:
         keep_z_down: bool = False,
         down_axis: int | None = None,
         max_iterations: int = 80,
+        tool_offset=None,
     ) -> IKSolution:
         target_xyz = np.asarray(target_xyz, dtype=float)
         q = self._arm_angle_array(start_deg)
@@ -405,7 +420,7 @@ class VP6242Model:
         damping = 0.002
 
         def residual(values: np.ndarray) -> np.ndarray:
-            tcp = self.tcp_pose(self._arm_angle_dict(values))
+            tcp = self.tcp_pose(self._arm_angle_dict(values), tool_offset)
             position_error = target_xyz - tcp[:3, 3]
             if orientation_axis is None:
                 return position_error
@@ -474,7 +489,7 @@ class VP6242Model:
                 break
             q = best_q
 
-        tcp = self.tcp_pose(self._arm_angle_dict(q))
+        tcp = self.tcp_pose(self._arm_angle_dict(q), tool_offset)
         position_error = float(np.linalg.norm(target_xyz - tcp[:3, 3]))
         z_axis = tcp[:3, 2]
         z_norm = np.linalg.norm(z_axis)

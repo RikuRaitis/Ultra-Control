@@ -14,6 +14,7 @@ class RobotWorker(QObject):
     message = Signal(str)
     stale = Signal()
     request_finished = Signal()
+    move_result = Signal(bool)  # True when the controller accepted the move.
     robs_slave_finished = Signal()
     motor_finished = Signal()
 
@@ -43,13 +44,16 @@ class RobotWorker(QObject):
     def set_collision_guard(self, enabled):
         self.collision_guard_enabled = enabled
 
-    def _validate_collision_path(self, current, targets):
+    def _validate_collision_path(self, current, targets, path="joint"):
         if not self.collision_guard_enabled:
             return
         if self.collision_checker is None:
             raise MotionRejected("Self-collision guard unavailable; no move sent")
         try:
-            self.collision_checker.validate_path(current, targets, cancelled=self._move_cancelled.is_set)
+            options = {"cancelled": self._move_cancelled.is_set}
+            if path != "joint":
+                options["path"] = path
+            self.collision_checker.validate_path(current, targets, **options)
             self._check_move_cancelled()
             fresh = self.client.get_joint_positions()
             if len(fresh) < 6 or not all(abs(a - b) <= 0.01 for a, b in zip(current[:6], fresh[:6])):
@@ -179,19 +183,24 @@ class RobotWorker(QObject):
             self.motor_finished.emit()
 
     @Slot(object, float)
-    def move(self, targets, speed):
+    @Slot(object, float, str)
+    def move(self, targets, speed, path="joint"):
         if not self.client.is_connected():
             self.message.emit("Move rejected: robot disconnected")
+            self.move_result.emit(False)
             self.request_finished.emit()
             return
+        accepted = False
         try:
+            if path not in ("joint", "linear"):
+                raise MotionRejected(f"Unknown path type {path!r}")
             # Validate the requested target before changing motor state.
             current = self.client.get_joint_positions()
             validate_move(targets, current, speed)
             status = self.client.motion_status()
             if not status.can_execute:
                 raise MotionRejected(status.reason)
-            self._validate_collision_path(current, targets)
+            self._validate_collision_path(current, targets, path)
             self._check_move_cancelled()
             if status.motors_on is False:
                 self.message.emit("Execute target: turning motors ON")
@@ -202,9 +211,13 @@ class RobotWorker(QObject):
                     raise MotionRejected("Motor ON or motion readiness not confirmed; no move sent")
                 # Re-check if enabling the motors changed the measured starting pose.
                 if any(abs(a - b) > 0.01 for a, b in zip(current[:6], snapshot.joints[:6])):
-                    self._validate_collision_path(snapshot.joints, targets)
+                    self._validate_collision_path(snapshot.joints, targets, path)
             self._check_move_cancelled()
-            self.message.emit(self.client.move_joints(targets, speed))
+            if path == "joint":
+                self.message.emit(self.client.move_joints(targets, speed))
+            else:
+                self.message.emit(self.client.move_joints(targets, speed, path=path))
+            accepted = True
             self.state.emit(self.read_state())
         except (ValueError, MotionRejected) as exc:
             self.message.emit(f"Move rejected: {exc}")
@@ -213,6 +226,7 @@ class RobotWorker(QObject):
         except Exception as exc:
             self.fail("Move request failed", exc)
         finally:
+            self.move_result.emit(accepted)
             self.request_finished.emit()
 
     @Slot()

@@ -35,7 +35,8 @@ class PreviewControlTests(unittest.TestCase):
     def assert_cartesian_matches_joints(self):
         window = self.window
         joints = {f"joint{i}": spin.value() for i, spin in enumerate(window.joint_spins, 1)}
-        expected = window.robot_view.model.tcp_pose(joints)[:3, 3] * 1000
+        expected = window.robot_view.model.tcp_pose(
+            joints, window.robot_view.cartesian_offset())[:3, 3] * 1000
         np.testing.assert_allclose([spin.value() for spin in window.xyz], expected, atol=0.051)
         self.assertEqual([slider.value() for slider in window.xyz_sliders],
                          [round(spin.value()) for spin in window.xyz])
@@ -45,6 +46,8 @@ class PreviewControlTests(unittest.TestCase):
         window = self.window
         commands = []
         window.move_requested.connect(lambda *args: commands.append(args))
+        # Independent of the saved tool settings: the Z check below is for the flange.
+        window.cartesian_at_tool.setChecked(False)
         self.assert_cartesian_matches_joints()
         with patch.object(window.robot_view, "solve_target_xyz_mm") as solve:
             for spin, value in zip(window.joint_spins, [10, 120, 120, 15, 5, 25]):
@@ -86,6 +89,62 @@ class PreviewControlTests(unittest.TestCase):
             solve.assert_not_called()
         self.assertEqual(window.axis_down.currentText(), "None")
         self.assert_cartesian_matches_joints()
+
+    def test_move_request_carries_selected_path_type(self):
+        window = self.window
+        commands = []
+        window.move_requested.connect(lambda *args: commands.append(args))
+        window.path_type.setCurrentIndex(window.path_type.findData("linear"))
+        window.execute.setEnabled(True)
+        window.execute_target()
+        self.assertEqual(commands[-1][2], "linear")
+        self.assertEqual(window.path_type.itemText(0), "Joint (arc)")
+
+    def test_tool_reference_moves_cartesian_point_not_joints(self):
+        window = self.window
+        view = window.robot_view
+        for spin, value in zip(window.tool_offset, (10, 100, 50)):
+            spin.setValue(value)
+        window.joint_spins[0].setValue(30)
+        joints = [spin.value() for spin in window.joint_spins]
+        window.cartesian_at_tool.setChecked(False)
+        self.assertIsNone(view.cartesian_offset())
+        self.assert_cartesian_matches_joints()
+        flange_pose = view.model.tcp_pose(view.target)
+        flange = [spin.value() for spin in window.xyz]
+        window.cartesian_at_tool.setChecked(True)
+        self.assertEqual([spin.value() for spin in window.joint_spins], joints)
+        self.assert_cartesian_matches_joints()
+        expected = np.asarray(flange) + flange_pose[:3, :3] @ np.array([10., 100., 50.])
+        np.testing.assert_allclose([spin.value() for spin in window.xyz], expected, atol=0.051)
+        self.assertIn("tool head", window.cartesian_label.text())
+        window.tool_offset[2].setValue(80)
+        self.assertEqual([spin.value() for spin in window.joint_spins], joints)
+        self.assert_cartesian_matches_joints()
+
+    def test_cartesian_edit_solves_for_tool_head(self):
+        window = self.window
+        window.cartesian_at_tool.setChecked(True)
+        window.joint_spins[1].setValue(20)
+        target = [spin.value() for spin in window.xyz]
+        target[0] -= 20
+        window.xyz[0].setValue(target[0])
+        joints = {f"joint{i}": spin.value() for i, spin in enumerate(window.joint_spins, 1)}
+        reached = window.robot_view.model.tcp_pose(joints, window.robot_view.cartesian_offset())[:3, 3] * 1000
+        np.testing.assert_allclose(reached, target, atol=1.0)
+
+    def test_tool_axes_follow_tool_point_and_visibility(self):
+        window = self.window
+        view = window.robot_view
+        window.cartesian_at_tool.setChecked(False)
+        tcp = view.model.tcp_pose(view.target)
+        expected = tcp[:3, 3] + tcp[:3, :3] @ (np.array(window.tool_offset_mm()) / 1000)
+        np.testing.assert_allclose(view.tool_axis_items[1].pos[0], expected, atol=1e-9)
+        np.testing.assert_allclose(view.tool_link_items[1].pos, [tcp[:3, 3], expected], atol=1e-9)
+        window.show_tool_axes.setChecked(False)
+        self.assertTrue(all(not item.visible() for item in view.tool_axis_items + view.tool_link_items))
+        window.show_tool_axes.setChecked(True)
+        self.assertTrue(all(item.visible() for item in view.tool_axis_items + view.tool_link_items))
 
     def test_opacity_is_independent_and_survives_pose_updates(self):
         window = self.window

@@ -39,6 +39,37 @@ class ReachabilityTests(unittest.TestCase):
             np.testing.assert_allclose((perturbed[:, :3, 3] - tcp[:, :3, 3]) / 1e-6,
                                        jacobian[:, :, joint], atol=1e-6)
 
+    def test_tool_offset_fk_and_jacobian_match_model(self):
+        offset = np.array([0.0, 0.1, 0.05])
+        kinematics = WorkspaceKinematics(self.model, config.JOINT_LIMITS, offset)
+        q = np.radians([[15, -30, 90, 20, 100, 30], [-80, 45, 40, -90, -100, 180]])
+        tcp, origins, axes = kinematics.forward(q)
+        for index in range(len(q)):
+            reference = self.model.tcp_pose(dict(zip(kinematics.names, np.degrees(q[index]))), offset)
+            np.testing.assert_allclose(tcp[index], reference, atol=1e-12)
+        jacobian = np.cross(axes, tcp[:, None, :3, 3] - origins).transpose(0, 2, 1)
+        stepped = q.copy()
+        stepped[:, 5] += 1e-6
+        perturbed, _, _ = kinematics.forward(stepped)
+        np.testing.assert_allclose((perturbed[:, :3, 3] - tcp[:, :3, 3]) / 1e-6,
+                                   jacobian[:, :, 5], atol=1e-6)
+        known = dict(zip(kinematics.names, [0, -20, 100, 0, 100, 0]))
+        target = self.model.tcp_pose(known, offset)[:3, 3]
+        good, solved = kinematics.solve(target[None, :], np.radians([5, -25, 105, 5, 95, 5]), 2)
+        self.assertTrue(good[0])
+        result = self.model.tcp_pose(dict(zip(kinematics.names, np.degrees(solved[0]))), offset)
+        self.assertLess(np.linalg.norm(result[:3, 3] - target), 0.001)
+
+    def test_model_ik_targets_tool_point(self):
+        offset = np.array([0.0, 0.1, 0.05])
+        known = dict(zip(self.kinematics.names, [10, -20, 100, 0, 80, 30]))
+        target = self.model.tcp_pose(known, offset)[:3, 3]
+        start = dict(zip(self.kinematics.names, [5, -15, 95, 5, 75, 25]))
+        solution = self.model.solve_tcp_ik(target, start, tool_offset=offset)
+        self.assertTrue(solution.converged)
+        reached = self.model.tcp_pose(solution.joint_deg, offset)[:3, 3]
+        self.assertLess(np.linalg.norm(reached - target), 0.001)
+
     def test_solutions_obey_each_axis_and_limits(self):
         for axis, angles in ((None, [0, -30, 90, 0, 100, 0]),
                              (2, [0, -20, 100, 0, 100, 0]),

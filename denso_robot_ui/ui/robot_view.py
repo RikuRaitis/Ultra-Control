@@ -11,7 +11,7 @@ from PySide6.QtGui import QVector3D, QColor, QFont, QPainter, QPen
 from PySide6.QtCore import Qt, QPointF, QRectF
 from PySide6.QtWidgets import QWidget, QVBoxLayout, QPushButton
 
-from .robot_model import VP6242Model
+from .robot_model import VP6242Model, tool_pose
 
 LINK_COLORS = {
     "base_link": (0.28, 0.30, 0.32, 1.0), "link1": (0.82, 0.84, 0.86, 1.0),
@@ -20,6 +20,9 @@ LINK_COLORS = {
     "link6": (0.20, 0.20, 0.21, 1.0),
 }
 AXIS_COLORS = ((1.0, 0.2, 0.2), (0.2, 1.0, 0.2), (0.3, 0.5, 1.0))
+POINT_COLOR = (1.0, 0.62, 0.1, 1.0)
+POINT_UNREACHABLE_COLOR = (1.0, 0.25, 0.25, 1.0)
+POINT_PATH_COLOR = (1.0, 0.45, 0.85, 0.9)
 
 
 def _register_robot_lighting():
@@ -143,8 +146,28 @@ class RobotView(QWidget):
             self.view.addItem(ghost)
             self.solid_items.append((visual, solid))
             self.target_items.append((visual, ghost))
+        # Tool point in the J6 flange frame (metres) and whether Cartesian targets use it.
+        self.tool_offset = np.zeros(3)
+        self.cartesian_at_tool = False
         self.joint_center_items = []
         self.tcp_axis_items = []
+        self.tool_axis_items = []
+        self.tool_link_items = []
+        for alpha in (1.0, 0.45):
+            # Tool head: longer, brighter axes than the flange TCP axes, plus a grey
+            # flange-to-tool connector. A tool mesh can later attach to the same frame.
+            tool_axes = gl.GLLinePlotItem(
+                pos=np.zeros((6, 3)), color=self._tool_axis_colors(alpha),
+                width=4, mode="lines", glOptions="additive")
+            tool_link = gl.GLLinePlotItem(
+                pos=np.zeros((2, 3)), color=(0.75, 0.75, 0.78, alpha),
+                width=2, mode="lines", glOptions="additive")
+            tool_axes.setDepthValue(2)
+            tool_link.setDepthValue(2)
+            self.view.addItem(tool_link)
+            self.view.addItem(tool_axes)
+            self.tool_axis_items.append(tool_axes)
+            self.tool_link_items.append(tool_link)
         for alpha in (1.0, 0.45):
             centers = gl.GLScatterPlotItem(
                 pos=np.zeros((6, 3)), color=(1.0, 0.8, 0.15, alpha),
@@ -160,6 +183,19 @@ class RobotView(QWidget):
             self.view.addItem(axes)
             self.joint_center_items.append(centers)
             self.tcp_axis_items.append(axes)
+        # Saved points (tool-head positions) and the estimated path between them.
+        self.points_path_item = gl.GLLinePlotItem(
+            pos=np.zeros((2, 3)), color=POINT_PATH_COLOR, width=2, mode="lines", glOptions="additive")
+        self.points_item = gl.GLScatterPlotItem(
+            pos=np.zeros((1, 3)), color=POINT_COLOR, size=11, pxMode=True, glOptions="additive")
+        self.points_path_item.setVisible(False)
+        self.points_item.setVisible(False)
+        for item in (self.points_path_item, self.points_item):
+            item.setDepthValue(3)
+            self.view.addItem(item)
+        self.point_label_items = []
+        self._points_visible = True
+        self._has_points = self._has_path = False
         self.update_poses()
 
     def _add_world_axes(self):
@@ -190,6 +226,24 @@ class RobotView(QWidget):
                 self.view.addItem(item)
                 self.world_axis_items.append(item)
 
+    @staticmethod
+    def _tool_axis_colors(alpha):
+        return np.repeat(np.array([(*color, alpha) for color in AXIS_COLORS]), 2, axis=0)
+
+    def set_tool(self, offset_mm, cartesian_at_tool):
+        """Set the tool point (mm, J6 flange frame) and the Cartesian reference point."""
+        self.tool_offset = np.asarray(offset_mm, dtype=float) / 1000.0
+        self.cartesian_at_tool = bool(cartesian_at_tool)
+        self.update_poses()
+
+    def cartesian_offset(self):
+        """Tool offset (metres) for Cartesian targets, or None for the J6 flange."""
+        return self.tool_offset.copy() if self.cartesian_at_tool else None
+
+    def set_tool_axes_visible(self, visible):
+        for item in self.tool_axis_items + self.tool_link_items:
+            item.setVisible(visible)
+
     def set_joint_centers_visible(self, visible):
         for item in self.joint_center_items:
             item.setVisible(visible)
@@ -208,6 +262,8 @@ class RobotView(QWidget):
         self.joint_center_items[overlay_index].setData(color=(1.0, 0.8, 0.15, marker_alpha))
         self.tcp_axis_items[overlay_index].setData(
             color=np.repeat(np.array([(*color, marker_alpha) for color in AXIS_COLORS]), 2, axis=0))
+        self.tool_axis_items[overlay_index].setData(color=self._tool_axis_colors(marker_alpha))
+        self.tool_link_items[overlay_index].setData(color=(0.75, 0.75, 0.78, marker_alpha))
 
     def set_live_opacity(self, alpha):
         self._set_robot_opacity(self.solid_items, 0, alpha)
@@ -241,6 +297,40 @@ class RobotView(QWidget):
                 size=2, pxMode=True, glOptions="translucent")
             self.view.addItem(self.reach_points_item)
 
+    def set_points(self, points_mm, names, reachable, paths_mm):
+        """Show point markers with name labels and the path segments between them (mm)."""
+        for item in self.point_label_items:
+            self.view.removeItem(item)
+        self.point_label_items = []
+        points = np.asarray(points_mm, dtype=float).reshape(-1, 3) / 1000.0
+        self._has_points = len(points) > 0
+        if self._has_points:
+            colors = np.array([POINT_COLOR if ok else POINT_UNREACHABLE_COLOR for ok in reachable])
+            self.points_item.setData(pos=points, color=colors)
+            for name, position, ok in zip(names, points, reachable):
+                label = gl.GLTextItem(
+                    pos=position + np.array([0.0, 0.0, 0.015]), text=name if ok else f"{name} (unreachable)",
+                    color=QColor.fromRgbF(*(POINT_COLOR if ok else POINT_UNREACHABLE_COLOR)),
+                    font=QFont("Segoe UI", 10, QFont.Bold))
+                label.setDepthValue(3)
+                label.setVisible(self._points_visible)
+                self.view.addItem(label)
+                self.point_label_items.append(label)
+        # Each polyline becomes line pairs so separate segments are not joined.
+        pairs = [np.repeat(np.asarray(p, dtype=float) / 1000.0, 2, axis=0)[1:-1]
+                 for p in paths_mm if len(p) >= 2]
+        self._has_path = bool(pairs)
+        if pairs:
+            self.points_path_item.setData(pos=np.vstack(pairs))
+        self.set_points_visible(self._points_visible)
+
+    def set_points_visible(self, visible):
+        self._points_visible = bool(visible)
+        self.points_item.setVisible(self._points_visible and self._has_points)
+        self.points_path_item.setVisible(self._points_visible and self._has_path)
+        for item in self.point_label_items:
+            item.setVisible(self._points_visible)
+
     def set_tcp_axes_visible(self, visible):
         for item in self.tcp_axis_items:
             item.setVisible(visible)
@@ -264,24 +354,32 @@ class RobotView(QWidget):
             item.setTransform(pg.Transform3D(np.asarray(current[visual.link] @ visual.origin, dtype=float)))
         for visual, item in self.target_items:
             item.setTransform(pg.Transform3D(np.asarray(target[visual.link] @ visual.origin, dtype=float)))
-        for poses, centers, axes in zip(
-                (current, target), self.joint_center_items, self.tcp_axis_items):
+        for poses, centers, axes, tool_axes, tool_link in zip(
+                (current, target), self.joint_center_items, self.tcp_axis_items,
+                self.tool_axis_items, self.tool_link_items):
             centers.setData(pos=np.array([
                 (poses[joint.parent] @ joint.origin)[:3, 3]
                 for joint in self.model.arm_joints
             ]))
             tcp = poses.get("tool0", poses["link6"])
-            origin = tcp[:3, 3]
-            segments = np.empty((6, 3))
-            segments[::2] = origin
-            segments[1::2] = origin + 0.06 * tcp[:3, :3].T
-            axes.setData(pos=segments)
+            axes.setData(pos=self._axis_segments(tcp, 0.06))
+            tool = tool_pose(tcp, self.tool_offset)
+            tool_axes.setData(pos=self._axis_segments(tool, 0.08))
+            tool_link.setData(pos=np.array([tcp[:3, 3], tool[:3, 3]]))
+
+    @staticmethod
+    def _axis_segments(pose, length):
+        segments = np.empty((6, 3))
+        segments[::2] = pose[:3, 3]
+        segments[1::2] = pose[:3, 3] + length * pose[:3, :3].T
+        return segments
 
     def target_tcp_mm(self):
-        return self.model.tcp_pose(self.target)[:3, 3] * 1000.0
+        return self.model.tcp_pose(self.target, self.cartesian_offset())[:3, 3] * 1000.0
 
     def solve_target_xyz_mm(self, xyz_mm, down_axis=None):
-        solution = self.model.solve_tcp_ik(np.asarray(xyz_mm, dtype=float) / 1000.0, self.target, down_axis=down_axis)
+        solution = self.model.solve_tcp_ik(np.asarray(xyz_mm, dtype=float) / 1000.0, self.target,
+                                           down_axis=down_axis, tool_offset=self.cartesian_offset())
         self.target = solution.joint_deg
         self.update_poses()
         return [self.target[f"joint{i}"] for i in range(1, 7)], solution

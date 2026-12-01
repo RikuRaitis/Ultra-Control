@@ -293,7 +293,12 @@ class DensoRobotClient:
             return status(False, "Stopping…" if self._stop_requested else "Moving…", True)
         return status(True, "Motors ON; RobSlave running. Ready for a joint move.")
 
-    def move_joints(self, targets, speed):
+    PATH_COMP = {"joint": 1, "linear": 2}
+
+    def move_joints(self, targets, speed, path="joint"):
+        if path not in self.PATH_COMP:
+            raise MotionRejected(f"Unknown path type {path!r}")
+        comp = self.PATH_COMP[path]
         self._require_connection()
         if self._motion_active or self._motion_uncertain:
             raise MotionRejected("A move is already active or its outcome is uncertain")
@@ -324,15 +329,19 @@ class DensoRobotClient:
         self._motion_active = True  # Set before sending: timeout is ambiguous.
         self._motion_started = time.monotonic()
         self._stop_requested = False
-        LOG.info("Sending RC7 joint move: %s; external speed <= %.3f%%", pose, actual_speed)
+        LOG.info("Sending RC7 %s move (comp=%d): %s; external speed <= %.3f%%",
+                 path, comp, pose, actual_speed)
         try:
             # RC7 Guide pp.48-49: PTP=1, BSTR joint pose, NEXT returns without
             # waiting for the move to finish. No automatic retries on BUSY.
-            self._client.robot_move(self._robot, 1, pose, "NEXT")
+            # Linear uses comp=2 with the same joint pose, so the end pose is the
+            # exact joint target and the controller computes the straight line for
+            # its active tool. comp=2 is unverified against the RC7 guide.
+            self._client.robot_move(self._robot, comp, pose, "NEXT")
         except Exception as exc:
             self._motion_uncertain = True
             raise MotionUncertain("Move response failed; outcome unknown. Do not retry; use Stop/physical controls.") from exc
-        return "Move accepted; waiting for controller MotionComp"
+        return f"{path.capitalize()} move accepted; waiting for controller MotionComp"
 
     def halt(self):
         self._require_connection()

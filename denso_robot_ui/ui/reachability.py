@@ -19,7 +19,9 @@ class ReachSurface:
 class WorkspaceKinematics:
     """Vectorized FK/Jacobians for independent, joint-limited IK samples."""
 
-    def __init__(self, model, joint_limits):
+    def __init__(self, model, joint_limits, tool_offset=None):
+        # Tool point in the J6 flange frame (metres); zero means the flange itself.
+        self.tool_offset = np.zeros(3) if tool_offset is None else np.asarray(tool_offset, dtype=float)
         parents = {joint.child: joint for joint in model.joints}
         chain = []
         link = "tool0"
@@ -45,6 +47,7 @@ class WorkspaceKinematics:
             if all(np.linalg.norm(np.cross(axis, center - origin)) < 1e-10
                    for origin, axis in previous):
                 radius = sum(np.linalg.norm(j.origin[:3, 3]) for j in self.chain[index + 1:])
+                radius += np.linalg.norm(self.tool_offset)
                 self.bounds.append((center, radius))
             if joint.name in self.names:
                 previous.append((center, pose[:3, :3] @ joint.axis))
@@ -65,6 +68,7 @@ class WorkspaceKinematics:
             rotation = (np.cos(angle) * np.eye(3) +
                         (1 - np.cos(angle)) * np.outer(axis, axis) + np.sin(angle) * skew)
             pose[:, :3, :3] = pose[:, :3, :3] @ rotation
+        pose[:, :3, 3] += pose[:, :3, :3] @ self.tool_offset
         return pose, np.stack(origins, axis=1), np.stack(axes, axis=1)
 
     def solve(self, targets, seed, down_axis, cancelled=lambda: False):
@@ -124,15 +128,16 @@ def surface_from_mask(x, y, z_mm, reachable, spacing_mm, self_collision_checked=
 def calculate_surface(model, joint_limits, z_mm, start_deg, down_axis,
                       bounds=((-650., 650.), (-650., 650.)), spacing_mm=10.,
                       cancelled=lambda: False, progress=lambda value: None,
-                      check_self_collision=False, collision_checker=None):
+                      check_self_collision=False, collision_checker=None, tool_offset=None):
     """Multi-start IK, optionally filtering endpoint poses through the collision guard.
 
     A point is retained if any attempted IK configuration passes. This does not
     certify a path from the current pose or between neighbouring surface points.
+    With ``tool_offset`` (metres, J6 flange frame) the surface is for the tool point.
     """
     if check_self_collision and collision_checker is None:
         raise ValueError("Self-collision guard unavailable; reachable area was not calculated")
-    kinematics = WorkspaceKinematics(model, joint_limits)
+    kinematics = WorkspaceKinematics(model, joint_limits, tool_offset)
     x, y = [np.linspace(lo, hi, int(np.ceil((hi - lo) / spacing_mm)) + 1) for lo, hi in bounds]
     xx, yy = np.meshgrid(x, y)
     targets = np.column_stack((xx.ravel(), yy.ravel(), np.full(xx.size, z_mm))) / 1000.
@@ -190,18 +195,20 @@ class ReachabilityWorker(QThread):
     failed = Signal(str)
 
     def __init__(self, model, joint_limits, z_mm, start_deg, down_axis, bounds, parent=None,
-                 *, check_self_collision=False, collision_checker=None):
+                 *, check_self_collision=False, collision_checker=None, tool_offset=None):
         super().__init__(parent)
         self.arguments = (model, joint_limits, z_mm, dict(start_deg), down_axis, bounds)
         self.check_self_collision = check_self_collision
         self.collision_checker = collision_checker
+        self.tool_offset = None if tool_offset is None else tuple(tool_offset)
 
     def run(self):
         try:
             surface = calculate_surface(*self.arguments, cancelled=self.isInterruptionRequested,
                                         progress=self.progress.emit,
                                         check_self_collision=self.check_self_collision,
-                                        collision_checker=self.collision_checker)
+                                        collision_checker=self.collision_checker,
+                                        tool_offset=self.tool_offset)
             if surface is not None and not self.isInterruptionRequested():
                 self.result.emit(surface)
         except Exception as exc:

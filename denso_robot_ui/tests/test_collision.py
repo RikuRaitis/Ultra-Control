@@ -25,6 +25,9 @@ CLEAR = [0., 0., 19., 0., 0., 0.]
 COLLIDING = [0., 120., 120., 0., 0., 0.]
 PATH_START = [0., -113.057, 139.259, 65.685, -81.077, 0.]
 PATH_END = [0., -93.701, 20.241, -139.615, -100.651, 0.]
+# Arm reaching forward, clear of shoulder/elbow/wrist singularities.
+LINEAR_START = [0., 30., 100., 0., 50., 0.]
+LINEAR_END = [25., 45., 85., 10., 40., 15.]
 _checker = None
 
 
@@ -57,6 +60,34 @@ class CollisionGeometryTests(unittest.TestCase):
         self.assertEqual(guard.collisions(PATH_END), ())
         with self.assertRaisesRegex(MotionRejected, "path at"):
             guard.validate_path(PATH_START, PATH_END)
+
+    def test_linear_path_follows_straight_flange_line(self):
+        guard = checker()
+        start = np.array(LINEAR_START)
+        end = np.array(LINEAR_END)
+        samples = guard.linear_path(start, end)
+        flange = lambda q: guard.model.tcp_pose(guard._joint_dict(q))[:3, 3]
+        first, last = flange(start), flange(end)
+        direction = (last - first) / np.linalg.norm(last - first)
+        for q in samples:
+            offset = flange(q) - first
+            self.assertLess(np.linalg.norm(offset - direction * (offset @ direction)), 0.0006)
+        np.testing.assert_allclose(samples[-1], end, atol=0.5)
+        self.assertGreater(len(samples), 10)
+        guard.validate_path(start, end, path="linear")
+
+    def test_linear_path_rejects_other_configuration_and_unknown_type(self):
+        guard = checker()
+        start = np.array(LINEAR_START)
+        # Same flange pose with the wrist flipped: no straight line can reach it.
+        flipped = start + np.array([0., 0., 0., 180., 0., 180.])
+        flipped[4] = -start[4]
+        np.testing.assert_allclose(guard.model.tcp_pose(guard._joint_dict(flipped)),
+                                   guard.model.tcp_pose(guard._joint_dict(start)), atol=1e-9)
+        with self.assertRaisesRegex(MotionRejected, "different arm configuration"):
+            guard.validate_path(start, flipped, path="linear")
+        with self.assertRaisesRegex(MotionRejected, "Unknown path type"):
+            guard.validate_path(start, flipped, path="circle")
 
     def test_invalid_geometry_solver_failure_and_cancellation(self):
         guard = checker()
@@ -123,6 +154,21 @@ class CollisionWorkerTests(unittest.TestCase):
         self.worker.set_collision_guard(False)
         self.worker.move(COLLIDING, 1)
         self.assertEqual(self.client.move_joints.call_count, 2)
+
+    def test_linear_path_is_checked_and_sent_as_linear(self):
+        self.client._joints = list(LINEAR_START)
+        target = list(LINEAR_END)
+        guard = Mock(wraps=checker())
+        self.worker.collision_checker = guard
+        self.worker.move(target, 1, "linear")
+        self.assertEqual(guard.validate_path.call_args.kwargs["path"], "linear")
+        self.assertEqual(self.client.move_joints.call_args.kwargs, {"path": "linear"})
+        self.assertEqual(self.client.last_path, "linear")
+        self.client.halt()
+        self.client.move_joints.reset_mock()
+        self.worker.move(target, 1, "spiral")
+        self.client.move_joints.assert_not_called()
+        self.assertTrue(any("Unknown path type" in text for text in self.messages))
 
     def test_changed_pose_after_motor_enable_is_rechecked(self):
         original = self.client.set_motors

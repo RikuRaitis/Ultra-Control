@@ -78,6 +78,18 @@ class MotionTests(unittest.TestCase):
         self.values["@PROTECTIVE_STOP"] = 0
         self.assertFalse(self.client.motion_status().safety_ok)
 
+    def test_linear_move_uses_comp_2_with_same_joint_pose(self):
+        self.assertIn("Linear", self.client.move_joints(self.targets, 1., path="linear"))
+        self.wire.robot_move.assert_called_once_with(
+            self.client._robot, 2,
+            "@0 J(-80.00000000,-31.00000000,83.00000000,14.00000000,66.00000000,140.50000000)", "NEXT")
+
+    def test_unknown_path_type_sends_nothing(self):
+        with self.assertRaises(MotionRejected):
+            self.client.move_joints(self.targets, 1., path="circle")
+        self.wire.robot_move.assert_not_called()
+        self.wire.robot_execute.assert_not_called()
+
     def test_single_documented_joint_move_and_speed_type(self):
         self.client.move_joints(self.targets, 1.)
         self.wire.robot_move.assert_called_once_with(

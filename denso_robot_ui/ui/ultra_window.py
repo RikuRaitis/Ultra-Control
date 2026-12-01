@@ -1,18 +1,29 @@
 """Ultra-style RC7 control window. Network work remains in RobotWorker."""
 from __future__ import annotations
+from collections import deque
 import logging
+import re
 import time
-from PySide6.QtCore import QThread, Signal, Slot, Qt, QSignalBlocker
+from PySide6.QtCore import QThread, QTimer, QUrl, Signal, Slot, Qt, QSignalBlocker
+from PySide6.QtGui import QDesktopServices
+import numpy as np
 from PySide6.QtWidgets import (QMainWindow, QWidget, QHBoxLayout, QVBoxLayout, QGridLayout,
     QGroupBox, QLabel, QLineEdit, QSpinBox, QDoubleSpinBox, QPushButton, QCheckBox,
-    QComboBox, QScrollArea, QPlainTextEdit, QSlider)
+    QComboBox, QScrollArea, QSlider, QToolButton, QTabWidget, QTableWidget,
+    QTableWidgetItem, QHeaderView, QAbstractItemView)
 from .. import config
+from ..logging_setup import LOG_FILE
 from ..robot.robot_worker import RobotWorker
 from ..robot.collision import SelfCollisionChecker
 from .robot_view import RobotView
 from .reachability import ReachabilityWorker
+from .point_paths import tool_path_mm
 
 LOG = logging.getLogger(__name__)
+STATUS_HISTORY = 10
+SEQUENCE_REACHED_DEG = 0.1  # Every joint within this of the point before moving on.
+WARNING_WORDS = re.compile(r"reject|fail|error|blocked|uncertain|unavailable|cancel|lost", re.IGNORECASE)
+PATH_TYPES = (("Joint (arc)", "joint"), ("Linear (straight line)", "linear"))
 
 
 class Light(QLabel):
@@ -41,7 +52,7 @@ class FeedbackToggle(QPushButton):
 class UltraWindow(QMainWindow):
     connect_requested = Signal(str, int, int); disconnect_requested = Signal(); rate_requested = Signal(int)
     robs_slave_requested = Signal(bool); motor_requested = Signal(bool)
-    move_requested = Signal(object, float); halt_requested = Signal(); shutdown_requested = Signal()
+    move_requested = Signal(object, float, str); halt_requested = Signal(); shutdown_requested = Signal()
     collision_guard_requested = Signal(bool)
 
     def __init__(self, client, mock=False):
@@ -54,6 +65,7 @@ class UltraWindow(QMainWindow):
         self._collision_setup_error = ""
         self._collision_check_error = ""
         self._collision_pairs = ()
+        self.sequence = None  # Active point run: joints, names, index, repeat, phase.
         self.setWindowTitle("Ultra Control — DENSO RC7M VP-6242E" + (" [MOCK]" if mock else "")); self.resize(1450, 900)
         self._build(); self._start_worker(); self.set_status("Disconnected")
 
@@ -65,9 +77,28 @@ class UltraWindow(QMainWindow):
         except Exception as exc:
             self._collision_setup_error = str(exc)
         scroll = QScrollArea(); scroll.setWidgetResizable(True); panel = QWidget(); self.right = QVBoxLayout(panel); scroll.setWidget(panel); scroll.setMinimumWidth(440); layout.addWidget(scroll, 2)
-        self._connection_box(); self._joint_box(); self._view_settings()
-        self.log = QPlainTextEdit(); self.log.setReadOnly(True); self.log.setMaximumBlockCount(150); self.log.setMaximumHeight(125); self.right.addWidget(QLabel("Application log")); self.right.addWidget(self.log); self.right.addStretch()
-        self.statusBar().showMessage("Disconnected")
+        self._connection_box()
+        self.tabs = QTabWidget(); self.right.addWidget(self.tabs)
+        self._tool_box(); self._motion_box(); self._joint_box(); self._points_box(); self._view_settings()
+        self.right.addWidget(self.motion_box)
+        self.right.addStretch()
+        self._status_bar()
+
+    def _status_bar(self):
+        """Latest message on the left; controller state and log access on the right."""
+        bar = self.statusBar()
+        self.recent_messages = deque(maxlen=STATUS_HISTORY)
+        self.status_message = QLabel()
+        self.status_message.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.status_message.setMinimumWidth(1)
+        bar.addWidget(self.status_message, 1)
+        self.controller_state = QLabel("Controller: Disconnected")
+        bar.addPermanentWidget(self.controller_state)
+        self.open_log = QToolButton(); self.open_log.setText("Open log folder")
+        self.open_log.setToolTip(f"Full application log (10 MB max): {LOG_FILE}")
+        self.open_log.clicked.connect(
+            lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(LOG_FILE.parent))))
+        bar.addPermanentWidget(self.open_log)
 
     def _connection_box(self):
         box = QGroupBox("Connection and controller state"); g = QGridLayout(box)
@@ -88,8 +119,46 @@ class UltraWindow(QMainWindow):
         self.rate.valueChanged.connect(self.rate_requested.emit)
         self.right.addWidget(box); self.connection_button.clicked.connect(self.toggle_connection)
 
+    def _tool_box(self):
+        box = QWidget(); g = QGridLayout(box)
+        g.addWidget(QLabel("Tool head position on the J6 flange (flange frame)."), 2, 0, 1, 6)
+        g.setRowStretch(3, 1)
+        self.cartesian_at_tool = QCheckBox("Cartesian target at tool head (off: J6 flange)")
+        self.cartesian_at_tool.setChecked(bool(getattr(config, "CARTESIAN_TARGET_AT_TOOL", True)))
+        self.cartesian_at_tool.setToolTip(
+            "On: X/Y/Z, inverse kinematics and the reachable area use the tool head. "
+            "Off: they use the end of J6. Moves are always sent as joint angles.")
+        g.addWidget(self.cartesian_at_tool, 0, 0, 1, 6)
+        offset = getattr(config, "TOOL_OFFSET_MM", [0.0, 100.0, 50.0])
+        self.tool_offset = []
+        for i, (axis, value) in enumerate(zip("XYZ", offset)):
+            spin = QDoubleSpinBox(); spin.setRange(-500, 500); spin.setDecimals(1); spin.setSuffix(" mm")
+            spin.setValue(float(value)); spin.setAccessibleName(f"Tool offset {axis}")
+            spin.setToolTip(f"Tool head position along the J6 flange {axis} axis.")
+            g.addWidget(QLabel(f"Tool {axis}"), 1, i * 2); g.addWidget(spin, 1, i * 2 + 1)
+            self.tool_offset.append(spin)
+        self.tabs.addTab(box, "Tool settings")
+        self.robot_view.set_tool(self.tool_offset_mm(), self.cartesian_at_tool.isChecked())
+        self.cartesian_at_tool.toggled.connect(self._tool_changed)
+        for spin in self.tool_offset:
+            spin.valueChanged.connect(self._tool_changed)
+
+    def tool_offset_mm(self):
+        return [spin.value() for spin in self.tool_offset]
+
+    def _cartesian_reference(self):
+        return "tool head" if self.cartesian_at_tool.isChecked() else "J6 flange"
+
+    def _tool_changed(self, *_):
+        # Keep the joint target; only the Cartesian reference point moves.
+        self.robot_view.set_tool(self.tool_offset_mm(), self.cartesian_at_tool.isChecked())
+        self.cartesian_label.setText(f"Cartesian target at {self._cartesian_reference()} (preview / inverse kinematics)")
+        self._sync_xyz_from_target()
+        self.invalidate_reachable_area()
+        self._schedule_points_view()
+
     def _joint_box(self):
-        box=QGroupBox("Angles && target"); g=QGridLayout(box); self.joint_spins=[]; self.joint_sliders=[]; self.actual_joint=[]
+        box=QWidget(); g=QGridLayout(box); self.joint_spins=[]; self.joint_sliders=[]; self.actual_joint=[]
         for column, title in enumerate(("", "Min", "Slider", "Max", "Target", "Actual")):
             g.addWidget(QLabel(title),0,column)
         for i,(low,high) in enumerate(config.JOINT_LIMITS.values()):
@@ -103,13 +172,34 @@ class UltraWindow(QMainWindow):
             maximum=QLabel(f"{high:g}°"); maximum.setStyleSheet("color:#777")
             g.addWidget(QLabel(f"J{i+1}"),i+1,0); g.addWidget(minimum,i+1,1); g.addWidget(slider,i+1,2); g.addWidget(maximum,i+1,3); g.addWidget(spin,i+1,4); g.addWidget(actual,i+1,5)
         self._cartesian_controls(g)
-        self.speed=QDoubleSpinBox(); self.speed.setRange(.1,config.MAX_MOTION_SPEED_PERCENT); self.speed.setValue(config.DEFAULT_SPEED_PERCENT); self.speed.setSuffix(" %")
-        g.addWidget(QLabel("Speed limit"),14,0,1,2); g.addWidget(self.speed,14,2)
-        self.execute=QPushButton("Move")
         self.copy_actual=QPushButton("Copy actual \u2192 target")
-        g.addWidget(self.copy_actual,14,3,1,2); g.addWidget(self.execute,14,5)
+        g.addWidget(self.copy_actual,14,0,1,3)
+        self.copy_actual.clicked.connect(self.copy_actual_targets)
+        g.setRowStretch(15, 1)
+        self.tabs.addTab(box, "Angles && target")
+        self.robot_view.set_target([spin.value() for spin in self.joint_spins])
+        self._sync_xyz_from_target()
+        self._refresh_collision_preview()
+
+    def _motion_box(self):
+        """Motion settings shared by the Angles & target and Points tabs."""
+        self.motion_box=QGroupBox("Motion"); g=QGridLayout(self.motion_box)
+        self.path_type=QComboBox()
+        for label, value in PATH_TYPES: self.path_type.addItem(label, value)
+        index=self.path_type.findData(getattr(config, "PATH_TYPE", "joint"))
+        self.path_type.setCurrentIndex(max(0, index))
+        self.path_type.setToolTip(
+            "Joint (arc): every joint moves together; the tool follows a curve.\n"
+            "Linear: the controller moves its active tool point in a straight line "
+            "(J6 flange with controller Tool0, not this app's tool offset). "
+            "Can be rejected near singularities or joint limits.")
+        g.addWidget(QLabel("Path type"),0,0); g.addWidget(self.path_type,0,1,1,3)
+        self.speed=QDoubleSpinBox(); self.speed.setRange(.1,config.MAX_MOTION_SPEED_PERCENT); self.speed.setValue(config.DEFAULT_SPEED_PERCENT); self.speed.setSuffix(" %")
+        g.addWidget(QLabel("Speed limit"),1,0); g.addWidget(self.speed,1,1)
+        self.execute=QPushButton("Move to target")
+        g.addWidget(self.execute,1,2,1,2)
         self.readiness=QLabel("Connect to read readiness"); self.readiness.setWordWrap(True)
-        g.addWidget(self.readiness,15,0,1,6)
+        g.addWidget(self.readiness,2,0,1,4)
         self.self_collision_guard = QCheckBox("Self-collision guard (approximate)")
         self.self_collision_guard.setChecked(config.SELF_COLLISION_GUARD_ENABLED)
         self.self_collision_guard.setToolTip(
@@ -117,15 +207,315 @@ class UltraWindow(QMainWindow):
             "Adjacent links, tooling and surroundings are excluded; controller motion may differ. "
             "This is an additional model check, not a safety guarantee.")
         self.self_collision_guard.toggled.connect(self._collision_guard_changed)
-        g.addWidget(self.self_collision_guard,16,0,1,6)
+        g.addWidget(self.self_collision_guard,3,0,1,4)
         self.collision_status = QLabel()
         self.collision_status.setWordWrap(True)
-        g.addWidget(self.collision_status,17,0,1,6)
-        self.execute.clicked.connect(self.move_or_stop); self.copy_actual.clicked.connect(self.copy_actual_targets)
-        self.right.addWidget(box)
-        self.robot_view.set_target([spin.value() for spin in self.joint_spins])
+        g.addWidget(self.collision_status,4,0,1,4)
+        self.execute.clicked.connect(self.move_or_stop)
+
+    def _points_box(self):
+        # Coalesce edits (typing, add/delete, tool or restriction changes) into one redraw.
+        self.points_view_timer = QTimer(self); self.points_view_timer.setSingleShot(True)
+        self.points_view_timer.setInterval(80)
+        self.points_view_timer.timeout.connect(self.refresh_points_view)
+        page=QWidget(); v=QVBoxLayout(page)
+        note=QLabel("Tool-head positions in robot coordinates (mm). Orientation follows the "
+                    "Restrictions setting on the Angles & target tab.")
+        note.setWordWrap(True); note.setStyleSheet("color:#777"); v.addWidget(note)
+        self.points_table=QTableWidget(0, 4)
+        self.points_table.setHorizontalHeaderLabels(["Name", "X (mm)", "Y (mm)", "Z (mm)"])
+        self.points_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.points_table.verticalHeader().setVisible(False)
+        self.points_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.points_table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.points_table.setMinimumHeight(170)
+        v.addWidget(self.points_table)
+        edit=QGridLayout(); v.addLayout(edit)
+        self.add_point=QPushButton("Add from target"); self.add_point.setToolTip(
+            "Add the current target's tool-head position as a new point.")
+        self.update_point=QPushButton("Set selected from target")
+        self.preview_point=QPushButton("Show selected as target"); self.preview_point.setToolTip(
+            "Solve the selected point with inverse kinematics and show it as the target (no motion).")
+        self.delete_point=QPushButton("Delete")
+        self.point_up=QPushButton("Move up"); self.point_down=QPushButton("Move down")
+        for i, button in enumerate((self.add_point, self.update_point, self.preview_point,
+                                    self.delete_point, self.point_up, self.point_down)):
+            edit.addWidget(button, i // 3, i % 3)
+        run=QGroupBox("Move to points"); r=QGridLayout(run); v.addWidget(run)
+        self.go_point=QPushButton("Go to selected")
+        self.run_points=QPushButton("Run all once")
+        self.cycle_points=QPushButton("Cycle all")
+        self.cycle_points.setToolTip("Repeat all points in order until Stop.")
+        r.addWidget(self.go_point,0,0); r.addWidget(self.run_points,0,1); r.addWidget(self.cycle_points,0,2)
+        self.sequence_status=QLabel("Path type and speed are set under Motion. Stop ends a run.")
+        self.sequence_status.setWordWrap(True)
+        r.addWidget(self.sequence_status,1,0,1,3)
+        v.addStretch()
+        self.tabs.addTab(page, "Points")
+        for point in getattr(config, "POINTS", []) or []:
+            try:
+                self._append_point(str(point["name"]), [float(point[k]) for k in ("x", "y", "z")])
+            except (KeyError, TypeError, ValueError):
+                LOG.warning("Ignoring invalid saved point: %r", point)
+        self.add_point.clicked.connect(self.add_point_from_target)
+        self.update_point.clicked.connect(self.update_point_from_target)
+        self.preview_point.clicked.connect(self.preview_selected_point)
+        self.delete_point.clicked.connect(self.delete_selected_point)
+        self.point_up.clicked.connect(lambda: self.move_selected_point(-1))
+        self.point_down.clicked.connect(lambda: self.move_selected_point(1))
+        self.go_point.clicked.connect(lambda: self.start_sequence(selected_only=True))
+        self.run_points.clicked.connect(lambda: self.start_sequence())
+        self.cycle_points.clicked.connect(lambda: self.start_sequence(repeat=True))
+        self.points_table.itemSelectionChanged.connect(self._update_controls)
+        self.points_table.itemChanged.connect(self._schedule_points_view)  # Renamed point.
+        self.points_table.model().rowsRemoved.connect(self._schedule_points_view)
+        self.path_type.currentIndexChanged.connect(self._schedule_points_view)
+        self.axis_down.currentIndexChanged.connect(self._schedule_points_view)
+
+    # ----- Points -----
+    def _append_point(self, name, xyz, row=None):
+        table = self.points_table
+        row = table.rowCount() if row is None else row
+        table.insertRow(row)
+        table.setItem(row, 0, QTableWidgetItem(name))
+        for column, value in enumerate(xyz, 1):
+            spin = QDoubleSpinBox(); spin.setRange(-650, 900); spin.setDecimals(1)
+            spin.setFrame(False); spin.setValue(value)
+            spin.setAccessibleName(f"Point {name} {'XYZ'[column - 1]}")
+            spin.valueChanged.connect(self._schedule_points_view)
+            table.setCellWidget(row, column, spin)
+        self._schedule_points_view()
+        return row
+
+    def points(self):
+        """[(name, [x, y, z] mm)] in table order."""
+        table = self.points_table
+        result = []
+        for row in range(table.rowCount()):
+            item = table.item(row, 0)
+            result.append(((item.text().strip() if item else "") or f"#{row + 1}",
+                           [table.cellWidget(row, c).value() for c in (1, 2, 3)]))
+        return result
+
+    def _next_point_name(self):
+        used = {name for name, _ in self.points()}
+        for index in range(1, 10_000):
+            name, n = "", index
+            while n:
+                n, rest = divmod(n - 1, 26)
+                name = chr(65 + rest) + name
+            if name not in used:
+                return name
+        return f"P{len(used) + 1}"
+
+    def _target_tool_xyz_mm(self):
+        pose = self.robot_view.model.tcp_pose(self.robot_view.target, self.robot_view.tool_offset)
+        return [round(float(v), 1) for v in pose[:3, 3] * 1000.0]
+
+    def _selected_point_row(self):
+        rows = self.points_table.selectionModel().selectedRows()
+        return rows[0].row() if rows else None
+
+    def add_point_from_target(self):
+        name = self._next_point_name()
+        row = self._append_point(name, self._target_tool_xyz_mm())
+        self.points_table.selectRow(row)
+        self.message(f"Point {name} added at {self._target_tool_xyz_mm()} mm")
+
+    def update_point_from_target(self):
+        row = self._selected_point_row()
+        if row is None:
+            return
+        for column, value in enumerate(self._target_tool_xyz_mm(), 1):
+            self.points_table.cellWidget(row, column).setValue(value)
+        self.message(f"Point {self.points()[row][0]} set to {self._target_tool_xyz_mm()} mm")
+
+    def delete_selected_point(self):
+        row = self._selected_point_row()
+        if row is not None:
+            name = self.points()[row][0]
+            self.points_table.removeRow(row)
+            self.message(f"Point {name} deleted")
+
+    def move_selected_point(self, step):
+        row = self._selected_point_row()
+        if row is None or not 0 <= row + step < self.points_table.rowCount():
+            return
+        name, xyz = self.points()[row]
+        self.points_table.removeRow(row)
+        self.points_table.selectRow(self._append_point(name, xyz, row + step))
+
+    def _solve_point(self, name, xyz, start):
+        """(joint values, joint dict) for one tool-head point; ValueError if unreachable."""
+        solution = self.robot_view.model.solve_tcp_ik(
+            np.asarray(xyz, dtype=float) / 1000.0, start,
+            down_axis=self.selected_down_axis(), tool_offset=self.robot_view.tool_offset)
+        if not solution.converged:
+            raise ValueError(f"point {name} is not reachable with '{self.axis_down.currentText()}' "
+                             f"({solution.position_error * 1000:.1f} mm, "
+                             f"{solution.orientation_error_deg:.1f}° off)")
+        values = [solution.joint_deg[f"joint{i}"] for i in range(1, 7)]
+        for i, value in enumerate(values, 1):
+            low, high = config.JOINT_LIMITS[f"J{i}"]
+            if not low <= value <= high:
+                raise ValueError(f"point {name} needs J{i} = {value:.1f}° outside [{low:g}, {high:g}]")
+        return values, solution.joint_deg
+
+    def _solve_points(self, points, seed):
+        """Joint targets for tool-head points; raises ValueError naming an unreachable point."""
+        joints, start = [], {f"joint{i}": float(v) for i, v in enumerate(seed[:6], 1)}
+        for name, xyz in points:
+            values, start = self._solve_point(name, xyz, start)
+            joints.append(values)
+        return joints
+
+    def _run_seed(self):
+        """Start pose for solving points: live feedback, else the target."""
+        return self.snapshot.joints if self.snapshot else [s.value() for s in self.joint_spins]
+
+    def _schedule_points_view(self, *_):
+        if hasattr(self, "points_view_timer"):
+            self.points_view_timer.start()
+
+    def refresh_points_view(self):
+        """Draw the points and the model's estimate of the path between consecutive ones.
+
+        Points are solved the same way as a run (same seed chain and restriction); an
+        unreachable point is drawn red and the segments to and from it are left out.
+        """
+        points = self.points()
+        start = {f"joint{i}": float(v) for i, v in enumerate(self._run_seed()[:6], 1)}
+        solved = []
+        for name, xyz in points:
+            try:
+                values, start = self._solve_point(name, xyz, start)
+            except ValueError:
+                values = None
+            solved.append(values)
+        path = self.path_type.currentData()
+        segments = []
+        for a, b in zip(solved, solved[1:]):
+            if a is not None and b is not None:
+                try:
+                    segments.append(tool_path_mm(self.robot_view.model, a, b, self.robot_view.tool_offset, path))
+                except ValueError as exc:
+                    LOG.warning("Point path not drawn: %s", exc)
+        self.robot_view.set_points([xyz for _, xyz in points], [name for name, _ in points],
+                                   [values is not None for values in solved], segments)
+
+    def preview_selected_point(self):
+        row = self._selected_point_row()
+        if row is None:
+            return
+        point = self.points()[row]
+        try:
+            joints = self._solve_points([point], [s.value() for s in self.joint_spins])[0]
+        except ValueError as exc:
+            self.message(f"Preview rejected: {exc}")
+            return
+        self._show_joint_target(joints)
+        self.message(f"Target set to point {point[0]} (preview only)")
+
+    def _show_joint_target(self, joints):
+        """Show joint targets without changing the selected restriction."""
+        for spin, slider, value in zip(self.joint_spins, self.joint_sliders, joints):
+            with QSignalBlocker(spin):
+                spin.setValue(value)
+            self._sync_slider(slider, spin.value())
+        self.robot_view.set_target([s.value() for s in self.joint_spins])
         self._sync_xyz_from_target()
         self._refresh_collision_preview()
+        self._update_controls()
+
+    def start_sequence(self, selected_only=False, repeat=False):
+        if self.sequence is not None or not self._can_run:
+            return
+        points = self.points()
+        if selected_only:
+            row = self._selected_point_row()
+            if row is None:
+                self.message("Select a point first")
+                return
+            points = [points[row]]
+        if not points:
+            self.message("Add points first")
+            return
+        try:
+            joints = self._solve_points(points, self._run_seed())
+        except ValueError as exc:
+            self.message(f"Run rejected: {exc}; no move sent")
+            return
+        self._schedule_points_view()  # Redraw from the same start pose as this run.
+        kind = "Cycle" if repeat else "Run" if len(points) > 1 else "Go to"
+        self.sequence = {"names": [name for name, _ in points], "joints": joints, "index": 0,
+                         "repeat": repeat, "cycle": 1, "phase": "idle", "kind": kind, "moved": False}
+        self.message(f"{kind}: {', '.join(self.sequence['names'])} "
+                     f"({self.path_type.currentText()}, {self.speed.value():g}%)")
+        self._send_sequence_move()
+
+    def _send_sequence_move(self):
+        seq = self.sequence
+        joints = seq["joints"][seq["index"]]
+        self._show_joint_target(joints)
+        # Already at this point (duplicate point, Go to the current point, one-point
+        # cycle): the controller would reject a zero-length move, so count it as reached.
+        if self.snapshot and max(abs(a - b) for a, b in zip(self.snapshot.joints[:6], joints)) < 0.01:
+            self._advance_sequence(self.snapshot.joints)
+            return
+        if not self._can_run:
+            self.stop_sequence(f"stopped before point {seq['names'][seq['index']]}: controller not ready "
+                               f"({self.readiness.text()})")
+            return
+        seq["phase"] = "sent"
+        seq["moved"] = True
+        self._update_sequence_status()
+        self.move_pending = True; self._update_controls()
+        self.move_requested.emit(tuple(joints), self.speed.value(), self.path_type.currentData())
+
+    @Slot(bool)
+    def move_result(self, accepted):
+        seq = self.sequence
+        if seq is None or seq["phase"] != "sent":
+            return
+        if accepted:
+            seq["phase"] = "moving"
+        else:
+            self.stop_sequence(f"move to point {seq['names'][seq['index']]} was rejected")
+
+    def _advance_sequence(self, joints):
+        seq = self.sequence
+        target = seq["joints"][seq["index"]]
+        if max(abs(a - b) for a, b in zip(joints[:6], target)) > SEQUENCE_REACHED_DEG:
+            self.stop_sequence(f"point {seq['names'][seq['index']]} was not reached")
+            return
+        seq["index"] += 1
+        if seq["index"] >= len(seq["joints"]):
+            if not seq["repeat"]:
+                self.stop_sequence("complete", warning=False)
+                return
+            if not seq["moved"]:
+                # Every point equals the current pose: cycling would never move.
+                self.stop_sequence("stopped: all points are at the current position")
+                return
+            seq["index"] = 0
+            seq["cycle"] += 1
+            seq["moved"] = False
+        self._send_sequence_move()
+
+    def stop_sequence(self, reason, warning=True):
+        seq, self.sequence = self.sequence, None
+        if seq is not None:
+            text = f"{seq['kind']} {reason}"
+            self.sequence_status.setText(text)
+            self.message(text, logging.WARNING if warning else logging.INFO)
+        self._update_controls()
+
+    def _update_sequence_status(self):
+        seq = self.sequence
+        cycle = f", cycle {seq['cycle']}" if seq["repeat"] else ""
+        self.sequence_status.setText(
+            f"{seq['kind']}: moving to {seq['names'][seq['index']]} "
+            f"({seq['index'] + 1}/{len(seq['names'])}{cycle})")
 
     def _collision_guard_changed(self, enabled):
         self.invalidate_reachable_area()
@@ -160,7 +550,8 @@ class UltraWindow(QMainWindow):
 
     def _cartesian_controls(self, g):
         self.xyz=[]; self.xyz_sliders=[]
-        g.addWidget(QLabel("Cartesian target (preview / inverse kinematics)"),7,0,1,6)
+        self.cartesian_label = QLabel(f"Cartesian target at {self._cartesian_reference()} (preview / inverse kinematics)")
+        g.addWidget(self.cartesian_label,7,0,1,6)
         for i,(axis,lo,hi) in enumerate((("X",-650,650),("Y",-650,650),("Z",-650,900))):
             spin=QDoubleSpinBox(); spin.setRange(lo,hi); spin.setDecimals(1); spin.setSuffix(" mm")
             slider=QSlider(Qt.Horizontal); slider.setRange(round(lo),round(hi)); slider.setSingleStep(1); slider.setPageStep(10)
@@ -199,7 +590,7 @@ class UltraWindow(QMainWindow):
             self.reach_thread.requestInterruption()
         self.robot_view.clear_reach_surface()
         self.clear_reach.setEnabled(False)
-        self.reach_status.setText("Reach preview cleared. Draw again for the current Z / restriction / collision guard.")
+        self.reach_status.setText("Reach preview cleared. Draw again for the current Z / restriction / tool / collision guard.")
 
     def draw_reachable_area(self):
         if self.reach_thread is not None:
@@ -216,13 +607,15 @@ class UltraWindow(QMainWindow):
             return
         self.reach_valid = True
         collision_mode = "self-collision guard ON" if check_collision else "self-collision guard OFF"
-        self.reach_description = f"Z = {self.xyz[2].value():.1f} mm / {self.axis_down.currentText()} / {collision_mode}"
+        self.reach_description = (f"{self._cartesian_reference()} Z = {self.xyz[2].value():.1f} mm / "
+                                  f"{self.axis_down.currentText()} / {collision_mode}")
         self.reach_thread = ReachabilityWorker(
             self.robot_view.model, dict(config.JOINT_LIMITS), self.xyz[2].value(),
             self.robot_view.target, self.selected_down_axis(),
             tuple((spin.minimum(), spin.maximum()) for spin in self.xyz[:2]), self,
             check_self_collision=check_collision,
-            collision_checker=self._collision_checker if check_collision else None)
+            collision_checker=self._collision_checker if check_collision else None,
+            tool_offset=self.robot_view.cartesian_offset())
         self.reach_thread.progress.connect(self.reach_progress)
         self.reach_thread.result.connect(self.show_reachable_area)
         self.reach_thread.failed.connect(self.reach_failed)
@@ -278,8 +671,22 @@ class UltraWindow(QMainWindow):
         self.show_tcp_axes.setToolTip("Model TCP axes: X red, Y green, Z blue. Target preview axes are dimmer.")
         self.show_joint_centers.toggled.connect(self.robot_view.set_joint_centers_visible)
         self.show_tcp_axes.toggled.connect(self.robot_view.set_tcp_axes_visible)
+        self.show_tool_axes = QCheckBox("Show tool axes")
+        self.show_tool_axes.setChecked(bool(getattr(config, "SHOW_TOOL_AXES", True)))
+        self.robot_view.set_tool_axes_visible(self.show_tool_axes.isChecked())
+        self.show_tool_axes.setToolTip("Tool head axes (X red, Y green, Z blue) and a line from the J6 flange. "
+                                       "Target preview axes are dimmer.")
+        self.show_tool_axes.toggled.connect(self.robot_view.set_tool_axes_visible)
         self.robot_view.overlay_layout.insertWidget(0, self.show_joint_centers)
         self.robot_view.overlay_layout.insertWidget(1, self.show_tcp_axes)
+        self.robot_view.overlay_layout.insertWidget(2, self.show_tool_axes)
+        self.show_points = QCheckBox("Show points and path")
+        self.show_points.setChecked(bool(getattr(config, "SHOW_POINTS", True)))
+        self.robot_view.set_points_visible(self.show_points.isChecked())
+        self.show_points.setToolTip("Points from the Points tab (orange; red if unreachable) and the model's "
+                                    "estimate of the tool-head path between them for the selected path type.")
+        self.show_points.toggled.connect(self.robot_view.set_points_visible)
+        self.robot_view.overlay_layout.insertWidget(3, self.show_points)
         opacity_controls = QWidget()
         opacity_layout = QGridLayout(opacity_controls)
         opacity_layout.setContentsMargins(0, 0, 0, 0)
@@ -307,7 +714,7 @@ class UltraWindow(QMainWindow):
             opacity_layout.addWidget(QLabel(name), row * 2, 0)
             opacity_layout.addWidget(value_label, row * 2, 1)
             opacity_layout.addWidget(slider, row * 2 + 1, 0, 1, 2)
-        self.robot_view.overlay_layout.insertWidget(2, opacity_controls)
+        self.robot_view.overlay_layout.insertWidget(3, opacity_controls)
 
     def _start_worker(self):
         self.thread=QThread(self); self.worker=RobotWorker(
@@ -317,7 +724,7 @@ class UltraWindow(QMainWindow):
         self.halt_requested.connect(self.worker.cancel_pending_move, Qt.DirectConnection)
         self.shutdown_requested.connect(self.worker.cancel_pending_move, Qt.DirectConnection)
         self.connect_requested.connect(self.worker.connect_robot); self.disconnect_requested.connect(self.worker.disconnect_robot); self.rate_requested.connect(self.worker.set_poll_hz); self.robs_slave_requested.connect(self.worker.set_robs_slave); self.motor_requested.connect(self.worker.set_motors); self.move_requested.connect(self.worker.move); self.halt_requested.connect(self.worker.halt); self.shutdown_requested.connect(self.worker.shutdown)
-        self.worker.status.connect(self.set_status);self.worker.state.connect(self.show_state);self.worker.stale.connect(self.clear_state);self.worker.message.connect(self.message);self.worker.request_finished.connect(self.move_done);self.worker.robs_slave_finished.connect(self.slave_done);self.worker.motor_finished.connect(self.motor_done);self.thread.finished.connect(self.worker.deleteLater);self.thread.start()
+        self.worker.status.connect(self.set_status);self.worker.state.connect(self.show_state);self.worker.stale.connect(self.clear_state);self.worker.message.connect(self.message);self.worker.request_finished.connect(self.move_done);self.worker.move_result.connect(self.move_result);self.worker.robs_slave_finished.connect(self.slave_done);self.worker.motor_finished.connect(self.motor_done);self.thread.finished.connect(self.worker.deleteLater);self.thread.start()
 
     def _sync_slider(self, slider, value):
         with QSignalBlocker(slider): slider.setValue(round(value*10))
@@ -355,7 +762,8 @@ class UltraWindow(QMainWindow):
         for spin,slider,value in zip(self.joint_spins,self.joint_sliders,joints):
             with QSignalBlocker(spin):spin.setValue(value)
             self._sync_slider(slider, spin.value())
-        if not solution.converged:self.message(f"Closest IK target: {solution.position_error*1000:.1f} mm residual")
+        # Frequent while dragging sliders: shown in the status bar, kept out of the log file.
+        if not solution.converged:self.message(f"Closest IK target: {solution.position_error*1000:.1f} mm residual", logging.DEBUG)
         self._refresh_collision_preview()
         self._update_controls()
     def toggle_connection(self):
@@ -370,20 +778,32 @@ class UltraWindow(QMainWindow):
     def request_motor(self,on):
         self.motor_pending=True;self._update_controls();self.motor_requested.emit(on)
     def move_or_stop(self):
-        if self.move_pending or (self.snapshot and self.snapshot.motion and self.snapshot.motion.moving):
+        if self.sequence is not None or self.move_pending or (
+                self.snapshot and self.snapshot.motion and self.snapshot.motion.moving):
             self.stop()
         else:
             self.execute_target()
 
     def execute_target(self):
-        if self.execute.isEnabled(): self.move_pending=True;self._update_controls();self.move_requested.emit(tuple(s.value() for s in self.joint_spins),self.speed.value())
-    def stop(self): self.halt_requested.emit()
+        if self.execute.isEnabled():
+            joints=tuple(s.value() for s in self.joint_spins)
+            LOG.info("Move requested: target %s, %s, speed %g%%", [round(j, 2) for j in joints],
+                     self.path_type.currentData(), self.speed.value())
+            self.move_pending=True;self._update_controls();self.move_requested.emit(joints,self.speed.value(),self.path_type.currentData())
+    def stop(self):
+        self.stop_sequence("stopped by user")
+        LOG.info("Stop requested by user")
+        self.halt_requested.emit()
     def copy_actual_targets(self):
         if self.snapshot:
             self._copy_joint_targets(self.snapshot.joints)
     @Slot(str)
     def set_status(self,status):
-        self.state=status;self.statusBar().showMessage(f"Controller: {status}");self.message(status);self._update_controls()
+        self.state=status;self.controller_state.setText(f"Controller: {status}")
+        self.message(f"Controller {status.lower()}", logging.WARNING if status == "Error" else logging.INFO)
+        if status != "Connected":
+            self.stop_sequence(f"stopped: controller {status.lower()}")
+        self._update_controls()
     @Slot(object)
     def show_state(self,state):
         self.snapshot=state;self.have_state=True; self.robot_view.set_current(state.joints)
@@ -391,12 +811,27 @@ class UltraWindow(QMainWindow):
         if not self.targets_initialized:
             self._copy_joint_targets(state.joints)
             self.targets_initialized=True
+            self._schedule_points_view()  # Solve points from the live pose, as a run does.
         m=state.motion
         self.readiness.setText(m.reason if m else "No motion readiness data");self._update_controls()
+        seq=self.sequence
+        if seq is not None and seq["phase"] == "moving" and m and not m.moving and not self.move_pending:
+            self._advance_sequence(state.joints)
     @Slot()
-    def clear_state(self): self.have_state=False;self.snapshot=None;self.targets_initialized=False;self.readiness.setText("No current readiness data");self._update_controls()
+    def clear_state(self):
+        self.stop_sequence("stopped: controller feedback lost")
+        self.have_state=False;self.snapshot=None;self.targets_initialized=False;self.readiness.setText("No current readiness data");self._update_controls()
     @Slot(str)
-    def message(self,text): self.log.appendPlainText(f"{time.strftime('%H:%M:%S')}  {text}");LOG.info(text)
+    def message(self, text, level=None):
+        """Show the latest message in the status bar and write it to the log file."""
+        if level is None:
+            level = logging.WARNING if WARNING_WORDS.search(text) else logging.INFO
+        LOG.log(level, text)
+        stamped = f"{time.strftime('%H:%M:%S')}  {text}"
+        self.recent_messages.append(stamped)
+        self.status_message.setText(stamped)
+        self.status_message.setStyleSheet("color: #e45b4a" if level >= logging.WARNING else "")
+        self.status_message.setToolTip("Recent messages:\n" + "\n".join(self.recent_messages))
     @Slot()
     def move_done(self):self.move_pending=False;self._update_controls()
     @Slot()
@@ -415,7 +850,9 @@ class UltraWindow(QMainWindow):
         slave = feedback.robs_slave_running if feedback else None
         safety = feedback.safety_ok if feedback else None
         moving = bool(feedback and feedback.moving)
-        self.self_collision_guard.setEnabled(not busy and not moving)
+        running = self.sequence is not None
+        self.self_collision_guard.setEnabled(not busy and not moving and not running)
+        self.path_type.setEnabled(not busy and not moving and not running)
         for toggle, value, label, on, off, pending in (
                 (self.motor_toggle, motors, "Motors", "ON", "OFF", self.motor_pending),
                 (self.slave_toggle, slave, "RobSlave", "STARTED", "STOPPED", self.start_pending)):
@@ -433,16 +870,29 @@ class UltraWindow(QMainWindow):
         self.safety_light.set(safety is True, unknown=safety is None)
         self.safety_light.setToolTip("Read-only feedback: Auto Enable and Protective Stop inputs.")
         self.copy_actual.setEnabled(self.have_state and not busy)
-        stopping = connected and (self.move_pending or moving)
+        stopping = connected and (self.move_pending or moving or running)
         collision_blocked = self.self_collision_guard.isChecked() and bool(
             self._collision_pairs or self._collision_check_error)
-        enabled = connected and self.have_state and ready and not busy and not collision_blocked
-        self.execute.setText("Stop" if stopping else "Move")
+        # Point runs check each move's path in the worker, so the current target
+        # preview's collision state does not block them.
+        self._can_run = connected and self.have_state and ready and not busy
+        enabled = self._can_run and not collision_blocked
+        self.execute.setText("Stop" if stopping else "Move to target")
         self.execute.setEnabled(stopping or enabled)
         self.execute.setToolTip("Stop the current motion" if stopping else
                                self.collision_status.text() if collision_blocked else
                                "Move to target (turns motors ON if needed)" if enabled else
                                "Requires fresh feedback and ready controller state")
+        has_points = self.points_table.rowCount() > 0
+        selected = self._selected_point_row() is not None
+        can_start = self._can_run and not running and not moving and has_points
+        self.go_point.setEnabled(can_start and selected)
+        self.run_points.setEnabled(can_start)
+        self.cycle_points.setEnabled(can_start)
+        for button in (self.update_point, self.preview_point, self.delete_point,
+                       self.point_up, self.point_down):
+            button.setEnabled(selected and not running)
+        self.add_point.setEnabled(not running)
     def closeEvent(self,event):
         if self.thread.isRunning() or self.reach_thread is not None:
             if not self.closing:
@@ -469,4 +919,10 @@ class UltraWindow(QMainWindow):
             TARGET_ROBOT_OPACITY=self.target_opacity.value() / 100.0,
             SELF_COLLISION_GUARD_ENABLED=self.self_collision_guard.isChecked(),
             TOOL_DOWN_AXIS=self.axis_down.currentIndex(),
+            SHOW_TOOL_AXES=self.show_tool_axes.isChecked(),
+            SHOW_POINTS=self.show_points.isChecked(),
+            CARTESIAN_TARGET_AT_TOOL=self.cartesian_at_tool.isChecked(),
+            TOOL_OFFSET_MM=self.tool_offset_mm(),
+            PATH_TYPE=self.path_type.currentData(),
+            POINTS=[{"name": name, "x": x, "y": y, "z": z} for name, (x, y, z) in self.points()],
         )

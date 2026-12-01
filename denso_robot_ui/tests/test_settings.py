@@ -47,6 +47,16 @@ class SettingsTests(unittest.TestCase):
                     window.target_opacity.setValue(70)
                     window.axis_down.setCurrentIndex(2)
                     window.self_collision_guard.setChecked(True)
+                    window.show_tool_axes.setChecked(False)
+                    window.show_points.setChecked(False)
+                    window.cartesian_at_tool.setChecked(False)
+                    window.path_type.setCurrentIndex(window.path_type.findData("linear"))
+                    while window.points_table.rowCount():
+                        window.points_table.removeRow(0)
+                    window._append_point("Home", [250.0, -10.5, 300.0])
+                    window._append_point("B", [200.0, 50.0, 150.0])
+                    for spin, value in zip(window.tool_offset, (5, -20, 75)):
+                        spin.setValue(value)
                     QTimer.singleShot(100, window.close)
                     return window
 
@@ -61,6 +71,13 @@ class SettingsTests(unittest.TestCase):
                 self.assertEqual(saved["LIVE_ROBOT_OPACITY"], 0.25)
                 self.assertEqual(saved["TARGET_ROBOT_OPACITY"], 0.70)
                 self.assertTrue(saved["SELF_COLLISION_GUARD_ENABLED"])
+                self.assertFalse(saved["SHOW_TOOL_AXES"])
+                self.assertFalse(saved["SHOW_POINTS"])
+                self.assertFalse(saved["CARTESIAN_TARGET_AT_TOOL"])
+                self.assertEqual(saved["TOOL_OFFSET_MM"], [5.0, -20.0, 75.0])
+                self.assertEqual(saved["PATH_TYPE"], "linear")
+                self.assertEqual(saved["POINTS"], [{"name": "Home", "x": 250.0, "y": -10.5, "z": 300.0},
+                                                   {"name": "B", "x": 200.0, "y": 50.0, "z": 150.0}])
                 self.assertEqual(saved["JOINT_LIMITS"],
                                  json.loads(original.read_text(encoding="utf-8"))["JOINT_LIMITS"])
                 # Restart in a fresh process, matching a real application restart.
@@ -92,6 +109,15 @@ assert all(item.opts['color'][3] == 0.70 for _, item in restored.robot_view.targ
 assert not hasattr(restored, "motion")
 assert not restored.show_joint_centers.isChecked()
 assert not restored.show_tcp_axes.isChecked()
+assert not restored.show_tool_axes.isChecked()
+assert not restored.show_points.isChecked()
+assert not restored.cartesian_at_tool.isChecked()
+assert restored.tool_offset_mm() == [5.0, -20.0, 75.0]
+assert restored.path_type.currentData() == 'linear'
+assert restored.points() == [('Home', [250.0, -10.5, 300.0]), ('B', [200.0, 50.0, 150.0])], restored.points()
+assert restored.robot_view.cartesian_offset() is None
+assert all(not item.visible() for item in
+           restored.robot_view.tool_axis_items + restored.robot_view.tool_link_items)
 assert all(not item.visible() for item in
            restored.robot_view.joint_center_items + restored.robot_view.tcp_axis_items)
 """
