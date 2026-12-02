@@ -12,6 +12,8 @@ class MockRobotClient:
         self._start = time.monotonic()
         self._joints = [-80.0, -31.0, 83.0, 14.0, 66.0, 140.0]
         self._target = None
+        self._queue = []  # Continuous moves waiting behind the current one.
+        self.passes = []  # Pass (blend) flag of every move sent.
         self._speed = 1.0
         self._motors_on = False
         self._robs_slave_running = False
@@ -22,6 +24,7 @@ class MockRobotClient:
 
     def disconnect(self):
         self._target = None
+        self._queue = []
         self._motors_on = False
         self._robs_slave_running = False
         self._connected = False
@@ -41,7 +44,7 @@ class MockRobotClient:
                 delta = target - self._joints[i]
                 self._joints[i] += max(-step, min(step, delta))
             if all(abs(a - b) < 1e-6 for a, b in zip(self._joints, self._target)):
-                self._target = None
+                self._target = self._queue.pop(0) if self._queue else None
         return tuple(self._joints)
 
     def get_pose(self):
@@ -84,7 +87,25 @@ class MockRobotClient:
             self._target = None
         return f"MOCK: motors {'ON' if enabled else 'OFF'} confirmed"
 
-    def move_joints(self, targets, speed, path="joint"):
+    def queue_move(self, targets, start, speed, path="joint", blend=False, cancelled=None):
+        if path not in ("joint", "linear"):
+            raise MotionRejected(f"Unknown path type {path!r}")
+        if not self._connected or not self._motors_on or not self._robs_slave_running:
+            raise MotionRejected("Robot is not ready for motion")
+        if speed != self._speed:
+            raise MotionRejected("External speed changed during the run")
+        targets = validate_move(targets, start, speed)
+        self.get_joint_positions()
+        if self._target is None:
+            self._target = targets
+        else:
+            self._queue.append(targets)
+        self.last_path = path
+        self.passes.append(blend)
+        LOG.info("MOCK queued %s move: targets=%s", path, targets)
+        return f"MOCK {path} move queued"
+
+    def move_joints(self, targets, speed, path="joint", blend=False):
         if path not in ("joint", "linear"):
             raise MotionRejected(f"Unknown path type {path!r}")
         if not self._connected or not self.motion_status().ready:
@@ -94,6 +115,7 @@ class MockRobotClient:
         self._target = validate_move(targets, self.get_joint_positions(), speed)
         self._speed = speed
         self.last_path = path
+        self.passes.append(blend)
         # The simulation always steps joints; it does not draw a straight line.
         LOG.info("MOCK %s move: targets=%s speed=%s%%", path, targets, speed)
         return f"MOCK {path} move accepted (simulation only)"
@@ -101,5 +123,6 @@ class MockRobotClient:
     def halt(self):
         self.get_joint_positions()
         self._target = None
+        self._queue = []
         LOG.info("MOCK motion stopped")
         return "MOCK motion stopped"

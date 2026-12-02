@@ -27,6 +27,10 @@ SEQUENCE_REACHED_DEG = 0.1  # Every joint within this of the point before moving
 # move is only sent once two consecutive samples agree within SEQUENCE_STILL_DEG.
 SEQUENCE_STILL_DEG = 0.01
 SEQUENCE_SETTLE_S = 2.0
+# Settling needs two samples after MotionComp; polling fast during runs keeps the
+# robot from standing still between moves. The Polling setting applies again after.
+RUN_POLL_HZ = 20
+CONTINUOUS_LOOKAHEAD = 2  # Continuous motion: one move waiting at the RC7, the next being sent.
 WARNING_WORDS = re.compile(r"reject|fail|error|blocked|uncertain|unavailable|cancel|lost", re.IGNORECASE)
 PATH_TYPES = (("Joint (arc)", "joint"), ("Linear (straight line)", "linear"))
 
@@ -57,6 +61,8 @@ class FeedbackToggle(QPushButton):
 class UltraWindow(QMainWindow):
     connect_requested = Signal(str, int, int); disconnect_requested = Signal(); rate_requested = Signal(int)
     robs_slave_requested = Signal(bool); motor_requested = Signal(bool)
+    blend_move_requested = Signal(object, float, str, bool)  # Continuous motion: first move of a chain.
+    queue_move_requested = Signal(object, object, float, str, bool)  # Continuous motion: following moves.
     move_requested = Signal(object, float, str); halt_requested = Signal(); shutdown_requested = Signal()
     collision_guard_requested = Signal(bool)
 
@@ -464,12 +470,16 @@ class UltraWindow(QMainWindow):
                      f"({self.path_type.currentText()}, {self.speed.value():g}%)")
         self._send_sequence_move()
 
-    def start_moves(self, kind, names, joints, paths, status_label, on_move=None):
+    def start_moves(self, kind, names, joints, paths, status_label, on_move=None, blends=None):
         """Run joint targets in order, each with its own path type (used by the plotter).
 
         Uses the same engine as point runs: every move waits until the robot has
         settled on its target, and Stop, a rejected move or lost feedback ends the run.
-        on_move(index) is called before each move is sent.
+        on_move(index) is called when the robot starts each move.
+
+        blends[i] (continuous motion) lets move i pass into move i + 1: the next move
+        is sent while move i runs, and at most one move waits behind the running one.
+        A chain of blended moves ends with a normal move that settles on its target.
         """
         if self.sequence is not None or not self._can_run:
             self.message(f"{kind} rejected: controller not ready or another run is active")
@@ -479,8 +489,10 @@ class UltraWindow(QMainWindow):
         self.plotter.stop_simulation()
         self.sequence = {"names": list(names), "joints": [list(j) for j in joints], "paths": list(paths),
                          "index": 0, "repeat": False, "cycle": 1, "phase": "idle", "kind": kind,
-                         "moved": False, "noun": "", "status": status_label, "on_move": on_move}
-        self.message(f"{kind}: {len(joints)} moves ({self.speed.value():g}%)")
+                         "moved": False, "noun": "", "status": status_label, "on_move": on_move,
+                         "blends": list(blends) if blends and any(blends) else None}
+        continuous = ", continuous" if self.sequence["blends"] else ""
+        self.message(f"{kind}: {len(joints)} moves ({self.speed.value():g}%{continuous})")
         self._send_sequence_move()
         return True
 
@@ -503,18 +515,71 @@ class UltraWindow(QMainWindow):
             self.stop_sequence(f"stopped before {self._step_name(seq)}: controller not ready "
                                f"({self.readiness.text()})")
             return
+        if not seq.get("fast_poll") and self.rate.value() < RUN_POLL_HZ:
+            seq["fast_poll"] = True
+            self.rate_requested.emit(RUN_POLL_HZ)
         seq["phase"] = "sent"
         seq["moved"] = True
         seq["last_joints"] = None
+        seq["sent"] = seq["index"]
         self._update_sequence_status()
         self.move_pending = True; self._update_controls()
         path = seq["paths"][seq["index"]] if "paths" in seq else self.path_type.currentData()
-        self.move_requested.emit(tuple(joints), self.speed.value(), path)
+        if self._blends_after(seq, seq["index"]):
+            self.blend_move_requested.emit(tuple(joints), self.speed.value(), path, True)
+        else:
+            self.move_requested.emit(tuple(joints), self.speed.value(), path)
+
+    @staticmethod
+    def _blends_after(seq, index):
+        blends = seq.get("blends")
+        return bool(blends and blends[index] and index + 1 < len(seq["joints"]))
+
+    def _continue_chain(self):
+        """Continuous motion: send the next move while the current one runs."""
+        seq = self.sequence
+        if seq is None or seq["phase"] not in ("moving", "settling") or self.move_pending:
+            return
+        sent = seq["sent"]
+        # The RC7 holds one move behind the running one. The next is handed to the worker
+        # already, which resends it while the controller is busy, so it goes out the
+        # moment there is room, without waiting for a poll.
+        if sent - seq["index"] >= CONTINUOUS_LOOKAHEAD or not self._blends_after(seq, sent):
+            return
+        following = sent + 1
+        seq["sent"] = following
+        seq["queue"] = "sending"
+        self.move_pending = True; self._update_controls()
+        self.queue_move_requested.emit(tuple(seq["joints"][following]), tuple(seq["joints"][sent]),
+                                       self.speed.value(), seq["paths"][following],
+                                       self._blends_after(seq, following))
+
+    def _track_chain(self, joints):
+        """Follow the robot through queued moves: it has started the next move once it
+        is no farther from that move's target than the previous target is."""
+        seq = self.sequence
+        while seq["index"] < seq["sent"]:
+            here, following = (np.asarray(seq["joints"][i][:6], float) for i in (seq["index"], seq["index"] + 1))
+            if np.linalg.norm(np.asarray(joints[:6], float) - following) > np.linalg.norm(following - here) + 0.05:
+                break
+            seq["index"] += 1
+            if seq.get("on_move"):
+                seq["on_move"](seq["index"])
+            self._show_joint_target(seq["joints"][seq["index"]])
+            self._update_sequence_status()
 
     @Slot(bool)
     def move_result(self, accepted):
         seq = self.sequence
-        if seq is None or seq["phase"] != "sent":
+        if seq is None:
+            return
+        if seq.get("queue") == "sending":
+            seq["queue"] = None
+            if not accepted:
+                # The running move still ends on its own target.
+                self.stop_sequence(f"continuous move to {seq['names'][seq['sent']]} was rejected")
+            return
+        if seq["phase"] != "sent":
             return
         if accepted:
             seq["phase"] = "moving"
@@ -557,6 +622,8 @@ class UltraWindow(QMainWindow):
     def stop_sequence(self, reason, warning=True):
         seq, self.sequence = self.sequence, None
         if seq is not None:
+            if seq.get("fast_poll"):
+                self.rate_requested.emit(self.rate.value())
             text = f"{seq['kind']} {reason}"
             seq.get("status", self.sequence_status).setText(text)
             self.message(text, logging.WARNING if warning else logging.INFO)
@@ -773,6 +840,10 @@ class UltraWindow(QMainWindow):
             self.client, self._collision_checker, self.self_collision_guard.isChecked()); self.worker.moveToThread(self.thread)
         self.collision_guard_requested.connect(self.worker.set_collision_guard)
         self.move_requested.connect(self.worker.prepare_move, Qt.DirectConnection)
+        self.blend_move_requested.connect(self.worker.prepare_move, Qt.DirectConnection)
+        self.queue_move_requested.connect(self.worker.prepare_move, Qt.DirectConnection)
+        self.blend_move_requested.connect(self.worker.move)
+        self.queue_move_requested.connect(self.worker.queue_move)
         self.halt_requested.connect(self.worker.cancel_pending_move, Qt.DirectConnection)
         self.shutdown_requested.connect(self.worker.cancel_pending_move, Qt.DirectConnection)
         self.connect_requested.connect(self.worker.connect_robot); self.disconnect_requested.connect(self.worker.disconnect_robot); self.rate_requested.connect(self.worker.set_poll_hz); self.robs_slave_requested.connect(self.worker.set_robs_slave); self.motor_requested.connect(self.worker.set_motors); self.move_requested.connect(self.worker.move); self.halt_requested.connect(self.worker.halt); self.shutdown_requested.connect(self.worker.shutdown)
@@ -873,9 +944,19 @@ class UltraWindow(QMainWindow):
         m=state.motion
         self.readiness.setText(m.reason if m else "No motion readiness data");self._update_controls()
         seq=self.sequence
-        if seq is not None and seq["phase"] in ("moving", "settling") and m and not m.moving \
-                and not self.move_pending:
-            self._sequence_feedback(state.joints)
+        if seq is not None and seq["phase"] in ("moving", "settling") and m:
+            if seq["index"] < seq.get("sent", seq["index"]):
+                self._track_chain(state.joints)
+            if not m.moving and not self.move_pending:
+                if seq["index"] < seq.get("sent", seq["index"]):
+                    # Stopped with moves sent: every sent move has finished.
+                    while seq["index"] < seq["sent"]:
+                        seq["index"] += 1
+                        if seq.get("on_move"):
+                            seq["on_move"](seq["index"])
+                self._sequence_feedback(state.joints)
+            else:
+                self._continue_chain()
     @Slot()
     def clear_state(self):
         self.stop_sequence("stopped: controller feedback lost")
@@ -892,7 +973,9 @@ class UltraWindow(QMainWindow):
         self.status_message.setStyleSheet("color: #e45b4a" if level >= logging.WARNING else "")
         self.status_message.setToolTip("Recent messages:\n" + "\n".join(self.recent_messages))
     @Slot()
-    def move_done(self):self.move_pending=False;self._update_controls()
+    def move_done(self):
+        self.move_pending=False;self._update_controls()
+        self._continue_chain()
     @Slot()
     def slave_done(self):self.start_pending=False;self._update_controls()
     @Slot()

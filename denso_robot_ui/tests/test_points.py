@@ -112,13 +112,18 @@ class PointsTests(unittest.TestCase):
         window.points_table.selectRow(0)
         window.delete_selected_point()  # Two points keep the test quick.
         self.assertEqual(window.cycle_points.text(), "Cycle all")
+        window.rate.setValue(5)
+        rates = []
+        window.rate_requested.connect(rates.append)
         window.cycle_points.click()
+        self.assertEqual(rates, [20])  # Fast polling while the run is active.
         self.assertEqual(window.cycle_points.text(), "Stop")
         self.assertTrue(window.cycle_points.isEnabled())
         self.wait_for(lambda: window.sequence is not None and window.sequence["cycle"] >= 2, timeout=40)
         window.cycle_points.click()  # Stop
         self.assertIsNone(window.sequence)
         self.assertEqual(window.cycle_points.text(), "Cycle all")
+        self.assertEqual(rates, [20, 5])  # The Polling setting applies again.
         self.wait_for(lambda: self.client._target is None)
         self.assertIn("stopped by user", window.sequence_status.text())
 

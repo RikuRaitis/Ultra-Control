@@ -2,6 +2,7 @@ import os
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import io
+import math
 from pathlib import Path
 import tempfile
 import time
@@ -150,6 +151,23 @@ class TrackTests(unittest.TestCase):
                          ["start position", "pen down, line 1/2", "line 1/2", "line 1/2", "pen up, line 1/2",
                           "pen up, line 2/2", "pen down, line 2/2", "line 2/2", "end position"])
         self.assertEqual(moves[3].joints[0], float(moves[3].point_index))
+        self.assertFalse(any(m.blend for m in moves))
+
+    def test_continuous_blends_only_gentle_bends_inside_a_line(self):
+        angles = np.radians([0, 10, 20, 30])
+        arc = np.column_stack((100 * np.cos(angles), 100 * np.sin(angles), np.zeros(4)))
+        corner = np.vstack([arc, arc[-1] + [0, -50, 0]])  # Sharp turn after the arc.
+        track = build_track([corner], [0, 0, 1], start_lift_mm=30, travel_lift_mm=5, tolerance=0)
+        count = len(track.points)
+        joints = np.zeros((count, 6))
+        joints[:, 0] = np.arange(count)
+        solution = TrackSolution(joints, np.ones(count, bool), np.zeros(count, bool), [])
+        moves = robot_moves(track, solution, continuous=True)
+        self.assertEqual([m.label for m in moves],
+                         ["start position", "pen down, line 1/1", "line 1/1", "line 1/1", "line 1/1",
+                          "line 1/1", "end position"])
+        # Pen down stops; the arc's 10° bends blend; the sharp corner and the last side stop.
+        self.assertEqual([m.blend for m in moves], [False, False, True, True, False, False, False])
 
 
 class FakeMouse:
@@ -177,6 +195,9 @@ class PlotterTabTests(unittest.TestCase):
         self.svg = Path(self.directory.name) / "square.svg"
         self.svg.write_bytes(SQUARE_SVG)
         with patch.object(config, "PLOTTER_FILE", "", create=True), \
+                patch.object(config, "PLOTTER_CONTINUOUS", False, create=True), \
+                patch.object(config, "PLOTTER_SIMPLIFY_MM", 0.2, create=True), \
+                patch.object(config, "PLOTTER_BLEND_CORNER_DEG", 40.0, create=True), \
                 patch.object(config, "PLOTTER_PLACEMENT", {"x": 300, "y": 0, "z": 50}, create=True):
             self.window = UltraWindow(MockRobotClient(), mock=True)
         self.window.resize(1200, 800)
@@ -261,6 +282,45 @@ class PlotterTabTests(unittest.TestCase):
         self.assertEqual(saved["PLOTTER_TRAVEL_LIFT_MM"], 7)
         self.assertEqual(saved["PLOTTER_PLACEMENT"]["x"], 300)
 
+    def test_zero_from_pen_selects_the_axis_pointing_into_the_paper(self):
+        plotter, view = self.plotter, self.window.robot_view
+        names = [f"joint{i}" for i in range(1, 7)]
+        view.set_tool([50.0, 0.0, 10.0], view.cartesian_at_tool)  # Pen along tool X.
+        pen_down = [1.66, 64.83, 109.09, 13.55, -84.01, -1.43]  # Tool X points straight down.
+        self.window._copy_joint_targets(pen_down)
+        plotter.pen_axis.setCurrentIndex(plotter.pen_axis.findData(1))  # Wrong: Tool Y.
+        plotter.set_zero_from_pen()
+        self.assertEqual(plotter.pen_axis.currentData(), 0)
+        plotter.load_file(str(self.svg))
+        placement = plotter.placement()
+        plotter.set_placement(Placement(**{**placement.as_dict(), "x": 365.0, "y": -8.0}))
+        plotter.generate_track()
+        self.wait_for(lambda: plotter.worker is None)
+        self.assertTrue(plotter.solution.reachable, plotter.track_status.text())
+        paper_z = plotter.place_spins["z"].value()
+        for joints in plotter.solution.joints:
+            flange = view.model.tcp_pose(dict(zip(names, joints)))[2, 3] * 1000
+            self.assertGreater(flange, paper_z + 45)  # The 50 mm pen stays upright.
+
+    def test_line_tolerance_and_corner_angle_settings(self):
+        plotter = self.plotter
+        self.assertEqual(plotter.tolerance.value(), 0.2)
+        self.assertEqual(plotter.blend_corner.value(), 40)
+        self.assertFalse(plotter.blend_corner.isEnabled())  # Only used with continuous motion.
+        plotter.continuous.setChecked(True)
+        self.assertTrue(plotter.blend_corner.isEnabled())
+        plotter.load_file(str(self.svg))
+        with patch("denso_robot_ui.ui.plotter_tab.build_track", wraps=build_track) as build:
+            plotter.tolerance.setValue(0.5)
+            plotter.generate_track()
+            self.assertEqual(build.call_args.kwargs["tolerance"], 0.5)
+        self.wait_for(lambda: plotter.worker is None)
+        plotter.tolerance.setValue(0.3)
+        self.assertIsNone(plotter.track)  # The track depends on the tolerance.
+        plotter.blend_corner.setValue(25)
+        saved = plotter.settings()
+        self.assertEqual((saved["PLOTTER_SIMPLIFY_MM"], saved["PLOTTER_BLEND_CORNER_DEG"]), (0.3, 25))
+
     def test_drawing_is_stored_in_settings_and_restored_without_the_file(self):
         self.plotter.load_file(str(self.svg))
         stored = self.plotter.settings()["PLOTTER_DRAWING"]
@@ -315,6 +375,47 @@ class PlotterTabTests(unittest.TestCase):
         np.testing.assert_allclose(window.snapshot.joints, plotter.solution.joints[-1], atol=0.1)
         self.assertTrue(plotter.setup_boxes[1].isEnabled())
         self.assertTrue(self.window.robot_view.plotter_items["sim_trail"].visible())
+
+    def test_continuous_plot_queues_moves_along_a_curve(self):
+        window, plotter = self.window, self.plotter
+        client = window.client
+        window.self_collision_guard.setChecked(False)
+        window.speed.setValue(100)
+        corners = [(20 + 15 * math.cos(a), 20 + 15 * math.sin(a)) for a in np.radians(np.arange(0, 361, 15))]
+        path = "M " + " L ".join(f"{x:.3f},{y:.3f}" for x, y in corners)
+        circle = Path(self.directory.name) / "circle.svg"
+        circle.write_bytes(f'<svg xmlns="http://www.w3.org/2000/svg" width="40mm" height="40mm" '
+                           f'viewBox="0 0 40 40"><path d="{path}"/></svg>'.encode())
+        plotter.load_file(str(circle))
+        plotter.continuous.setChecked(True)
+        self.assertTrue(plotter.settings()["PLOTTER_CONTINUOUS"])
+        queued = []
+        original = client.queue_move
+        client.queue_move = lambda *args, **kwargs: (queued.append(args[0]), original(*args, **kwargs))[1]
+        window.connection_button.click()
+        self.wait_for(lambda: window.have_state, timeout=10)
+        plotter.generate_track()
+        self.wait_for(lambda: plotter.worker is None, timeout=60)
+        self.assertTrue(plotter.solution.reachable, plotter.track_status.text())
+        moves = robot_moves(plotter.track, plotter.solution, continuous=True)
+        plotter.plot_button.click()
+        self.assertIn("continuous", window.recent_messages[-1])
+        self.wait_for(lambda: window.sequence is None, timeout=120)
+        self.assertEqual(plotter.track_status.text(), "Plot complete")
+        # Every blended move was sent with pass motion. Moves after a blended one are queued
+        # while it runs; if the robot already stopped, the chain restarts from rest.
+        self.assertEqual(client.passes.count(True), sum(m.blend for m in moves))
+        self.assertGreater(len(queued), 5)
+        self.assertLessEqual(len(queued), sum(m.blend for m in moves))
+        np.testing.assert_allclose(window.snapshot.joints, plotter.solution.joints[-1], atol=0.1)
+        # Stop during a continuous run also drops the queued move.
+        window.speed.setValue(5)
+        count = len(queued)
+        plotter.plot_button.click()
+        self.wait_for(lambda: len(queued) > count + 2, timeout=120)
+        plotter.plot_button.click()
+        self.assertFalse(plotter.plotting)
+        self.wait_for(lambda: client._target is None and not client._queue, timeout=5)
 
     def test_stop_ends_plot(self):
         window, plotter = self.window, self.plotter

@@ -23,6 +23,10 @@ class DensoRobotClient:
         self._motion_started = 0.0
         self._motion_uncertain = False
         self._stop_requested = False
+        self._continuous = False  # A move was sent while another was running.
+        self._run_speed = None    # External speed verified for the current run.
+        self._skips = 0
+        self._last_skip = 0.0
 
     def connect(self, ip, port):
         if self._client is not None:
@@ -91,7 +95,8 @@ class DensoRobotClient:
             self._client = self._pose = self._joints = None
             self._robot = self._controller = self._task = self._task_status = None
             self._variables.clear()
-            self._motion_active = self._motion_uncertain = False
+            self._motion_active = self._motion_uncertain = self._continuous = False
+            self._run_speed = None
             LOG.info("Disconnected; socket closed")
         if errors:
             stop_note = " Stop NOT confirmed: use physical stop controls." if stop_error else ""
@@ -283,9 +288,11 @@ class DensoRobotClient:
             if complete not in (0, 1):
                 raise MotionUncertain(f"Unexpected MotionComp response: {complete!r}")
             if complete == 1:
-                self._motion_active = False
+                self._motion_active = self._continuous = False
                 LOG.info("Controller reports motion complete%s", " after MotionSkip" if self._stop_requested else "")
                 return status(True, "Controller reports motion complete")
+            if self._stop_requested and self._continuous:
+                self._repeat_skip()
             # Motion duration depends on distance and controller-wide speed. A
             # fixed client-side deadline falsely faults valid long, low-speed
             # moves. MotionComp remains the controller-authoritative completion
@@ -294,8 +301,121 @@ class DensoRobotClient:
         return status(True, "Motors ON; RobSlave running. Ready for a joint move.")
 
     PATH_COMP = {"joint": 1, "linear": 2}
+    SKIP_REPEAT_S = 0.1  # Each poll (20 Hz during runs) may repeat it.
+    MAX_SKIPS = 15
+    # Observed on the RC7 (2026-12-02, not in the guide): while one move waits behind
+    # the running one, RobSlave refuses further Robot_Move and Robot_Execute
+    # (MotionSkip included) with this HRESULT until the waiting move starts.
+    BUSY_HRESULT = 0x80010004
+    BUSY_RETRY_S = 0.01
+    QUEUE_WAIT_S = 3.0  # Longest wait for room for a continuous move.
+    SKIP_WAIT_S = 2.0   # Longest wait for the controller to take a MotionSkip.
 
-    def move_joints(self, targets, speed, path="joint"):
+    @classmethod
+    def _is_busy(cls, exc):
+        hr = getattr(exc, "hresult", None)
+        return hr is not None and (hr & 0xffffffff) == cls.BUSY_HRESULT
+
+    def _motion_skip(self, wait_s):
+        """MotionSkip, retried while the controller is busy with a waiting move."""
+        deadline = time.monotonic() + wait_s
+        while True:
+            try:
+                self._client.robot_execute(self._robot, "MotionSkip")
+                return
+            except Exception as exc:
+                if not self._is_busy(exc) or time.monotonic() >= deadline:
+                    raise
+            time.sleep(self.BUSY_RETRY_S)
+
+    def _repeat_skip(self):
+        # MotionSkip aborts the current motion only; a queued continuous move could
+        # start next. Keep requesting MotionSkip until MotionComp reports complete.
+        now = time.monotonic()
+        if now - self._last_skip < self.SKIP_REPEAT_S:
+            return
+        if self._skips >= self.MAX_SKIPS:
+            raise MotionUncertain("Robot still moving after repeated MotionSkip; use physical stop")
+        LOG.warning("Robot still moving after MotionSkip; repeating MotionSkip (queued continuous move)")
+        self._motion_skip(self.SKIP_WAIT_S)
+        self._skips += 1
+        self._last_skip = time.monotonic()
+
+    @staticmethod
+    def _pose_text(targets, blend):
+        # "@P" is DENSO pass motion: the robot blends into the next move instead of
+        # stopping. "@0" ends the move at the target.
+        return ("@P" if blend else "@0") + " J(" + ",".join(format(v, ".8f") for v in targets) + ")"
+
+    def _send_move(self, comp, path, pose, speed, cancelled=None):
+        """Send one Robot_Move. With `cancelled` (continuous motion while a move runs),
+        a busy reply means the move was refused, not taken: it is resent every 10 ms
+        until the waiting move starts, Stop cancels or QUEUE_WAIT_S passes. If a busy
+        move had in fact been taken, a resend only repeats the same target."""
+        self._motion_active = True  # Set before sending: timeout is ambiguous.
+        self._motion_started = time.monotonic()
+        LOG.info("Sending RC7 %s move (comp=%d): %s; external speed <= %.3f%%", path, comp, pose, speed)
+        deadline = time.monotonic() + self.QUEUE_WAIT_S
+        while True:
+            try:
+                # RC7 Guide pp.48-49: PTP=1, BSTR joint pose, NEXT returns without
+                # waiting for the move to finish. Normal moves never retry on BUSY.
+                # Linear uses comp=2 with the same joint pose, so the end pose is the
+                # exact joint target and the controller computes the straight line for
+                # its active tool. comp=2 is unverified against the RC7 guide.
+                self._client.robot_move(self._robot, comp, pose, "NEXT")
+                return
+            except Exception as exc:
+                if cancelled is None or not self._is_busy(exc):
+                    self._motion_uncertain = True
+                    raise MotionUncertain("Move response failed; outcome unknown. Do not retry; "
+                                          "use Stop/physical controls.") from exc
+                if cancelled():
+                    raise MotionRejected("Move cancelled while the controller was busy; no move sent") from exc
+                if time.monotonic() >= deadline:
+                    raise MotionRejected(f"Controller stayed busy for {self.QUEUE_WAIT_S:g} s; "
+                                         "continuous move not sent") from exc
+            time.sleep(self.BUSY_RETRY_S)
+
+    def queue_move(self, targets, start, speed, path="joint", blend=False, cancelled=lambda: False):
+        """Send a move while the previous one may still be running (continuous motion).
+
+        `start` is the previous move's target, where this move begins. The external
+        speed must equal the speed verified when the run's first move was sent; it
+        is never changed during motion. The RC7 holds one move waiting behind the
+        running one; while it is full the send is retried (see _send_move). Any
+        other controller error is treated as uncertain and the run stops.
+
+        While a move is running, the prerequisites (motors, RobSlave, mode, safety
+        inputs) are not re-read here: every poll reads them and a loss during motion
+        raises MotionUncertain and stops the robot. That keeps a queued send to one
+        controller request, fast enough for ~0.1 s segments.
+        """
+        if path not in self.PATH_COMP:
+            raise MotionRejected(f"Unknown path type {path!r}")
+        self._require_connection()
+        if self._motion_uncertain or self._stop_requested:
+            raise MotionRejected("Stop requested or a move outcome is uncertain; no move sent")
+        targets = validate_move(targets, start, speed)
+        if self._motion_active and self._run_speed is not None:
+            actual_speed = self._run_speed
+        else:
+            status = self.motion_status()  # Raises MotionUncertain if prerequisites are lost.
+            if not status.moving and not status.ready:
+                raise MotionRejected(status.reason)
+            actual_speed = self._robot_value("@EXTSPEED")
+        if not isinstance(actual_speed, (int, float)) or abs(actual_speed - speed) > 1e-3:
+            raise MotionRejected(f"External speed changed during the run ({actual_speed!r}); no move sent")
+        self._run_speed = actual_speed
+        if self._motion_active:
+            self._continuous = True
+            self._send_move(self.PATH_COMP[path], path, self._pose_text(targets, blend), actual_speed,
+                            cancelled=lambda: cancelled() or self._stop_requested)
+        else:
+            self._send_move(self.PATH_COMP[path], path, self._pose_text(targets, blend), actual_speed)
+        return f"{path.capitalize()} move queued"
+
+    def move_joints(self, targets, speed, path="joint", blend=False):
         if path not in self.PATH_COMP:
             raise MotionRejected(f"Unknown path type {path!r}")
         comp = self.PATH_COMP[path]
@@ -325,22 +445,10 @@ class DensoRobotClient:
             raise MotionRejected("External speed verification failed; no move sent")
         # Recheck after prerequisite reads/speed update.
         targets = validate_move(targets, self.get_joint_positions(), speed)
-        pose = "@0 J(" + ",".join(format(v, ".8f") for v in targets) + ")"
-        self._motion_active = True  # Set before sending: timeout is ambiguous.
-        self._motion_started = time.monotonic()
-        self._stop_requested = False
-        LOG.info("Sending RC7 %s move (comp=%d): %s; external speed <= %.3f%%",
-                 path, comp, pose, actual_speed)
-        try:
-            # RC7 Guide pp.48-49: PTP=1, BSTR joint pose, NEXT returns without
-            # waiting for the move to finish. No automatic retries on BUSY.
-            # Linear uses comp=2 with the same joint pose, so the end pose is the
-            # exact joint target and the controller computes the straight line for
-            # its active tool. comp=2 is unverified against the RC7 guide.
-            self._client.robot_move(self._robot, comp, pose, "NEXT")
-        except Exception as exc:
-            self._motion_uncertain = True
-            raise MotionUncertain("Move response failed; outcome unknown. Do not retry; use Stop/physical controls.") from exc
+        self._stop_requested = self._continuous = False
+        self._skips = 0
+        self._run_speed = actual_speed
+        self._send_move(comp, path, self._pose_text(targets, blend), actual_speed)
         return f"{path.capitalize()} move accepted; waiting for controller MotionComp"
 
     def halt(self):
@@ -348,7 +456,10 @@ class DensoRobotClient:
         # RC7 has no documented function 70 Robot_Halt. Robot_Execute
         # MotionSkip is documented on p.55; it aborts current RobSlave motion.
         LOG.info("Sending RC7 MotionSkip (software stop request)")
-        self._client.robot_execute(self._robot, "MotionSkip")
-        self._stop_requested = True
+        self._stop_requested = True  # Before sending: no more continuous moves.
+        # With a continuous move waiting, the RC7 replies busy until it starts; the
+        # retry then aborts that move.
+        self._motion_skip(self.SKIP_WAIT_S)
+        self._skips, self._last_skip = 1, time.monotonic()
         # A successful reply acknowledges a request, not a safety-rated stop.
         return "MotionSkip requested; verify robot stopped. Hardware stop remains authoritative."

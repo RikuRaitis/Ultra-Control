@@ -11,11 +11,14 @@ DRAW_STEP_MM = 2.0     # Waypoint spacing along drawn lines.
 TRAVEL_STEP_MM = 10.0  # Waypoint spacing for pen-up moves.
 MAX_JOINT_STEP_DEG = 15.0  # A larger change between neighbouring waypoints is a configuration jump.
 MAX_FAILURES = 20  # Unreachable waypoints are slow to solve; stop checking after this many.
-SIMPLIFY_MM = 0.1  # Lines may deviate this much from the drawing to save robot moves.
+SIMPLIFY_MM = 0.2  # Lines may deviate this much from the drawing to save robot moves.
 # Linear moves are straight for the J6 flange; if the tool turns during a move the pen
 # tip leaves the straight line. Larger deviations are reported as problems.
 MAX_PEN_DEVIATION_MM = 0.3
 MIN_MOVE_DEG = 0.02  # Robot moves smaller than this on every joint are left out.
+# Continuous motion blends into the next move only along a line, at direction changes
+# up to this angle; sharper corners, pen down/up and travel still stop exactly.
+MAX_BLEND_CORNER_DEG = 40.0
 POSE_TOLERANCE_M = 0.00002  # Pen tip within 0.02 mm of each waypoint.
 POSE_TOLERANCE_DEG = 0.05   # Tool orientation within this of the track's fixed orientation.
 POSE_ITERATIONS = 100  # Near singular poses converge slowly; reachable ones stop early.
@@ -293,12 +296,27 @@ class RobotMove:
     path: str         # "joint" or "linear".
     label: str        # Shown in the run status.
     point_index: int  # Track waypoint this move ends at.
+    blend: bool = False  # Continuous motion: pass through the end point into the next move.
 
 
-def robot_moves(track, solution):
+def _mark_blends(track, moves, max_corner_deg):
+    for previous, move, following in zip(moves, moves[1:], moves[2:]):
+        a, b, c = previous.point_index, move.point_index, following.point_index
+        if not (track.down[b] and track.down[c] and track.stroke[b] == track.stroke[c]):
+            continue
+        incoming, outgoing = track.points[b] - track.points[a], track.points[c] - track.points[b]
+        lengths = np.linalg.norm(incoming) * np.linalg.norm(outgoing)
+        if lengths <= 0:
+            continue
+        corner = math.degrees(math.acos(np.clip(float(incoming @ outgoing) / lengths, -1.0, 1.0)))
+        move.blend = corner <= max_corner_deg
+
+
+def robot_moves(track, solution, continuous=False, max_corner_deg=MAX_BLEND_CORNER_DEG):
     """Robot moves for a solved track: a joint move to the start position above the
     first line, then linear moves between key waypoints (pen down, along the lines,
-    pen up, travel and the final lift)."""
+    pen up, travel and the final lift). With `continuous`, moves along a line are
+    marked to blend into the next one at gentle direction changes."""
     keys = np.flatnonzero(track.key)
     moves = [RobotMove(solution.joints[keys[0]].tolist(), "joint", "start position", int(keys[0]))]
     last = len(track.points) - 1
@@ -316,4 +334,6 @@ def robot_moves(track, solution):
         if np.abs(joints - np.asarray(moves[-1].joints)).max() < MIN_MOVE_DEG:
             continue  # The controller rejects moves to the current position.
         moves.append(RobotMove(joints.tolist(), "linear", label, int(index)))
+    if continuous:
+        _mark_blends(track, moves, max_corner_deg)
     return moves

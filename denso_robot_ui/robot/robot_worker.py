@@ -182,9 +182,50 @@ class RobotWorker(QObject):
         finally:
             self.motor_finished.emit()
 
+    @Slot(object, object, float, str, bool)
+    def queue_move(self, targets, start, speed, path, blend):
+        """Continuous motion: send the next move while the previous one runs.
+
+        The robot is moving, so the path is checked from the previous target
+        (`start`) and there is no live-pose recheck. Any failure stops the run.
+        """
+        accepted = False
+        try:
+            if not self.client.is_connected():
+                raise MotionRejected("robot disconnected")
+            self._check_move_cancelled()
+            validate_move(targets, start, speed)
+            if self.collision_guard_enabled:
+                if self.collision_checker is None:
+                    raise MotionRejected("Self-collision guard unavailable; no move sent")
+                options = {"cancelled": self._move_cancelled.is_set}
+                if path != "joint":
+                    options["path"] = path
+                try:
+                    self.collision_checker.validate_path(start, targets, **options)
+                except MotionRejected:
+                    raise
+                except Exception as exc:
+                    raise MotionRejected(f"Self-collision check failed; no move sent: {exc}") from exc
+            self._check_move_cancelled()
+            self.client.queue_move(targets, start, speed, path=path, blend=blend,
+                                   cancelled=self._move_cancelled.is_set)
+            accepted = True
+        except (ValueError, MotionRejected) as exc:
+            self.message.emit(f"Continuous move rejected: {exc}")
+        except MotionUncertain as exc:
+            self.fail("Continuous move failed — the controller may not support it; "
+                      "turn Continuous motion off. Use physical stop if needed", exc)
+        except Exception as exc:
+            self.fail("Continuous move failed", exc)
+        finally:
+            self.move_result.emit(accepted)
+            self.request_finished.emit()
+
     @Slot(object, float)
     @Slot(object, float, str)
-    def move(self, targets, speed, path="joint"):
+    @Slot(object, float, str, bool)
+    def move(self, targets, speed, path="joint", blend=False):
         if not self.client.is_connected():
             self.message.emit("Move rejected: robot disconnected")
             self.move_result.emit(False)
@@ -213,10 +254,10 @@ class RobotWorker(QObject):
                 if any(abs(a - b) > 0.01 for a, b in zip(current[:6], snapshot.joints[:6])):
                     self._validate_collision_path(snapshot.joints, targets, path)
             self._check_move_cancelled()
-            if path == "joint":
-                self.message.emit(self.client.move_joints(targets, speed))
-            else:
-                self.message.emit(self.client.move_joints(targets, speed, path=path))
+            options = {"path": path} if path != "joint" else {}
+            if blend:
+                options["blend"] = True
+            self.message.emit(self.client.move_joints(targets, speed, **options))
             accepted = True
             self.state.emit(self.read_state())
         except (ValueError, MotionRejected) as exc:

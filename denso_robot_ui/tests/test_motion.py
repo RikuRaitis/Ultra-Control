@@ -84,6 +84,75 @@ class MotionTests(unittest.TestCase):
             self.client._robot, 2,
             "@0 J(-80.00000000,-31.00000000,83.00000000,14.00000000,66.00000000,140.50000000)", "NEXT")
 
+    def test_continuous_moves_use_pass_motion_and_never_change_speed(self):
+        self.comp = 0  # Robot moving until the test says otherwise.
+        self.wire.robot_execute.side_effect = lambda robot, command, param=None: (
+            self.comp if command == "MotionComp" else self.execute(robot, command, param))
+        self.comp = 1
+        self.client.move_joints(self.targets, 1., path="linear", blend=True)
+        self.comp = 0
+        following = list(self.targets); following[5] += 0.5
+        reads = self.wire.variable_getvalue.call_count
+        self.assertIn("queued", self.client.queue_move(following, self.targets, 1., path="linear", blend=False))
+        # While moving, a queued send is one controller request (polling checks safety).
+        self.assertEqual(self.wire.variable_getvalue.call_count, reads)
+        poses = [c.args[2] for c in self.wire.robot_move.call_args_list]
+        self.assertEqual(poses, [
+            "@P J(-80.00000000,-31.00000000,83.00000000,14.00000000,66.00000000,140.50000000)",
+            "@0 J(-80.00000000,-31.00000000,83.00000000,14.00000000,66.00000000,141.00000000)"])
+        # A different speed during the run is rejected; ExtSpeed is never sent mid-motion.
+        with self.assertRaises(MotionRejected):
+            self.client.queue_move(self.targets, following, 2., path="linear")
+        self.assertEqual(self.wire.robot_move.call_count, 2)
+        # Stop: MotionSkip repeats while the robot keeps moving (a queued move started).
+        self.client.halt()
+        with patch("denso_robot_ui.robot.denso_client.time.monotonic", return_value=1e9):
+            self.client.motion_status()
+        commands = [c.args[1] for c in self.wire.robot_execute.call_args_list]
+        self.assertEqual(commands.count("MotionSkip"), 2)
+        with self.assertRaises(MotionRejected):  # Nothing more is queued after Stop.
+            self.client.queue_move(self.targets, following, 1., path="linear")
+        self.comp = 1
+        self.assertFalse(self.client.motion_status().moving)
+
+    def test_busy_controller_retries_continuous_move_and_stop(self):
+        class Busy(Exception):
+            hresult = -2147418108  # 0x80010004, seen from the RC7 with a move waiting.
+
+        self.comp = 1
+        self.skip_busy = 0
+        def execute(robot, command, param=None):
+            if command == "MotionSkip" and self.skip_busy:
+                self.skip_busy -= 1
+                raise Busy()
+            return self.comp if command == "MotionComp" else self.execute(robot, command, param)
+        self.wire.robot_execute.side_effect = execute
+        self.client.move_joints(self.targets, 1., path="linear", blend=True)
+        self.comp = 0
+        following = list(self.targets); following[5] += 0.5
+        self.wire.robot_move.side_effect = [Busy(), Busy(), None]
+        self.client.queue_move(following, self.targets, 1., path="linear", blend=True)
+        self.assertEqual(self.wire.robot_move.call_count, 4)  # First move + 2 busy + accepted.
+        self.assertFalse(self.client._motion_uncertain)
+        # Stop cancels a send that is waiting for room; nothing is marked uncertain.
+        third = list(following); third[5] += 0.5
+        self.wire.robot_move.side_effect = Busy()
+        with self.assertRaises(MotionRejected):
+            self.client.queue_move(third, following, 1., path="linear", cancelled=lambda: True)
+        self.assertFalse(self.client._motion_uncertain)
+        # MotionSkip is retried until the controller takes it.
+        self.skip_busy = 3
+        self.client.halt()
+        skips = [c for c in self.wire.robot_execute.call_args_list if c.args[1] == "MotionSkip"]
+        self.assertEqual(len(skips), 4)
+        # Any other controller error on a move is still uncertain and never retried.
+        self.client._stop_requested = False
+        self.wire.robot_move.side_effect = RuntimeError("other")
+        calls = self.wire.robot_move.call_count
+        with self.assertRaises(MotionUncertain):
+            self.client.queue_move(third, following, 1., path="linear")
+        self.assertEqual(self.wire.robot_move.call_count, calls + 1)
+
     def test_unknown_path_type_sends_nothing(self):
         with self.assertRaises(MotionRejected):
             self.client.move_joints(self.targets, 1., path="circle")
