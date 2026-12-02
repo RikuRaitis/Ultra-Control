@@ -120,6 +120,44 @@ class MockRobotClient:
         LOG.info("MOCK %s move: targets=%s speed=%s%%", path, targets, speed)
         return f"MOCK {path} move accepted (simulation only)"
 
+    # --- Test tab: records the commands; motion is a short J6 nudge per move ---
+
+    def test_execute(self, command, argument):
+        if not self._connected:
+            raise ConnectionError("Mock disconnected")
+        if self._target is not None:
+            raise MotionRejected("Wait until motion has finished")
+        self.test_commands = getattr(self, "test_commands", []) + [("execute", command, argument)]
+        LOG.info("MOCK test Robot_Execute %r %r", command, argument)
+        return None
+
+    def read_controller_info(self):
+        if not self._connected:
+            raise ConnectionError("Mock disconnected")
+        return [("Controller name", "MOCK RC7M"), ("Controller @VERSION", "not available (mock)"),
+                ("Robot @EXTSPEED", self._speed)]
+
+    def test_prepare(self, speed):
+        if not self._connected or not self.motion_status().ready:
+            raise MotionRejected("Robot is not ready for motion")
+        self._speed = speed
+        return speed
+
+    def test_move(self, comp, pose, option, queued=False, cancelled=None):
+        if not self._connected or not self._motors_on or not self._robs_slave_running:
+            raise MotionRejected("Robot is not ready for motion")
+        if not queued and self._target is not None:
+            raise MotionRejected("A move is already active")
+        self.test_commands = getattr(self, "test_commands", []) + [("move", comp, pose, option)]
+        joints = list(self.get_joint_positions())
+        last = self._queue[-1] if self._queue else self._target or joints
+        nudge = list(last); nudge[5] += 0.5 if len(self.test_commands) % 2 else -0.5
+        if self._target is None:
+            self._target = nudge
+        else:
+            self._queue.append(nudge)
+        LOG.info("MOCK test Robot_Move comp=%r pose=%r option=%r", comp, pose, option)
+
     def halt(self):
         self.get_joint_positions()
         self._target = None

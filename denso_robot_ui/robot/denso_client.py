@@ -427,6 +427,17 @@ class DensoRobotClient:
         status = self.motion_status()
         if not status.ready:
             raise MotionRejected(status.reason)
+        actual_speed = self._set_run_speed(speed)
+        # Recheck after prerequisite reads/speed update.
+        targets = validate_move(targets, self.get_joint_positions(), speed)
+        self._stop_requested = self._continuous = False
+        self._skips = 0
+        self._run_speed = actual_speed
+        self._send_move(comp, path, self._pose_text(targets, blend), actual_speed)
+        return f"{path.capitalize()} move accepted; waiting for controller MotionComp"
+
+    def _set_run_speed(self, speed):
+        """Confirm no motion is running, then set and verify the external speed."""
         if self._client.robot_execute(self._robot, "MotionComp") != 1:
             raise MotionRejected("Controller already has a motion in progress")
         # RC7 Guide pp.53-54: ExtSpeed takes VT_ARRAY|VT_R4. Only the speed
@@ -443,13 +454,150 @@ class DensoRobotClient:
         if not isinstance(actual_speed, (int, float)) or not 0.1 <= actual_speed <= 100.0 \
                 or abs(actual_speed - speed) > 1e-3:
             raise MotionRejected("External speed verification failed; no move sent")
-        # Recheck after prerequisite reads/speed update.
-        targets = validate_move(targets, self.get_joint_positions(), speed)
+        return actual_speed
+
+    # --- Test tab: experimental commands (e.g. Move S) with unverified syntax ---
+
+    def test_execute(self, command, argument):
+        """Send one Robot_Execute from the Test tab while no motion is active.
+
+        An error reply carrying an HRESULT means the controller refused the
+        command; it propagates for the caller to report. A missing reply
+        (timeout) propagates too and closes the session.
+        """
+        self._require_connection()
+        if self._motion_active or self._motion_uncertain:
+            raise MotionRejected("Wait until motion has finished")
+        LOG.warning("TEST Robot_Execute %r, argument %r", command, argument)
+        return self._client.robot_execute(self._robot, command, argument)
+
+    # Variable names tried for the controller info. Only the ones the code already
+    # uses are known on this RC7; the rest come from DENSO documentation for other
+    # controllers and may be refused (the refusal is reported, nothing else happens).
+    INFO_CONTROLLER_VARIABLES = (
+        "@VERSION", "@TYPE", "@SERIAL_NO", "@MAKER_NAME", "@CURRENT_TIME", "@MODE", "@LOCK",
+        "@EMERGENCY_STOP", "@AUTO_ENABLE", "@PROTECTIVE_STOP", "@ERROR_CODE", "@ERROR_DESCRIPTION")
+    INFO_ROBOT_VARIABLES = (
+        "@TYPE_NAME", "@TYPE", "@SERIAL_NO", "@SERVO_ON", "@EXTSPEED", "@SPEED", "@ACCEL", "@DECEL",
+        "@JSPEED", "@CURRENT_TOOL", "@CURRENT_WORK", "@BUSY_STATUS", "@CURRENT_POSITION", "@CURRENT_ANGLE")
+    INFO_MAX_LISTED = 200  # Variables read from the controller's own name lists.
+
+    def read_controller_info(self):
+        """Read-only controller survey for the Test tab: names, version and settings.
+
+        Returns (label, value) lines. A call the controller refuses (HRESULT) is
+        listed as such; a call without any reply raises, since the session is then
+        out of step. Variable handles are released immediately.
+        """
+        self._require_connection()
+        if self._motion_active or self._motion_uncertain:
+            raise MotionRejected("Wait until motion has finished")
+        c, lines = self._client, []
+
+        def attempt(label, call, *args):
+            try:
+                value = call(*args)
+            except Exception as exc:
+                hr = getattr(exc, "hresult", None)
+                if hr is None:
+                    raise
+                lines.append((label, f"not available (HRESULT 0x{hr & 0xffffffff:08X})"))
+                return None
+            lines.append((label, value))
+            return value
+
+        def read(owner_label, getter, handle, name):
+            def value():
+                variable = getter(handle, name, "")
+                try:
+                    return c.variable_getvalue(variable)
+                finally:
+                    c.variable_release(variable)
+            attempt(f"{owner_label} {name}", value)
+
+        attempt("Controller name", c.controller_getname, self._controller)
+        attempt("Controller attribute", c.controller_getattribute, self._controller)
+        attempt("Controller help", c.controller_gethelp, self._controller)
+        attempt("Robot name", c.robot_getname, self._robot)
+        attempt("Robot help", c.robot_gethelp, self._robot)
+        attempt("Robot names", c.controller_getrobotnames, self._controller)
+        attempt("Task names", c.controller_gettasknames, self._controller)
+        attempt("Extension names", c.controller_getextensionnames, self._controller)
+        attempt("Command names", c.controller_getcommandnames, self._controller)
+        attempt("File names", c.controller_getfilenames, self._controller)
+        self._task_state()  # Acquires the RobSlave task handle.
+        attempt("RobSlave file", c.task_getfilename, self._task)
+        listed = {}
+        for owner, call, handle in (("Controller", c.controller_getvariablenames, self._controller),
+                                    ("Robot", c.robot_getvariablenames, self._robot)):
+            names = attempt(f"{owner} variable names", call, handle)
+            listed[owner] = [n for n in names if isinstance(n, str)] if isinstance(names, (list, tuple)) else []
+        for owner, getter, handle, known in (
+                ("Controller", c.controller_getvariable, self._controller, self.INFO_CONTROLLER_VARIABLES),
+                ("Robot", c.robot_getvariable, self._robot, self.INFO_ROBOT_VARIABLES)):
+            names = list(known) + [n for n in listed[owner] if n not in known][:self.INFO_MAX_LISTED]
+            for name in names:
+                read(owner, getter, handle, name)
+        for name in ("@STATUS", "@PRIORITY", "@LINE_NO", "@CYCLE_TIME"):
+            read("RobSlave", c.task_getvariable, self._task, name)
+        LOG.info("Controller info read: %d entries", len(lines))
+        return lines
+
+    def test_prepare(self, speed):
+        """Check readiness and set the external speed before a test run's first move."""
+        self._require_connection()
+        if self._motion_active or self._motion_uncertain:
+            raise MotionRejected("A move is already active or its outcome is uncertain")
+        status = self.motion_status()
+        if not status.ready:
+            raise MotionRejected(status.reason)
+        self._run_speed = self._set_run_speed(speed)
         self._stop_requested = self._continuous = False
         self._skips = 0
-        self._run_speed = actual_speed
-        self._send_move(comp, path, self._pose_text(targets, blend), actual_speed)
-        return f"{path.capitalize()} move accepted; waiting for controller MotionComp"
+        return self._run_speed
+
+    def test_move(self, comp, pose, option, queued=False, cancelled=lambda: False):
+        """Send one Robot_Move from the Test tab, after test_prepare.
+
+        `queued`: a previous test move may still be running; a busy reply is
+        retried until the waiting move starts (see _send_move). An HRESULT error
+        reply means the controller refused this move: MotionRejected, and the
+        run stops. A missing reply leaves the outcome unknown: MotionUncertain.
+        """
+        self._require_connection()
+        if self._run_speed is None or self._stop_requested or self._motion_uncertain:
+            raise MotionRejected("Stop requested or test run not prepared; no move sent")
+        was_active = self._motion_active
+        if not queued and was_active:
+            raise MotionRejected("A move is already active")
+        if not was_active:
+            # The previous move (if any) has finished: readiness is checked again.
+            status = self.motion_status()
+            if not status.ready:
+                raise MotionRejected(status.reason)
+        self._motion_active = True  # Set before sending: a timeout is ambiguous.
+        self._motion_started = time.monotonic()
+        if was_active:
+            self._continuous = True
+        LOG.warning("TEST Robot_Move comp=%r pose=%r option=%r", comp, pose, option)
+        deadline = time.monotonic() + self.QUEUE_WAIT_S
+        while True:
+            try:
+                self._client.robot_move(self._robot, comp, pose, option)
+                return
+            except Exception as exc:
+                hr = getattr(exc, "hresult", None)
+                if hr is None:
+                    self._motion_uncertain = True
+                    raise MotionUncertain("Test move response failed; outcome unknown. "
+                                          "Use Stop/physical controls.") from exc
+                if not (queued and self._is_busy(exc)):
+                    self._motion_active = was_active
+                    raise MotionRejected(f"Controller refused the move (HRESULT 0x{hr & 0xffffffff:08X})") from exc
+                if cancelled() or self._stop_requested or time.monotonic() >= deadline:
+                    self._motion_active = was_active
+                    raise MotionRejected("Controller stayed busy or Stop was requested; move not sent") from exc
+            time.sleep(self.BUSY_RETRY_S)
 
     def halt(self):
         self._require_connection()

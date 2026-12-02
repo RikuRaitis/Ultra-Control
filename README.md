@@ -165,6 +165,24 @@ preferences and are not restored.
   not an exact boundary or a validated path from the current pose or between grid
   points. Move separately checks a sampled joint-interpolated path to the
   requested target. Drawing does not change targets or move the robot.
+- **Test** tab (experimental): tries DENSO free-curve motion (`Move S`) on the RC7 and
+  compares it with the Plotter's chain of linear moves (`@P` pass motion) on a small
+  S-curve from the current position (orientation kept). Steps: **Use current position
+  as start**, **1. Register points** (no motion), **2. Run Move S**, **Return to start**,
+  **Run Move L chain**. Each run logs the controller's reply or HRESULT and the time
+  until motion completes, with the average pen speed. The `Move S` syntax over b-CAP
+  is not verified on the RC7, so the point and move commands are editable templates
+  (defaults: `ClrSplinePoint` / `SetSplinePoint` / Robot_Move comp 4 with the path
+  number); **Single Robot_Execute command** sends one command for probing.
+  **Read controller info** (read-only, no motion) logs the controller, robot and
+  RobSlave names, the variable, task, extension, command and file name lists the
+  controller reports, and version, type, serial, speed, acceleration and tool
+  variables with their values; entries the RC7 does not support show as not
+  available. Motion runs ask
+  for confirmation, need motors ON, are capped at 25% speed, and must start within
+  1 mm of the start. The self-collision guard does not check these moves: run with
+  the pen lifted in free air. A controller refusal ends the run and keeps the
+  connection; a missing reply disconnects. Settings are saved as `MOVE_S_TEST`.
 - Background RC7M polling through b-CAP; controller communication does not run on the UI thread.
 - RobSlave, motor, readiness, external-speed, Move, MotionComp, and MotionSkip handling.
 

@@ -1,4 +1,5 @@
 import logging
+import time
 from threading import Event
 from PySide6.QtCore import QObject, QThread, QTimer, Signal, Slot
 
@@ -17,6 +18,9 @@ class RobotWorker(QObject):
     move_result = Signal(bool)  # True when the controller accepted the move.
     robs_slave_finished = Signal()
     motor_finished = Signal()
+    test_log = Signal(str)                # Test tab: one line per step.
+    test_motion_started = Signal(float)   # Test tab: monotonic time of the first move.
+    test_finished = Signal(bool, bool)    # Test tab: all steps sent, any move sent.
 
     def __init__(self, client, collision_checker=None, collision_guard_enabled=False):
         super().__init__()
@@ -269,6 +273,76 @@ class RobotWorker(QObject):
         finally:
             self.move_result.emit(accepted)
             self.request_finished.emit()
+
+    @Slot(object, float, object)
+    def run_test(self, steps, speed, start):
+        """Test tab: send Robot_Execute / Robot_Move steps in order.
+
+        Each step is {"kind": "execute" | "move", "label", ...}. The first move
+        prepares the run (readiness, external speed); later moves are queued while
+        the previous one may still run. With `start` (x, y, z in mm) the live
+        position must be within START_TOLERANCE_MM of it before the first move.
+        A controller refusal (HRESULT) is reported and ends the run; a missing
+        reply closes the connection.
+        """
+        accepted = False
+        moved = False
+        try:
+            if not self.client.is_connected():
+                raise MotionRejected("robot disconnected")
+            for number, step in enumerate(steps, 1):
+                self._check_move_cancelled()
+                label = f"{number}/{len(steps)} {step['label']}"
+                try:
+                    if step["kind"] == "info":
+                        for name, value in self.client.read_controller_info():
+                            self.test_log.emit(f"{name}: {value!r}" if not isinstance(value, str)
+                                               else f"{name}: {value}")
+                        continue
+                    if step["kind"] == "execute":
+                        reply = self.client.test_execute(step["command"], step["argument"])
+                        self.test_log.emit(f"{label}: OK, reply {reply!r}")
+                        continue
+                    if not moved:
+                        if start is not None:
+                            pose = self.client.get_pose()
+                            distance = sum((a - b) ** 2 for a, b in zip(pose[:3], start)) ** 0.5
+                            if distance > self.START_TOLERANCE_MM:
+                                raise MotionRejected(f"Robot is {distance:.1f} mm from the test start; "
+                                                     "use Return to start first")
+                        actual = self.client.test_prepare(speed)
+                        self.test_log.emit(f"External speed {actual:g}% verified")
+                    self.client.test_move(step["comp"], step["pose"], step["option"], queued=moved,
+                                          cancelled=self._move_cancelled.is_set)
+                    if not moved:
+                        self.test_motion_started.emit(time.monotonic())
+                    moved = True
+                    self.test_log.emit(f"{label}: sent")
+                except MotionRejected:
+                    raise
+                except MotionUncertain:
+                    raise
+                except Exception as exc:
+                    hr = getattr(exc, "hresult", None)
+                    if hr is None:
+                        raise
+                    raise MotionRejected(f"{label}: controller replied HRESULT 0x{hr & 0xffffffff:08X} "
+                                         f"({exc})") from exc
+            accepted = True
+        except (ValueError, MotionRejected) as exc:
+            self.test_log.emit(f"Stopped: {exc}")
+            self.message.emit(f"Test rejected: {exc}")
+        except MotionUncertain as exc:
+            self.test_log.emit(f"Stopped: {exc}")
+            self.fail("Test move outcome uncertain — use physical stop if needed", exc)
+        except Exception as exc:
+            self.test_log.emit(f"Stopped: {type(exc).__name__}: {exc}")
+            self.fail("Test request failed", exc)
+        finally:
+            self.test_finished.emit(accepted, moved)
+            self.request_finished.emit()
+
+    START_TOLERANCE_MM = 1.0
 
     @Slot()
     def halt(self):

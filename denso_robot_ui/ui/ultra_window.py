@@ -19,6 +19,7 @@ from .robot_view import RobotView
 from .reachability import ReachabilityWorker
 from .point_paths import tool_path_mm
 from .plotter_tab import PlotterTab
+from .test_tab import TestTab
 
 LOG = logging.getLogger(__name__)
 STATUS_HISTORY = 10
@@ -78,7 +79,11 @@ class UltraWindow(QMainWindow):
         self._collision_pairs = ()
         self.sequence = None  # Active point run: joints, names, index, repeat, phase.
         self.setWindowTitle("Ultra Control — DENSO RC7M VP-6242E" + (" [MOCK]" if mock else "")); self.resize(1450, 900)
-        self._build(); self._start_worker(); self.set_status("Disconnected")
+        self._build(); self._start_worker()
+        # Needs the worker for its signals; built after it.
+        self.test_tab = TestTab(self)
+        self.tabs.addTab(self.test_tab, "Test")
+        self.set_status("Disconnected")
 
     def _build(self):
         root = QWidget(); layout = QHBoxLayout(root); layout.setContentsMargins(8, 8, 8, 8); self.setCentralWidget(root)
@@ -1040,6 +1045,8 @@ class UltraWindow(QMainWindow):
         self.add_point.setEnabled(not running)
         if hasattr(self, "plotter"):
             self.plotter._update_buttons()
+        if hasattr(self, "test_tab"):
+            self.test_tab._update_buttons()
     def closeEvent(self,event):
         self.plotter.stop_simulation()
         if self.thread.isRunning() or self.reach_thread is not None or self.plotter.worker is not None:
@@ -1075,4 +1082,5 @@ class UltraWindow(QMainWindow):
             PATH_TYPE=self.path_type.currentData(),
             POINTS=[{"name": name, "x": x, "y": y, "z": z} for name, (x, y, z) in self.points()],
             **self.plotter.settings(),
+            **self.test_tab.settings(),
         )

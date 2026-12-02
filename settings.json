@@ -104,5 +104,22 @@
   "PLOTTER_SIM_SPEED_MM_S": 100.0,
   "PLOTTER_CONTINUOUS": true,
   "PLOTTER_SIMPLIFY_MM": 0.2,
-  "PLOTTER_BLEND_CORNER_DEG": 40.0
+  "PLOTTER_BLEND_CORNER_DEG": 40.0,
+  "MOVE_S_TEST": {
+    "direction": "+Y",
+    "length_mm": 40.0,
+    "amplitude_mm": 10.0,
+    "points": 9,
+    "speed_percent": 10.0,
+    "path": 1,
+    "clear_command": "ClrSplinePoint",
+    "clear_argument": "{path}",
+    "point_command": "SetSplinePoint",
+    "point_argument": "[{path}, {index}, \"{pose}\"]",
+    "move_comp": 4,
+    "move_pose": "{path}",
+    "move_option": "NEXT",
+    "probe_command": "",
+    "probe_argument": ""
+  }
 }
