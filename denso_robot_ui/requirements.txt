@@ -5,3 +5,5 @@ numpy>=1.26
 scipy>=1.11,<2
 trimesh>=4.4
 pycollada>=0.8
+svgelements>=1.9.6,<2
+ezdxf>=1.4,<2

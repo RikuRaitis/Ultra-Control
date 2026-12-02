@@ -18,6 +18,7 @@ from ..robot.collision import SelfCollisionChecker
 from .robot_view import RobotView
 from .reachability import ReachabilityWorker
 from .point_paths import tool_path_mm
+from .plotter_tab import PlotterTab
 
 LOG = logging.getLogger(__name__)
 STATUS_HISTORY = 10
@@ -87,6 +88,9 @@ class UltraWindow(QMainWindow):
         self.right.addWidget(self.motion_box)
         self.right.addStretch()
         self._status_bar()
+        # Built last: it reports through the status bar while restoring the saved drawing.
+        self.plotter = PlotterTab(self)
+        self.tabs.addTab(self.plotter, "Plotter")
 
     def _status_bar(self):
         """Latest message on the left; controller state and log access on the right."""
@@ -160,6 +164,8 @@ class UltraWindow(QMainWindow):
         self._sync_xyz_from_target()
         self.invalidate_reachable_area()
         self._schedule_points_view()
+        if hasattr(self, "plotter"):
+            self.plotter.invalidate_track()
 
     def _joint_box(self):
         box=QWidget(); g=QGridLayout(box); self.joint_spins=[]; self.joint_sliders=[]; self.actual_joint=[]
@@ -450,6 +456,7 @@ class UltraWindow(QMainWindow):
             self.message(f"Run rejected: {exc}; no move sent")
             return
         self._schedule_points_view()  # Redraw from the same start pose as this run.
+        self.plotter.stop_simulation()
         kind = "Cycle" if repeat else "Run" if len(points) > 1 else "Go to"
         self.sequence = {"names": [name for name, _ in points], "joints": joints, "index": 0,
                          "repeat": repeat, "cycle": 1, "phase": "idle", "kind": kind, "moved": False}
@@ -457,9 +464,35 @@ class UltraWindow(QMainWindow):
                      f"({self.path_type.currentText()}, {self.speed.value():g}%)")
         self._send_sequence_move()
 
+    def start_moves(self, kind, names, joints, paths, status_label, on_move=None):
+        """Run joint targets in order, each with its own path type (used by the plotter).
+
+        Uses the same engine as point runs: every move waits until the robot has
+        settled on its target, and Stop, a rejected move or lost feedback ends the run.
+        on_move(index) is called before each move is sent.
+        """
+        if self.sequence is not None or not self._can_run:
+            self.message(f"{kind} rejected: controller not ready or another run is active")
+            return False
+        if not joints:
+            return False
+        self.plotter.stop_simulation()
+        self.sequence = {"names": list(names), "joints": [list(j) for j in joints], "paths": list(paths),
+                         "index": 0, "repeat": False, "cycle": 1, "phase": "idle", "kind": kind,
+                         "moved": False, "noun": "", "status": status_label, "on_move": on_move}
+        self.message(f"{kind}: {len(joints)} moves ({self.speed.value():g}%)")
+        self._send_sequence_move()
+        return True
+
+    @staticmethod
+    def _step_name(seq):
+        return f"{seq.get('noun', 'point ')}{seq['names'][seq['index']]}"
+
     def _send_sequence_move(self):
         seq = self.sequence
         joints = seq["joints"][seq["index"]]
+        if seq.get("on_move"):
+            seq["on_move"](seq["index"])
         self._show_joint_target(joints)
         # Already at this point (duplicate point, Go to the current point, one-point
         # cycle): the controller would reject a zero-length move, so count it as reached.
@@ -467,7 +500,7 @@ class UltraWindow(QMainWindow):
             self._advance_sequence()
             return
         if not self._can_run:
-            self.stop_sequence(f"stopped before point {seq['names'][seq['index']]}: controller not ready "
+            self.stop_sequence(f"stopped before {self._step_name(seq)}: controller not ready "
                                f"({self.readiness.text()})")
             return
         seq["phase"] = "sent"
@@ -475,7 +508,8 @@ class UltraWindow(QMainWindow):
         seq["last_joints"] = None
         self._update_sequence_status()
         self.move_pending = True; self._update_controls()
-        self.move_requested.emit(tuple(joints), self.speed.value(), self.path_type.currentData())
+        path = seq["paths"][seq["index"]] if "paths" in seq else self.path_type.currentData()
+        self.move_requested.emit(tuple(joints), self.speed.value(), path)
 
     @Slot(bool)
     def move_result(self, accepted):
@@ -485,7 +519,7 @@ class UltraWindow(QMainWindow):
         if accepted:
             seq["phase"] = "moving"
         else:
-            self.stop_sequence(f"move to point {seq['names'][seq['index']]} was rejected")
+            self.stop_sequence(f"move to {self._step_name(seq)} was rejected")
 
     def _sequence_feedback(self, joints):
         """Advance once the robot has settled on the point after MotionComp."""
@@ -502,7 +536,7 @@ class UltraWindow(QMainWindow):
             seq["settle_deadline"] = time.monotonic() + SEQUENCE_SETTLE_S
         elif time.monotonic() >= seq["settle_deadline"]:
             state = "still moving" if not still else f"off by {error:.2f}°"
-            self.stop_sequence(f"point {seq['names'][seq['index']]} was not reached ({state})")
+            self.stop_sequence(f"{self._step_name(seq)} was not reached ({state})")
 
     def _advance_sequence(self):
         seq = self.sequence
@@ -524,14 +558,14 @@ class UltraWindow(QMainWindow):
         seq, self.sequence = self.sequence, None
         if seq is not None:
             text = f"{seq['kind']} {reason}"
-            self.sequence_status.setText(text)
+            seq.get("status", self.sequence_status).setText(text)
             self.message(text, logging.WARNING if warning else logging.INFO)
         self._update_controls()
 
     def _update_sequence_status(self):
         seq = self.sequence
         cycle = f", cycle {seq['cycle']}" if seq["repeat"] else ""
-        self.sequence_status.setText(
+        seq.get("status", self.sequence_status).setText(
             f"{seq['kind']}: moving to {seq['names'][seq['index']]} "
             f"({seq['index'] + 1}/{len(seq['names'])}{cycle})")
 
@@ -921,11 +955,15 @@ class UltraWindow(QMainWindow):
                        self.point_up, self.point_down):
             button.setEnabled(selected and not running)
         self.add_point.setEnabled(not running)
+        if hasattr(self, "plotter"):
+            self.plotter._update_buttons()
     def closeEvent(self,event):
-        if self.thread.isRunning() or self.reach_thread is not None:
+        self.plotter.stop_simulation()
+        if self.thread.isRunning() or self.reach_thread is not None or self.plotter.worker is not None:
             if not self.closing:
                 self.closing=True
                 self.centralWidget().setEnabled(False)
+                self.plotter.shutdown()  # Its worker closes the window again when it finishes.
                 if self.reach_thread is not None:
                     self.reach_valid = False
                     self.reach_thread.requestInterruption()
@@ -953,4 +991,5 @@ class UltraWindow(QMainWindow):
             TOOL_OFFSET_MM=self.tool_offset_mm(),
             PATH_TYPE=self.path_type.currentData(),
             POINTS=[{"name": name, "x": x, "y": y, "z": z} for name, (x, y, z) in self.points()],
+            **self.plotter.settings(),
         )

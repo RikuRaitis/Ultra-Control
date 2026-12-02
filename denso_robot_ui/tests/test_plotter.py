@@ -1,0 +1,359 @@
+import os
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import io
+from pathlib import Path
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+import ezdxf
+import numpy as np
+from PySide6.QtCore import QPointF, Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication
+
+from denso_robot_ui import config
+from denso_robot_ui.plotter.drawing import DrawingError, load_drawing, parse_dxf, parse_svg
+from denso_robot_ui.plotter.track import (Placement, TrackSolution, build_track, order_strokes, place,
+                                          robot_moves, simplify)
+from denso_robot_ui.robot.mock_client import MockRobotClient
+from denso_robot_ui.ui.ultra_window import UltraWindow
+
+SQUARE_SVG = b"""<svg xmlns="http://www.w3.org/2000/svg" width="40mm" height="20mm" viewBox="0 0 80 40">
+  <g transform="translate(20,10)"><rect x="0" y="0" width="40" height="20"/></g>
+  <text x="0" y="0">ignored</text>
+</svg>"""
+
+
+def dxf_bytes(doc):
+    stream = io.StringIO()
+    doc.write(stream)
+    return stream.getvalue().encode()
+
+
+class DrawingTests(unittest.TestCase):
+    def test_svg_units_transforms_and_y_flip(self):
+        strokes, skipped = parse_svg(SQUARE_SVG)
+        self.assertEqual(skipped, {"text": 1})
+        self.assertEqual(len(strokes), 1)
+        # viewBox 80 units = 40 mm; translate(20,10) user units; SVG Y is flipped.
+        np.testing.assert_allclose(strokes[0].min(axis=0), [10.0, -15.0], atol=1e-4)
+        np.testing.assert_allclose(strokes[0].max(axis=0), [30.0, -5.0], atol=1e-4)
+
+    def test_svg_path_commands_and_compact_arc_flags(self):
+        svg = (b'<svg xmlns="http://www.w3.org/2000/svg" width="96px" height="96px" viewBox="0 0 96 96">'
+               b'<path d="M0 0a5 5 0 1010 0M20 0h10v10H20zM40 0q5 10 10 0t10 0"/></svg>')
+        strokes, _ = parse_svg(svg)
+        self.assertEqual(len(strokes), 3)
+        scale = 25.4 / 96
+        arc = strokes[0] / scale
+        np.testing.assert_allclose(np.linalg.norm(arc - [5.0, 0.0], axis=1), 5.0, atol=1e-6)
+        np.testing.assert_allclose(arc[-1], [10.0, 0.0], atol=1e-9)
+        square = strokes[1] / scale
+        np.testing.assert_allclose(square[[0, 1, 2, 3, 4]], [[20, 0], [30, 0], [30, -10], [20, -10], [20, 0]])
+        # T reflects the Q control point: the second hump bends the other way.
+        wave = strokes[2] / scale
+        self.assertGreater(wave[:, 1].max(), 4.0)
+        self.assertLess(wave[:, 1].min(), -4.0)
+
+    def test_dxf_entities_blocks_layers_and_units(self):
+        doc = ezdxf.new()
+        doc.header["$INSUNITS"] = 5  # Centimetres.
+        msp = doc.modelspace()
+        msp.add_line((0, 0), (10, 0))
+        # Bulge 1 = counter-clockwise half circle from (0,0) to (2,0) cm: below the chord.
+        msp.add_lwpolyline([(0, 0, 0, 0, 1), (2, 0)], format="xyseb")
+        msp.add_circle((5, 5), 1)
+        msp.add_arc((0, 0), 2, 0, 90)
+        msp.add_text("ignored")
+        block = doc.blocks.new("MARK")
+        block.add_line((0, 0), (1, 0))
+        msp.add_blockref("MARK", (20, 0), dxfattribs={"rotation": 90})
+        doc.layers.add("HIDDEN").off()
+        msp.add_line((0, 50), (1, 50), dxfattribs={"layer": "HIDDEN"})
+        strokes, skipped = parse_dxf(dxf_bytes(doc))
+        self.assertEqual(skipped, {"TEXT": 1, "hidden layer": 1})
+        self.assertEqual(len(strokes), 5)
+        np.testing.assert_allclose(strokes[0], [[0, 0], [100, 0]])  # cm -> mm
+        half = strokes[1]
+        np.testing.assert_allclose(np.linalg.norm(half - [10.0, 0.0], axis=1), 10.0, atol=0.05)
+        self.assertLess(half[:, 1].min(), -9.9)
+        np.testing.assert_allclose(np.linalg.norm(strokes[2] - [50.0, 50.0], axis=1), 10.0, atol=0.05)
+        arc = strokes[3]
+        np.testing.assert_allclose(arc[0], [20, 0], atol=1e-6)
+        np.testing.assert_allclose(arc[-1], [0, 20], atol=1e-6)
+        # The block's line, rotated 90° and inserted at (20, 0) cm.
+        np.testing.assert_allclose(strokes[4], [[200, 0], [200, 10]], atol=1e-6)
+
+    def test_load_errors(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for name, data in (("a.txt", b"x"), ("b.svg", b"<html/>"), ("c.svg", b"<svg"),
+                               ("d.dxf", b"AutoCAD Binary DXF\r\n\x1a\x00rest"),
+                               ("e.svg", b'<svg xmlns="http://www.w3.org/2000/svg"><text>x</text></svg>')):
+                path = Path(directory) / name
+                path.write_bytes(data)
+                with self.assertRaises(DrawingError, msg=name):
+                    load_drawing(path)
+
+
+class TrackTests(unittest.TestCase):
+    def test_place_rotates_scales_and_centres(self):
+        strokes = [np.array([[0.0, 0.0], [10.0, 0.0]])]
+        placement = Placement(x=300, y=10, z=40, rz=90, scale=2.0)
+        placed = place(strokes, np.array([5.0, 0.0]), placement)[0]
+        np.testing.assert_allclose(placed, [[300, 0, 40], [300, 20, 40]], atol=1e-9)
+        tilted = Placement(rx=90)
+        np.testing.assert_allclose(tilted.normal(), [0, -1, 0], atol=1e-12)
+
+    def test_track_lifts_and_order(self):
+        first = np.array([[0, 0, 0], [10, 0, 0]], dtype=float)
+        second = np.array([[30, 0, 0], [11, 0, 0]], dtype=float)  # Nearer by its end: reversed.
+        self.assertTrue(np.allclose(order_strokes([first, second])[1][0], [11, 0, 0]))
+        track = build_track([first, second], [0, 0, 1], start_lift_mm=30, travel_lift_mm=5)
+        np.testing.assert_allclose(track.points[0], [0, 0, 30])
+        np.testing.assert_allclose(track.points[-1], [30, 0, 30])
+        self.assertFalse(track.down[0])
+        self.assertEqual(track.stroke_count, 2)
+        np.testing.assert_allclose(track.draw_length_mm, 29.0)
+        drawn = track.points[1:][track.down[1:]]
+        np.testing.assert_allclose(drawn[:, 2], 0.0)
+        travel_heights = track.points[~track.down][:, 2]
+        self.assertIn(5.0, np.round(travel_heights, 6))
+        self.assertLessEqual(np.linalg.norm(np.diff(track.points, axis=0), axis=1).max(), 10.0 + 1e-9)
+
+    def test_simplify_keeps_corners_within_tolerance(self):
+        angles = np.linspace(0, np.pi / 2, 200)
+        arc = np.column_stack((50 * np.cos(angles), 50 * np.sin(angles), np.zeros(200)))
+        simple = simplify(arc, 0.1)
+        self.assertLess(len(simple), 30)
+        np.testing.assert_allclose(simple[[0, -1]], arc[[0, -1]])
+        line = np.array([[0, 0, 0], [1, 0, 0], [2, 0, 0], [2, 1, 0]], dtype=float)
+        np.testing.assert_allclose(simplify(line, 0.1), [[0, 0, 0], [2, 0, 0], [2, 1, 0]])
+
+    def test_robot_moves_are_joint_to_start_then_linear_between_keys(self):
+        first = np.array([[0, 0, 0], [10, 0, 0], [10, 5, 0]], dtype=float)
+        second = np.array([[30, 0, 0], [40, 0, 0]], dtype=float)
+        track = build_track([first, second], [0, 0, 1], start_lift_mm=30, travel_lift_mm=5)
+        count = len(track.points)
+        joints = np.zeros((count, 6))
+        joints[:, 0] = np.arange(count)  # A distinct joint target for every waypoint.
+        solution = TrackSolution(joints, np.ones(count, bool), np.zeros(count, bool), [])
+        moves = robot_moves(track, solution)
+        self.assertEqual([m.path for m in moves], ["joint"] + ["linear"] * (len(moves) - 1))
+        tips = [track.points[m.point_index] for m in moves]
+        expected = [[0, 0, 30], [0, 0, 0], [10, 0, 0], [10, 5, 0], [10, 5, 5], [30, 0, 5], [30, 0, 0],
+                    [40, 0, 0], [40, 0, 30]]
+        np.testing.assert_allclose(tips, expected)
+        self.assertEqual([m.label for m in moves],
+                         ["start position", "pen down, line 1/2", "line 1/2", "line 1/2", "pen up, line 1/2",
+                          "pen up, line 2/2", "pen down, line 2/2", "line 2/2", "end position"])
+        self.assertEqual(moves[3].joints[0], float(moves[3].point_index))
+
+
+class FakeMouse:
+    def __init__(self, x, y, button=Qt.LeftButton, wheel=0):
+        self._pos, self._button, self._wheel = QPointF(x, y), button, wheel
+
+    def position(self):
+        return self._pos
+
+    def button(self):
+        return self._button
+
+    def angleDelta(self):
+        return QPointF(0, self._wheel).toPoint()
+
+
+class PlotterTabTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+        cls.app.setQuitOnLastWindowClosed(False)
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.svg = Path(self.directory.name) / "square.svg"
+        self.svg.write_bytes(SQUARE_SVG)
+        with patch.object(config, "PLOTTER_FILE", "", create=True), \
+                patch.object(config, "PLOTTER_PLACEMENT", {"x": 300, "y": 0, "z": 50}, create=True):
+            self.window = UltraWindow(MockRobotClient(), mock=True)
+        self.window.resize(1200, 800)
+        self.plotter = self.window.plotter
+
+    def tearDown(self):
+        self.window.close()
+        deadline = time.monotonic() + 10
+        while (self.window.thread.isRunning() or self.plotter.worker is not None) and time.monotonic() < deadline:
+            self.app.processEvents()
+            time.sleep(0.01)
+        self.app.processEvents()
+        self.directory.cleanup()
+
+    def wait_for(self, condition, timeout=30):
+        # QTest.qWait keeps the GIL while it sleeps and starves the solver thread;
+        # time.sleep releases it, like the application's event loop.
+        deadline = time.monotonic() + timeout
+        while not condition() and time.monotonic() < deadline:
+            self.app.processEvents()
+            time.sleep(0.01)
+        self.assertTrue(condition(), "Timed out waiting for Qt condition")
+
+    def test_load_place_generate_and_simulate(self):
+        plotter, view = self.plotter, self.window.robot_view
+        self.assertEqual(self.window.tabs.tabText(self.window.tabs.count() - 1), "Plotter")
+        self.assertFalse(plotter.generate_button.isEnabled())
+        plotter.load_file(str(self.svg))
+        self.assertIn("1 lines, 20.0 × 10.0 mm", plotter.file_label.text())
+        self.assertTrue(view.plotter_items["drawing"].visible())
+        np.testing.assert_allclose(view.plotter_items["outline"].pos[0] * 1000, [290, -5, 50], atol=1e-3)
+        self.assertFalse(plotter.simulate_button.isEnabled())
+        plotter.generate_button.click()
+        self.assertEqual(plotter.generate_button.text(), "Cancel")
+        self.wait_for(lambda: plotter.worker is None)
+        self.assertTrue(plotter.solution.reachable, plotter.track_status.text())
+        self.assertIn("Track ready", plotter.track_status.text())
+        self.assertTrue(view.plotter_items["track_down"].visible())
+        self.assertFalse(view.plotter_items["track_bad"].visible())
+        # The solved joints put the pen tip on every waypoint.
+        names = [f"joint{i}" for i in range(1, 7)]
+        for index in (0, len(plotter.track.points) // 2, -1):
+            tip = view.model.tcp_pose(dict(zip(names, plotter.solution.joints[index])), view.tool_offset)
+            np.testing.assert_allclose(tip[:3, 3] * 1000, plotter.track.points[index], atol=1.0)
+        target = [s.value() for s in self.window.joint_spins]
+        plotter.sim_speed.setValue(1000)
+        plotter.simulate_button.click()
+        self.assertEqual(plotter.simulate_button.text(), "Stop simulation")
+        self.wait_for(lambda: plotter.sim is None, timeout=20)
+        self.assertEqual(plotter.track_status.text(), "Simulation complete.")
+        self.assertTrue(view.plotter_items["sim_trail"].visible())
+        np.testing.assert_allclose([view.target[n] for n in names], target, atol=1e-9)
+        # Changing the placement drops the track.
+        plotter.place_spins["x"].setValue(310)
+        self.assertIsNone(plotter.solution)
+        self.assertFalse(view.plotter_items["track_down"].visible())
+        self.assertFalse(plotter.simulate_button.isEnabled())
+
+    def test_unreachable_track_is_reported(self):
+        plotter = self.plotter
+        plotter.load_file(str(self.svg))
+        plotter.place_spins["x"].setValue(800)
+        plotter.generate_track()
+        self.wait_for(lambda: plotter.worker is None)
+        self.assertFalse(plotter.solution.reachable)
+        self.assertIn("not reachable", plotter.track_status.text())
+        self.assertIn("checking stopped after 20", plotter.track_status.text())
+        self.assertTrue(self.window.robot_view.plotter_items["track_bad"].visible())
+        self.assertFalse(plotter.simulate_button.isEnabled())
+
+    def test_zero_from_pen_and_settings(self):
+        plotter, view = self.plotter, self.window.robot_view
+        names = [f"joint{i}" for i in range(1, 7)]
+        joints = [s.value() for s in self.window.joint_spins]
+        plotter.set_zero_from_pen()
+        expected = view.model.tcp_pose(dict(zip(names, joints)), view.tool_offset)[2, 3] * 1000
+        self.assertAlmostEqual(plotter.place_spins["z"].value(), round(expected, 1), places=6)
+        plotter.load_file(str(self.svg))
+        plotter.travel_lift.setValue(7)
+        saved = plotter.settings()
+        self.assertEqual(saved["PLOTTER_FILE"], str(self.svg))
+        self.assertEqual(saved["PLOTTER_TRAVEL_LIFT_MM"], 7)
+        self.assertEqual(saved["PLOTTER_PLACEMENT"]["x"], 300)
+
+    def test_drawing_is_stored_in_settings_and_restored_without_the_file(self):
+        self.plotter.load_file(str(self.svg))
+        stored = self.plotter.settings()["PLOTTER_DRAWING"]
+        self.assertEqual(stored["name"], "square.svg")
+        self.assertEqual(stored["text"].encode(stored["encoding"]), SQUARE_SVG)
+        self.window.close()
+        with patch.object(config, "PLOTTER_FILE", str(Path(self.directory.name) / "missing.svg"), create=True),                 patch.object(config, "PLOTTER_DRAWING", stored, create=True):
+            window = UltraWindow(MockRobotClient(), mock=True)
+        try:
+            self.assertIsNotNone(window.plotter.drawing)
+            self.assertIn("square.svg: 1 lines, 20.0 × 10.0 mm", window.plotter.file_label.text())
+        finally:
+            window.close()
+            self.wait_for(lambda: not window.thread.isRunning(), timeout=10)
+
+    def test_move_to_start_and_plot_on_mock_robot(self):
+        window, plotter = self.window, self.plotter
+        client = window.client
+        window.self_collision_guard.setChecked(False)
+        window.speed.setValue(100)
+        paths = []
+        original = client.move_joints
+
+        def record(targets, speed, path="joint"):
+            paths.append(path)
+            return original(targets, speed, path=path)
+
+        client.move_joints = record
+        plotter.load_file(str(self.svg))
+        window.connection_button.click()
+        self.wait_for(lambda: window.have_state, timeout=10)
+        self.assertFalse(plotter.plot_button.isEnabled())  # No track yet.
+        plotter.generate_track()
+        self.wait_for(lambda: plotter.worker is None)
+        self.assertTrue(plotter.solution.reachable, plotter.track_status.text())
+        self.assertTrue(plotter.start_button.isEnabled())
+        plotter.start_button.click()
+        self.assertTrue(plotter.plotting)
+        self.assertFalse(plotter.plot_button.isEnabled() and plotter.plot_button.text() == "Plot on robot")
+        self.wait_for(lambda: window.sequence is None, timeout=60)
+        self.assertEqual(plotter.track_status.text(), "Move to plot start complete")
+        self.assertEqual(paths, ["joint"])
+        np.testing.assert_allclose(window.snapshot.joints, plotter.solution.joints[0], atol=0.1)
+        plotter.plot_button.click()
+        self.assertEqual(plotter.plot_button.text(), "Stop plot")
+        self.assertFalse(plotter.setup_boxes[1].isEnabled())
+        self.wait_for(lambda: window.sequence is None, timeout=120)
+        self.assertEqual(plotter.track_status.text(), "Plot complete")
+        # Already at the start, so the plot is only linear moves: pen down, the
+        # rectangle's four sides and the final lift.
+        self.assertEqual(paths, ["joint"] + ["linear"] * 6)
+        np.testing.assert_allclose(window.snapshot.joints, plotter.solution.joints[-1], atol=0.1)
+        self.assertTrue(plotter.setup_boxes[1].isEnabled())
+        self.assertTrue(self.window.robot_view.plotter_items["sim_trail"].visible())
+
+    def test_stop_ends_plot(self):
+        window, plotter = self.window, self.plotter
+        window.self_collision_guard.setChecked(False)
+        plotter.load_file(str(self.svg))
+        window.connection_button.click()
+        self.wait_for(lambda: window.have_state, timeout=10)
+        plotter.generate_track()
+        self.wait_for(lambda: plotter.worker is None)
+        plotter.plot_button.click()
+        self.assertTrue(plotter.plotting)
+        plotter.plot_button.click()
+        self.assertFalse(plotter.plotting)
+        self.assertEqual(plotter.track_status.text(), "Plot stopped by user")
+        self.wait_for(lambda: window.client._target is None, timeout=5)
+
+    def test_shift_mouse_moves_rotates_and_scales_in_the_view(self):
+        plotter, gl_view = self.plotter, self.window.robot_view.view
+        plotter.load_file(str(self.svg))
+        self.window.show()
+        QTest.qWait(50)
+        # Look straight down so screen moves map onto the drawing plane.
+        gl_view.opts.update(elevation=90, azimuth=0, distance=0.8)
+        gl_view.opts["center"].setX(0.3); gl_view.opts["center"].setY(0.0); gl_view.opts["center"].setZ(0.05)
+        cx, cy = gl_view.width() / 2, gl_view.height() / 2
+        self.assertTrue(plotter.handle_view_mouse("press", FakeMouse(cx, cy)))
+        plotter.handle_view_mouse("move", FakeMouse(cx + 40, cy))
+        plotter.handle_view_mouse("release", FakeMouse(cx + 40, cy))
+        placement = plotter.placement()
+        self.assertGreater(np.hypot(placement.x - 300, placement.y), 5)
+        self.assertAlmostEqual(placement.z, 50, places=6)
+        self.assertTrue(plotter.handle_view_mouse("press", FakeMouse(cx + 40, cy + 40, Qt.RightButton)))
+        plotter.handle_view_mouse("move", FakeMouse(cx - 40, cy + 40))
+        plotter.handle_view_mouse("release", FakeMouse(cx - 40, cy + 40))
+        self.assertGreater(abs(plotter.place_spins["rz"].value()), 1)
+        self.assertAlmostEqual(plotter.place_spins["rx"].value(), 0, places=3)
+        self.assertTrue(plotter.handle_view_mouse("wheel", FakeMouse(cx, cy, wheel=240)))
+        self.assertAlmostEqual(plotter.scale.value(), 100 * 1.05 ** 2, places=1)
+
+
+if __name__ == "__main__":
+    unittest.main()

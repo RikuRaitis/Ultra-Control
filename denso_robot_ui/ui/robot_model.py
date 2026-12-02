@@ -402,6 +402,36 @@ class VP6242Model:
         poses = self.forward_kinematics(joint_deg)
         return tool_pose(poses.get("tool0", poses.get("link6", np.eye(4))), tool_offset)
 
+    def solve_flange_pose(self, seed_deg, position, rotation, iterations=25):
+        """Full-pose damped least-squares IK for the J6 flange.
+
+        seed_deg: six joint values (degrees); position in metres; rotation 3x3.
+        Returns (joint values, position error in m, orientation error in degrees).
+        """
+        names = [f"joint{i}" for i in range(1, 7)]
+        q = np.asarray(seed_deg, dtype=float)[:6].copy()
+
+        def residual(values):
+            pose = self.tcp_pose(dict(zip(names, values)))
+            error = rotation @ pose[:3, :3].T
+            angle = np.arccos(np.clip((np.trace(error) - 1) / 2, -1, 1))
+            axis = np.array([error[2, 1] - error[1, 2], error[0, 2] - error[2, 0], error[1, 0] - error[0, 1]])
+            rotvec = axis * (angle / (2 * np.sin(angle))) if angle > 1e-9 else axis / 2
+            return np.concatenate((position - pose[:3, 3], rotvec))
+
+        for _ in range(iterations):
+            error = residual(q)
+            if np.linalg.norm(error[:3]) < 1e-5 and np.linalg.norm(error[3:]) < 1e-4:
+                break
+            jacobian = np.empty((6, 6))
+            for column in range(6):
+                stepped = q.copy()
+                stepped[column] += 1e-3
+                jacobian[:, column] = (residual(stepped) - error) / -1e-3
+            q += jacobian.T @ np.linalg.solve(jacobian @ jacobian.T + 1e-6 * np.eye(6), error)
+        error = residual(q)
+        return q, float(np.linalg.norm(error[:3])), float(np.degrees(np.linalg.norm(error[3:])))
+
     def solve_tcp_ik(
         self,
         target_xyz: np.ndarray,
@@ -410,10 +440,13 @@ class VP6242Model:
         down_axis: int | None = None,
         max_iterations: int = 80,
         tool_offset=None,
+        down_vector=None,
     ) -> IKSolution:
+        """`down_axis` (tool X/Y/Z = 0/1/2) points along `down_vector` (default world -Z)."""
         target_xyz = np.asarray(target_xyz, dtype=float)
         q = self._arm_angle_array(start_deg)
-        target_down = np.asarray((0.0, 0.0, -1.0), dtype=float)
+        target_down = np.asarray((0.0, 0.0, -1.0) if down_vector is None else down_vector, dtype=float)
+        target_down = target_down / np.linalg.norm(target_down)
         orientation_axis = 2 if down_axis is None and keep_z_down else down_axis
         orientation_weight = 0.20
         step_deg = 0.05

@@ -82,6 +82,40 @@ preferences and are not restored.
   estimate of the tool-head path between consecutive points for the selected path type:
   a curve for Joint, and for Linear a straight flange line (the tool head follows it with
   the tool offset). *Show points and path* toggles them (saved as `SHOW_POINTS`).
+- **Plotter** tab: load an SVG or DXF line drawing (read with the `svgelements` and `ezdxf`
+  libraries; DXF may be ASCII or binary). Lines, curves, arcs and DXF blocks are read; text,
+  fills, images, hatches, dimensions and hidden DXF layers are skipped and listed. The
+  drawing itself is stored in `settings.json` (`PLOTTER_DRAWING`, up to 5 MB), so it comes
+  back at startup even if the file is moved. Place the drawing centre (X/Y/Z), rotate it
+  (RX/RY/RZ) and scale it numerically, or in the 3D view with **Shift + drag** (move),
+  **Shift + right-drag** (rotate in the drawing plane) and **Shift + wheel** (scale).
+  *Set Z zero from pen tip* sets the drawing plane Z from the tool head (live robot when
+  connected, otherwise the target). The pen tip is the tool head from Tool settings, and
+  *Pen axis* is the tool axis that points into the paper. *Lift at start / stop* and
+  *Lift between lines* set the pen-up heights.
+  - *Generate track* simplifies curves to within 0.1 mm, orders the lines to shorten pen-up
+    travel and adds the lifts. It then solves every waypoint (2 mm apart when drawing,
+    10 mm when the pen is up) in the background, starting from the current pose. The tool
+    keeps one fixed orientation for the whole drawing, so the pen tip stays within 0.02 mm
+    of each waypoint and on the straight line during linear moves (checked; 0.3 mm limit).
+    Unreachable waypoints, joint limits, arm configuration jumps and pen drift are shown in
+    red; checking stops after 20 problems.
+  - *Simulate* plays a reachable track on the target preview at the set speed.
+  - *Move to start position* makes a joint move to the start lift above the first line.
+  - *Plot on robot* (Stop plot while running) runs the track: a joint move to the start
+    position, then linear moves for pen down, each straight piece of line, pen up and travel
+    (linear so the pen never dips between lines). It uses the Motion speed and, when
+    enabled, the self-collision guard for every move. Each move waits until the robot has
+    stopped on its target, as in a point run; Stop, a rejected move or lost feedback ends the
+    run. Placement and pen settings are locked while plotting, and a tool change stops the
+    run. Every move stops at its corner, so long drawings take a while: about one move per
+    corner or curve segment.
+  - Linear moves use RC7 `comp=2` with the J6 flange; see *Path type* below. Test a plot
+    at low speed with the pen lifted first (raise the drawing Z).
+  - Saved as `PLOTTER_FILE`, `PLOTTER_DRAWING`, `PLOTTER_PLACEMENT`, `PLOTTER_PEN_AXIS`,
+    `PLOTTER_START_LIFT_MM`, `PLOTTER_TRAVEL_LIFT_MM` and `PLOTTER_SIM_SPEED_MM_S`.
+  - After updating, install the new libraries on the control PC with the `pip install -r`
+    command above.
 - **Status bar and log file**: the latest message is shown in the status bar
   (warnings in red; hover for the last 10), with the controller state and an *Open
   log folder* button on the right. Everything is written to

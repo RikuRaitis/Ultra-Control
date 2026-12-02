@@ -121,29 +121,7 @@ class SelfCollisionChecker:
 
     def _solve_pose(self, seed, position, rotation, iterations=25):
         """Full-pose damped least-squares IK (degrees) for the J6 flange."""
-        q = np.asarray(seed, dtype=float).copy()
-
-        def residual(values):
-            pose = self.model.tcp_pose(self._joint_dict(values))
-            error = rotation @ pose[:3, :3].T
-            angle = np.arccos(np.clip((np.trace(error) - 1) / 2, -1, 1))
-            axis = np.array([error[2, 1] - error[1, 2], error[0, 2] - error[2, 0], error[1, 0] - error[0, 1]])
-            rotvec = axis * (angle / (2 * np.sin(angle))) if angle > 1e-9 else axis / 2
-            return np.concatenate((position - pose[:3, 3], rotvec))
-
-        for _ in range(iterations):
-            error = residual(q)
-            if np.linalg.norm(error[:3]) < 1e-5 and np.linalg.norm(error[3:]) < 1e-4:
-                break
-            jacobian = np.empty((6, 6))
-            for column in range(6):
-                stepped = q.copy()
-                stepped[column] += 1e-3
-                jacobian[:, column] = (residual(stepped) - error) / -1e-3
-            delta = jacobian.T @ np.linalg.solve(jacobian @ jacobian.T + 1e-6 * np.eye(6), error)
-            q += delta
-        error = residual(q)
-        return q, float(np.linalg.norm(error[:3])), float(np.degrees(np.linalg.norm(error[3:])))
+        return self.model.solve_flange_pose(seed, position, rotation, iterations)
 
     def linear_path(self, start, end, cancelled=lambda: False):
         """Joint samples for a straight J6-flange line with interpolated orientation.

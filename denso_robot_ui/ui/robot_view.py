@@ -23,6 +23,11 @@ AXIS_COLORS = ((1.0, 0.2, 0.2), (0.2, 1.0, 0.2), (0.3, 0.5, 1.0))
 POINT_COLOR = (1.0, 0.62, 0.1, 1.0)
 POINT_UNREACHABLE_COLOR = (1.0, 0.25, 0.25, 1.0)
 POINT_PATH_COLOR = (1.0, 0.45, 0.85, 0.9)
+DRAWING_COLOR = (0.55, 1.0, 0.45, 0.95)
+DRAWING_OUTLINE_COLOR = (0.55, 1.0, 0.45, 0.35)
+TRACK_DOWN_COLOR = (1.0, 0.85, 0.2, 1.0)
+TRACK_UP_COLOR = (0.6, 0.65, 0.7, 0.7)
+SIM_TRAIL_COLOR = (0.2, 0.6, 1.0, 1.0)
 
 
 def _register_robot_lighting():
@@ -51,7 +56,52 @@ _register_robot_lighting()
 
 
 class ScaledGLViewWidget(gl.GLViewWidget):
-    """A perspective view with a centimetre reference at the camera centre depth."""
+    """A perspective view with a centimetre reference at the camera centre depth.
+
+    With Shift held, mouse events go to `shift_handler(kind, event)` (kind: press,
+    move, release, wheel) instead of the camera, if a handler is set.
+    """
+    shift_handler = None
+
+    def _shift(self, ev):
+        return self.shift_handler is not None and bool(ev.modifiers() & Qt.ShiftModifier)
+
+    def mousePressEvent(self, ev):
+        self._handling = self._shift(ev)
+        if self._handling and self.shift_handler("press", ev):
+            return
+        self._handling = False
+        super().mousePressEvent(ev)
+
+    def mouseMoveEvent(self, ev):
+        if getattr(self, "_handling", False):
+            self.shift_handler("move", ev)
+            return
+        super().mouseMoveEvent(ev)
+
+    def mouseReleaseEvent(self, ev):
+        if getattr(self, "_handling", False):
+            self._handling = False
+            self.shift_handler("release", ev)
+            return
+        super().mouseReleaseEvent(ev)
+
+    def wheelEvent(self, ev):
+        if self._shift(ev) and self.shift_handler("wheel", ev):
+            return
+        super().wheelEvent(ev)
+
+    def ray(self, x, y):
+        """World-space (origin, unit direction) in metres through widget pixel (x, y)."""
+        w, h = max(1, self.width()), max(1, self.height())
+        viewport = (0, 0, w, h)
+        matrix = self.projectionMatrix(viewport, viewport) * self.viewMatrix()
+        inverse = np.array(matrix.inverted()[0].data(), dtype=float).reshape(4, 4).T
+        ndc = np.array([2.0 * x / w - 1.0, 1.0 - 2.0 * y / h])
+        near = inverse @ np.array([*ndc, -1.0, 1.0])
+        far = inverse @ np.array([*ndc, 1.0, 1.0])
+        near, far = near[:3] / near[3], far[:3] / far[3]
+        return near, (far - near) / np.linalg.norm(far - near)
 
     def scale_bar(self):
         cm_per_pixel = self.pixelSize(self.opts["center"]) * 100.0
@@ -196,6 +246,25 @@ class RobotView(QWidget):
         self.point_label_items = []
         self._points_visible = True
         self._has_points = self._has_path = False
+        # Plotter layers (all positions in mm on input): drawing, track, simulation.
+        self.plotter_items = {}
+        for key, color, width, mode in (
+                ("outline", DRAWING_OUTLINE_COLOR, 1, "line_strip"),
+                ("drawing", DRAWING_COLOR, 2, "lines"),
+                ("track_up", TRACK_UP_COLOR, 1, "lines"),
+                ("track_down", TRACK_DOWN_COLOR, 2, "lines"),
+                ("sim_trail", SIM_TRAIL_COLOR, 3, "lines")):
+            item = gl.GLLinePlotItem(pos=np.zeros((2, 3)), color=color, width=width, mode=mode,
+                                     glOptions="additive")
+            self.plotter_items[key] = item
+        for key, color, size in (("track_bad", POINT_UNREACHABLE_COLOR, 7),
+                                 ("sim_pen", (1.0, 1.0, 1.0, 1.0), 12)):
+            self.plotter_items[key] = gl.GLScatterPlotItem(
+                pos=np.zeros((1, 3)), color=color, size=size, pxMode=True, glOptions="additive")
+        for item in self.plotter_items.values():
+            item.setDepthValue(3)
+            item.setVisible(False)
+            self.view.addItem(item)
         self.update_poses()
 
     def _add_world_axes(self):
@@ -323,6 +392,34 @@ class RobotView(QWidget):
         if pairs:
             self.points_path_item.setData(pos=np.vstack(pairs))
         self.set_points_visible(self._points_visible)
+
+    @staticmethod
+    def _line_pairs(strokes_mm):
+        """Polylines (mm) to GL line pairs (m), keeping separate strokes apart."""
+        pairs = [np.repeat(np.asarray(s, dtype=float) / 1000.0, 2, axis=0)[1:-1]
+                 for s in strokes_mm if len(s) >= 2]
+        return np.vstack(pairs) if pairs else None
+
+    def set_plotter_layer(self, key, data_mm):
+        """Show a plotter layer; `data_mm` is a list of polylines (line layers),
+        a (5, 3) outline, or an (N, 3) array of points. None or empty hides it."""
+        item = self.plotter_items[key]
+        if data_mm is None or len(data_mm) == 0:
+            item.setVisible(False)
+            return
+        if key in ("drawing", "track_up", "track_down", "sim_trail"):
+            positions = self._line_pairs(data_mm)
+        else:
+            positions = np.asarray(data_mm, dtype=float).reshape(-1, 3) / 1000.0
+        if positions is None or not len(positions):
+            item.setVisible(False)
+            return
+        item.setData(pos=positions)
+        item.setVisible(True)
+
+    def clear_plotter_layers(self, *keys):
+        for key in keys or self.plotter_items:
+            self.plotter_items[key].setVisible(False)
 
     def set_points_visible(self, visible):
         self._points_visible = bool(visible)

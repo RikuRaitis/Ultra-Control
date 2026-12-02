@@ -16,6 +16,11 @@ class ControllerToggleTests(unittest.TestCase):
         app = QApplication.instance() or QApplication([])
         client = MockRobotClient()
         window = UltraWindow(client, mock=True)
+        # Independent of the saved settings: a plain joint move without the path guard.
+        window.path_type.setCurrentIndex(window.path_type.findData("joint"))
+        window.self_collision_guard.setChecked(False)
+        # Slow enough that the mock is still moving when the test checks for it.
+        window.speed.setValue(5)
 
         def wait_for(condition):
             deadline = time.monotonic() + 3

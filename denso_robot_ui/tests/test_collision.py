@@ -207,6 +207,7 @@ class CollisionGuiTests(unittest.TestCase):
         self.client = MockRobotClient()
         guard = checker()
         with patch("denso_robot_ui.config.SELF_COLLISION_GUARD_ENABLED", False), \
+                patch("denso_robot_ui.config.PATH_TYPE", "joint", create=True), \
                 patch("denso_robot_ui.ui.robot_view.VP6242Model", return_value=guard.model), \
                 patch("denso_robot_ui.ui.ultra_window.SelfCollisionChecker", return_value=guard):
             self.window = UltraWindow(self.client, mock=True)

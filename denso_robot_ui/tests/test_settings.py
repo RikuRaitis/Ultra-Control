@@ -29,6 +29,9 @@ class SettingsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             settings = Path(directory) / "settings.json"
             settings.write_bytes(original.read_bytes())
+            drawing = Path(directory) / "square.svg"
+            drawing.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="20mm" height="10mm" '
+                               'viewBox="0 0 20 10"><rect width="20" height="10"/></svg>', encoding="utf-8")
             with patch.object(config, "SETTINGS_PATH", settings):
                 windows = []
 
@@ -49,6 +52,9 @@ class SettingsTests(unittest.TestCase):
                     window.self_collision_guard.setChecked(True)
                     window.show_tool_axes.setChecked(False)
                     window.show_points.setChecked(False)
+                    window.plotter.load_file(str(drawing))
+                    window.plotter.travel_lift.setValue(7)
+                    window.plotter.place_spins["rz"].setValue(30)
                     window.cartesian_at_tool.setChecked(False)
                     window.path_type.setCurrentIndex(window.path_type.findData("linear"))
                     while window.points_table.rowCount():
@@ -73,6 +79,12 @@ class SettingsTests(unittest.TestCase):
                 self.assertTrue(saved["SELF_COLLISION_GUARD_ENABLED"])
                 self.assertFalse(saved["SHOW_TOOL_AXES"])
                 self.assertFalse(saved["SHOW_POINTS"])
+                self.assertEqual(saved["PLOTTER_TRAVEL_LIFT_MM"], 7)
+                self.assertEqual(saved["PLOTTER_PLACEMENT"]["rz"], 30)
+                self.assertEqual(saved["PLOTTER_DRAWING"]["name"], "square.svg")
+                self.assertEqual(saved["PLOTTER_FILE"], str(drawing))
+                # The drawing is restored from settings even after the file is gone.
+                drawing.unlink()
                 self.assertFalse(saved["CARTESIAN_TARGET_AT_TOOL"])
                 self.assertEqual(saved["TOOL_OFFSET_MM"], [5.0, -20.0, 75.0])
                 self.assertEqual(saved["PATH_TYPE"], "linear")
@@ -111,6 +123,10 @@ assert not restored.show_joint_centers.isChecked()
 assert not restored.show_tcp_axes.isChecked()
 assert not restored.show_tool_axes.isChecked()
 assert not restored.show_points.isChecked()
+assert restored.plotter.travel_lift.value() == 7
+assert restored.plotter.place_spins["rz"].value() == 30
+assert restored.plotter.drawing is not None and len(restored.plotter.drawing.strokes) == 1
+assert restored.plotter.file_label.text().startswith("square.svg: 1 lines, 20.0 × 10.0 mm"), restored.plotter.file_label.text()
 assert not restored.cartesian_at_tool.isChecked()
 assert restored.tool_offset_mm() == [5.0, -20.0, 75.0]
 assert restored.path_type.currentData() == 'linear'
