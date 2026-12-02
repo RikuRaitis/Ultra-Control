@@ -195,6 +195,7 @@ class PlotterTabTests(unittest.TestCase):
         self.svg = Path(self.directory.name) / "square.svg"
         self.svg.write_bytes(SQUARE_SVG)
         with patch.object(config, "PLOTTER_FILE", "", create=True), \
+                patch.object(config, "PLOTTER_DRAWING", None, create=True), \
                 patch.object(config, "PLOTTER_CONTINUOUS", False, create=True), \
                 patch.object(config, "PLOTTER_SIMPLIFY_MM", 0.2, create=True), \
                 patch.object(config, "PLOTTER_BLEND_CORNER_DEG", 40.0, create=True), \

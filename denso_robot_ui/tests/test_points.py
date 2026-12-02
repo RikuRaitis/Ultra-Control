@@ -23,7 +23,8 @@ class PointsTests(unittest.TestCase):
         cls.app.setQuitOnLastWindowClosed(False)
 
     def setUp(self):
-        with patch.object(config, "POINTS", [], create=True):
+        with patch.object(config, "POINTS", [], create=True), \
+                patch.object(config, "SHOW_POINTS", True, create=True):
             self.client = MockRobotClient()
             self.window = UltraWindow(self.client, mock=True)
         self.window.speed.setValue(100)
