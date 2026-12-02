@@ -28,6 +28,7 @@ DEFAULTS = {
     "clear_command": "ClrSplinePoint", "clear_argument": "{path}",
     "point_command": "SetSplinePoint", "point_argument": '[{path}, {index}, "{pose}"]',
     "move_comp": 4, "move_pose": "{path}", "move_option": "NEXT",
+    "arc_comp": 3, "arc_pose": '["{via}", "{blend} {end}"]',
     "probe_command": "", "probe_argument": "",
 }
 DIRECTIONS = {"+X": (1, 0), "-X": (-1, 0), "+Y": (0, 1), "-Y": (0, -1)}
@@ -68,6 +69,24 @@ def curve_points(start, direction, length, amplitude, count):
         point[1] = start[1] + dy * along + dx * across
         points.append(tuple(point))
     return points
+
+
+def arc_points(start, direction, length):
+    """S-curve of two semicircles (radius length/4) from `start`, as Move C targets.
+
+    Returns [(via, end), (via, end)]: the first arc bulges to the left of the
+    direction, the second to the right; orientation and figure stay those of `start`.
+    """
+    dx, dy = DIRECTIONS[direction]
+    radius = length / 4
+
+    def at(along, across):
+        point = list(start)
+        point[0] = start[0] + dx * along - dy * across
+        point[1] = start[1] + dy * along + dx * across
+        return tuple(point)
+
+    return [(at(radius, radius), at(2 * radius, 0)), (at(3 * radius, -radius), at(4 * radius, 0))]
 
 
 def path_length(points):
@@ -141,7 +160,7 @@ class TestTab(QWidget):
         self.direction.currentIndexChanged.connect(self._curve_changed)
         layout.addWidget(curve)
 
-        commands = QGroupBox("Move S commands (editable; unverified on the RC7)"); c = QGridLayout(commands)
+        commands = QGroupBox("Move S and arc commands (editable; unverified on the RC7)"); c = QGridLayout(commands)
         self.path = QSpinBox(); self.path.setRange(0, 999); self.path.setValue(int(saved["path"]))
         self.path.setToolTip("Free-curve path number, {path} in the templates.")
         self.clear_command = QLineEdit(saved["clear_command"])
@@ -157,11 +176,19 @@ class TestTab(QWidget):
         self.point_argument.setToolTip("Fields: {path} {index} {index0} {pose} {x} {y} {z} {rx} {ry} {rz} {fig}. "
                                        "Read as a Python literal: a list becomes a VARIANT array.")
         self.move_pose.setToolTip("Robot_Move pose for Move S, e.g. {path} (a number) or a text such as \"@0 {path}\".")
+        self.arc_comp = QSpinBox(); self.arc_comp.setRange(1, 99); self.arc_comp.setValue(int(saved["arc_comp"]))
+        self.arc_comp.setToolTip("Robot_Move comp value for Move C (3 is a guess from the RC8 numbering).")
+        self.arc_pose = QLineEdit(saved["arc_pose"])
+        self.arc_pose.setToolTip(
+            "Robot_Move pose for one arc. Fields: {via} and {end} as P(...), {blend} (@P on the first arc, "
+            "@0 on the last). Default: a two-element array. Also worth trying: \"{blend} {via}, {end}\" "
+            "or [\"{blend} {via}\", \"{end}\"].")
         rows = (("Path number", self.path, None, None),
                 ("Clear command", self.clear_command, "Argument", self.clear_argument),
                 ("Point command", self.point_command, "Argument", self.point_argument),
                 ("Move comp", self.move_comp, "Pose", self.move_pose),
-                ("Move option", self.move_option, None, None))
+                ("Move option", self.move_option, None, None),
+                ("Arc comp", self.arc_comp, "Arc pose", self.arc_pose))
         for row, (label, widget, label2, widget2) in enumerate(rows):
             c.addWidget(QLabel(label), row, 0); c.addWidget(widget, row, 1)
             if widget2 is not None:
@@ -176,16 +203,20 @@ class TestTab(QWidget):
         self.chain_button = QPushButton("Run Move L chain")
         self.chain_button.setToolTip("Baseline: the same points as linear moves with pass motion (@P), as the "
                                      "Plotter's continuous mode sends them.")
+        self.arc_button = QPushButton("Run Move C arcs")
+        self.arc_button.setToolTip("Two arc moves forming an S of the same length (radius = length / 4), "
+                                   "sent with the arc comp and pose template. The Swing setting is not used.")
         self.return_button = QPushButton("Return to start")
         self.return_button.setToolTip("One linear move back to the start position.")
         self.stop_button = QPushButton("Stop")
         self.register_button.clicked.connect(self.register_points)
         self.move_s_button.clicked.connect(self.run_move_s)
         self.chain_button.clicked.connect(self.run_chain)
+        self.arc_button.clicked.connect(self.run_arcs)
         self.return_button.clicked.connect(self.return_to_start)
         self.stop_button.clicked.connect(self.stop)
-        for button in (self.register_button, self.move_s_button, self.chain_button, self.return_button,
-                       self.stop_button):
+        for button in (self.register_button, self.move_s_button, self.chain_button, self.arc_button,
+                       self.return_button, self.stop_button):
             buttons.addWidget(button)
         layout.addLayout(buttons)
 
@@ -290,6 +321,14 @@ class TestTab(QWidget):
                  "pose": pose_text(pose, blend=i < len(points) - 1), "option": "NEXT"}
                 for i, pose in enumerate(points)]
 
+    def arc_steps(self):
+        arcs = arc_points(self.start, self.direction.currentText(), self.length.value())
+        return [{"kind": "move", "label": f"Move C arc {i + 1}", "comp": self.arc_comp.value(),
+                 "pose": fill(self.arc_pose.text(), via=pose_text(via), end=pose_text(end),
+                              blend="@P" if i < len(arcs) - 1 else "@0"),
+                 "option": "NEXT"}
+                for i, (via, end) in enumerate(arcs)]
+
     def _confirm(self, title, steps, moves):
         lines = [f"{s['label']}: " + (f"Robot_Execute {s['command']!r}, {s['argument']!r}" if s["kind"] == "execute"
                                       else f"Robot_Move comp={s['comp']}, {s['pose']!r}, {s['option']!r}")
@@ -333,6 +372,9 @@ class TestTab(QWidget):
 
     def run_chain(self):
         self._run("Move L chain", self.chain_steps(), moves=True, start=self.start)
+
+    def run_arcs(self):
+        self._run("Move C arcs", self._templated("Move C arcs", self.arc_steps), moves=True, start=self.start)
 
     def return_to_start(self):
         pose = self.window.snapshot.pose if self.window.snapshot else None
@@ -383,8 +425,8 @@ class TestTab(QWidget):
             return
         elapsed = time.monotonic() - self.motion_started
         name = self.running
-        if name in ("Move S", "Move L chain"):
-            length = path_length(self.points())
+        if name in ("Move S", "Move L chain", "Move C arcs"):
+            length = math.pi * self.length.value() / 2 if name == "Move C arcs" else path_length(self.points())
             self.log(f"{name}: motion complete in {elapsed:.2f} s (±0.05 s), "
                      f"{length:.1f} mm path, average {length / elapsed:.1f} mm/s")
         else:
@@ -416,7 +458,7 @@ class TestTab(QWidget):
         self.register_button.setEnabled(idle and has_start)
         self.probe_button.setEnabled(idle)
         self.info_button.setEnabled(idle)
-        for button in (self.move_s_button, self.chain_button, self.return_button):
+        for button in (self.move_s_button, self.chain_button, self.arc_button, self.return_button):
             button.setEnabled(ready and has_start)
         self.stop_button.setEnabled(connected and (busy or moving))
 
@@ -429,5 +471,6 @@ class TestTab(QWidget):
             "point_command": self.point_command.text(), "point_argument": self.point_argument.text(),
             "move_comp": self.move_comp.value(), "move_pose": self.move_pose.text(),
             "move_option": self.move_option.text(),
+            "arc_comp": self.arc_comp.value(), "arc_pose": self.arc_pose.text(),
             "probe_command": self.probe_command.text(), "probe_argument": self.probe_argument.text(),
         }}

@@ -12,7 +12,7 @@ from denso_robot_ui import config
 from denso_robot_ui.robot.denso_client import DensoRobotClient
 from denso_robot_ui.robot.mock_client import MockRobotClient
 from denso_robot_ui.robot.motion import MotionRejected, MotionUncertain
-from denso_robot_ui.ui.test_tab import DEFAULTS, curve_points, fill, path_length, pose_text
+from denso_robot_ui.ui.test_tab import DEFAULTS, arc_points, curve_points, fill, path_length, pose_text
 from denso_robot_ui.ui.ultra_window import UltraWindow
 
 
@@ -42,6 +42,15 @@ class HelperTests(unittest.TestCase):
         self.assertAlmostEqual(points[2][0], 300.0 - 10.0)  # Quarter period swings sideways.
         self.assertTrue(all(p[2:] == start[2:] for p in points))
         self.assertGreater(path_length(points), 40.0)
+
+    def test_arcs_form_an_s_of_two_semicircles(self):
+        start = (300.0, 10.0, 200.0, 180.0, 0.0, 90.0, 5)
+        (via1, mid), (via2, end) = arc_points(start, "+X", 40.0)
+        self.assertEqual(via1[:3], (310.0, 20.0, 200.0))
+        self.assertEqual(mid[:3], (320.0, 10.0, 200.0))
+        self.assertEqual(via2[:3], (330.0, 0.0, 200.0))
+        self.assertEqual(end[:3], (340.0, 10.0, 200.0))
+        self.assertEqual(end[3:], start[3:])
 
 
 class ClientTests(unittest.TestCase):
@@ -190,6 +199,15 @@ class TabTests(unittest.TestCase):
         self.assertEqual([m[1] for m in moves], [2, 2, 2])
         self.assertTrue(moves[0][2].startswith("@P P(") and moves[-1][2].startswith("@0 P("))
         self.assertIn("Move L chain: motion complete in", tab.log_view.toPlainText())
+        # Arcs: two Move C with a [via, end] array; pass motion on the first only.
+        self.wait_for(lambda: tab.arc_button.isEnabled())
+        tab.arc_button.click()
+        self.wait_for(lambda: tab.running is None)
+        arcs = [c for c in self.client.test_commands if c[0] == "move"][-2:]
+        self.assertEqual([a[1] for a in arcs], [3, 3])
+        self.assertTrue(arcs[0][2][0].startswith("P(") and arcs[0][2][1].startswith("@P P("))
+        self.assertTrue(arcs[1][2][1].startswith("@0 P("))
+        self.assertIn("Move C arcs: motion complete in", tab.log_view.toPlainText())
         self.assertEqual(tab.settings()["MOVE_S_TEST"]["points"], 4)
 
     def test_read_controller_info_logs_without_confirmation(self):

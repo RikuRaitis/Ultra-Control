@@ -478,7 +478,8 @@ class DensoRobotClient:
         "@VERSION", "@TYPE", "@SERIAL_NO", "@MAKER_NAME", "@CURRENT_TIME", "@MODE", "@LOCK",
         "@EMERGENCY_STOP", "@AUTO_ENABLE", "@PROTECTIVE_STOP", "@ERROR_CODE", "@ERROR_DESCRIPTION")
     INFO_ROBOT_VARIABLES = (
-        "@TYPE_NAME", "@TYPE", "@SERIAL_NO", "@SERVO_ON", "@EXTSPEED", "@SPEED", "@ACCEL", "@DECEL",
+        "@TYPE_NAME", "@TYPE", "@SERIAL_NO", "@SERVO_ON", "@EXTSPEED", "@EXTACCEL", "@EXTDECEL",
+        "@SPEED", "@ACCEL", "@DECEL",
         "@JSPEED", "@CURRENT_TOOL", "@CURRENT_WORK", "@BUSY_STATUS", "@CURRENT_POSITION", "@CURRENT_ANGLE")
     INFO_MAX_LISTED = 200  # Variables read from the controller's own name lists.
 

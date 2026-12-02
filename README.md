@@ -173,10 +173,13 @@ preferences and are not restored.
   until motion completes, with the average pen speed. The `Move S` syntax over b-CAP
   is not verified on the RC7, so the point and move commands are editable templates
   (defaults: `ClrSplinePoint` / `SetSplinePoint` / Robot_Move comp 4 with the path
-  number); **Single Robot_Execute command** sends one command for probing.
+  number). **Run Move C arcs** sends the same-length S as two arc moves (Robot_Move
+  comp 3, pose template `["{via}", "{blend} {end}"]`, both unverified on the RC7).
+  **Single Robot_Execute command** sends one command for probing.
   **Read controller info** (read-only, no motion) logs the controller, robot and
   RobSlave names, the variable, task, extension, command and file name lists the
-  controller reports, and version, type, serial, speed, acceleration and tool
+  controller reports, and version, type, serial, speed, acceleration (including
+  external acceleration and deceleration) and tool
   variables with their values; entries the RC7 does not support show as not
   available. Motion runs ask
   for confirmation, need motors ON, are capped at 25% speed, and must start within
