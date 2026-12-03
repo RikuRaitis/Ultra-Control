@@ -68,9 +68,9 @@ class RobotWorker(QObject):
             return
         if self.collision_checker is None:
             raise MotionRejected("Self-collision guard unavailable; no move sent")
-        if path == "arc":
-            raise MotionRejected("The self-collision guard checks arc moves only as part of a "
-                                 "track checked in advance; no move sent")
+        if path in ("arc", "spline"):
+            raise MotionRejected("The self-collision guard checks arc and free-curve moves only as part "
+                                 "of a track checked in advance; no move sent")
         try:
             options = {"cancelled": self._move_cancelled.is_set}
             if path != "joint":
@@ -206,7 +206,8 @@ class RobotWorker(QObject):
 
     @Slot(object, object, float, str, bool)
     @Slot(object, object, float, str, bool, object)
-    def queue_move(self, targets, start, speed, path, blend, via=None):
+    @Slot(object, object, float, str, bool, object, object)
+    def queue_move(self, targets, start, speed, path, blend, via=None, share=None):
         """Continuous motion: send the next move while the previous one runs.
 
         The robot is moving, so the path is checked from the previous target
@@ -217,13 +218,13 @@ class RobotWorker(QObject):
             if not self.client.is_connected():
                 raise MotionRejected("robot disconnected")
             self._check_move_cancelled()
-            validate_move(targets, start, speed)
+            validate_move(targets, start, speed, allow_same=path == "spline")
             if self.collision_guard_enabled and not self._is_prechecked(targets):
                 if self.collision_checker is None:
                     raise MotionRejected("Self-collision guard unavailable; no move sent")
-                if path == "arc":
-                    raise MotionRejected("The self-collision guard checks arc moves only as part of a "
-                                         "track checked in advance; no move sent")
+                if path in ("arc", "spline"):
+                    raise MotionRejected("The self-collision guard checks arc and free-curve moves only "
+                                         "as part of a track checked in advance; no move sent")
                 options = {"cancelled": self._move_cancelled.is_set}
                 if path != "joint":
                     options["path"] = path
@@ -234,7 +235,9 @@ class RobotWorker(QObject):
                 except Exception as exc:
                     raise MotionRejected(f"Self-collision check failed; no move sent: {exc}") from exc
             self._check_move_cancelled()
-            options = {"via": via} if path == "arc" else {}
+            options = {"via": via} if path in ("arc", "spline") else {}
+            if share is not None:
+                options["share"] = share
             self.client.queue_move(targets, start, speed, path=path, blend=blend,
                                    cancelled=self._move_cancelled.is_set, **options)
             accepted = True
@@ -253,7 +256,8 @@ class RobotWorker(QObject):
     @Slot(object, float, str)
     @Slot(object, float, str, bool)
     @Slot(object, float, str, bool, object)
-    def move(self, targets, speed, path="joint", blend=False, via=None):
+    @Slot(object, float, str, bool, object, object)
+    def move(self, targets, speed, path="joint", blend=False, via=None, share=None):
         if not self.client.is_connected():
             self.message.emit("Move rejected: robot disconnected")
             self.move_result.emit(False)
@@ -261,13 +265,13 @@ class RobotWorker(QObject):
             return
         accepted = False
         try:
-            if path not in ("joint", "linear", "arc"):
+            if path not in ("joint", "linear", "arc", "spline"):
                 raise MotionRejected(f"Unknown path type {path!r}")
-            if path == "arc" and via is None:
-                raise MotionRejected("Arc move without a via point")
+            if path in ("arc", "spline") and via is None:
+                raise MotionRejected(f"{path.capitalize()} move without its points")
             # Validate the requested target before changing motor state.
             current = self.client.get_joint_positions()
-            validate_move(targets, current, speed)
+            validate_move(targets, current, speed, allow_same=path == "spline")
             status = self.client.motion_status()
             if not status.can_execute:
                 raise MotionRejected(status.reason)
@@ -287,8 +291,10 @@ class RobotWorker(QObject):
             options = {"path": path} if path != "joint" else {}
             if blend:
                 options["blend"] = True
-            if path == "arc":
+            if path in ("arc", "spline"):
                 options["via"] = via
+            if share is not None:
+                options["share"] = share
             self.message.emit(self.client.move_joints(targets, speed, **options))
             accepted = True
             self.state.emit(self.read_state())
@@ -301,6 +307,21 @@ class RobotWorker(QObject):
         finally:
             self.move_result.emit(accepted)
             self.request_finished.emit()
+
+    @Slot(object)
+    def prepare_spline(self, points):
+        """Define the next free curve while the arm runs the current move (Plotter). A
+        failure here is reported; the move itself then defines it or is rejected."""
+        if not self.client.is_connected():
+            return
+        try:
+            self.client.prepare_spline(points, cancelled=self._move_cancelled.is_set)
+        except (ValueError, MotionRejected) as exc:
+            self.message.emit(f"Free curve not prepared: {exc}")
+        except MotionUncertain as exc:
+            self.fail("Defining a free curve failed — check the controller and pendant", exc)
+        except Exception as exc:
+            self.fail("Defining a free curve failed", exc)
 
     @Slot(object)
     def set_acceleration(self, percent):

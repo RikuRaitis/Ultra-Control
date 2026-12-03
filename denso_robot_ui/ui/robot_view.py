@@ -28,6 +28,17 @@ DRAWING_OUTLINE_COLOR = (0.55, 1.0, 0.45, 0.35)
 TRACK_DOWN_COLOR = (1.0, 0.85, 0.2, 1.0)
 TRACK_UP_COLOR = (0.6, 0.65, 0.7, 0.7)
 SIM_TRAIL_COLOR = (0.2, 0.6, 1.0, 1.0)
+# Plot moves by command: a bright and a light shade each, alternating, so the change from
+# one move to the next shows even between two moves of the same command.
+MOVE_COLORS = {
+    "linear": ((1.0, 0.8, 0.0, 1.0), (1.0, 0.94, 0.6, 1.0)),     # Move L: bright / light yellow.
+    "arc": ((1.0, 0.2, 0.85, 1.0), (1.0, 0.72, 0.96, 1.0)),      # Move C: bright / light pink.
+    "spline": ((0.0, 0.7, 1.0, 1.0), (0.62, 0.9, 1.0, 1.0)),     # Move S: bright / light blue.
+}
+JOIN_COLOR = (0.65, 0.65, 0.7, 1.0)  # Where one move flows into the next without stopping.
+PEN_DOWN_COLOR = (0.3, 1.0, 0.4, 1.0)
+PEN_UP_COLOR = (1.0, 0.45, 0.25, 1.0)
+STOP_COLOR = (1.0, 1.0, 1.0, 0.9)
 
 
 def _register_robot_lighting():
@@ -253,12 +264,17 @@ class RobotView(QWidget):
                 ("drawing", DRAWING_COLOR, 2, "lines"),
                 ("track_up", TRACK_UP_COLOR, 1, "lines"),
                 ("track_down", TRACK_DOWN_COLOR, 2, "lines"),
-                ("sim_trail", SIM_TRAIL_COLOR, 3, "lines")):
+                ("sim_trail", SIM_TRAIL_COLOR, 3, "lines"),
+                ("track_moves", TRACK_DOWN_COLOR, 3, "lines")):
             item = gl.GLLinePlotItem(pos=np.zeros((2, 3)), color=color, width=width, mode=mode,
                                      glOptions="additive")
             self.plotter_items[key] = item
         for key, color, size in (("track_bad", POINT_UNREACHABLE_COLOR, 7),
-                                 ("sim_pen", (1.0, 1.0, 1.0, 1.0), 12)):
+                                 ("sim_pen", (1.0, 1.0, 1.0, 1.0), 12),
+                                 ("pen_down", PEN_DOWN_COLOR, 9),
+                                 ("pen_up", PEN_UP_COLOR, 9),
+                                 ("stops", STOP_COLOR, 6),
+                                 ("joins", JOIN_COLOR, 5)):
             self.plotter_items[key] = gl.GLScatterPlotItem(
                 pos=np.zeros((1, 3)), color=color, size=size, pxMode=True, glOptions="additive")
         for item in self.plotter_items.values():
@@ -415,6 +431,26 @@ class RobotView(QWidget):
             item.setVisible(False)
             return
         item.setData(pos=positions)
+        item.setVisible(True)
+
+    def set_plotter_moves(self, runs_mm):
+        """Drawing moves coloured by command: `runs_mm` is a list of (path, polyline mm),
+        path "linear", "arc" or "spline"; consecutive moves of one kind alternate shades."""
+        item = self.plotter_items["track_moves"]
+        positions, colors, counts = [], [], {}
+        for path, polyline in runs_mm:
+            pairs = self._line_pairs([polyline])
+            if pairs is None:
+                continue
+            shades = MOVE_COLORS.get(path, MOVE_COLORS["linear"])
+            shade = shades[counts.get(path, 0) % 2]
+            counts[path] = counts.get(path, 0) + 1
+            positions.append(pairs)
+            colors.append(np.tile(shade, (len(pairs), 1)))
+        if not positions:
+            item.setVisible(False)
+            return
+        item.setData(pos=np.vstack(positions), color=np.vstack(colors))
         item.setVisible(True)
 
     def clear_plotter_layers(self, *keys):

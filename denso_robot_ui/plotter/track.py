@@ -22,6 +22,12 @@ MAX_BLEND_CORNER_DEG = 40.0
 POSE_TOLERANCE_M = 0.00002  # Pen tip within 0.02 mm of each waypoint.
 POSE_TOLERANCE_DEG = 0.05   # Tool orientation within this of the track's fixed orientation.
 POSE_ITERATIONS = 100  # Near singular poses converge slowly; reachable ones stop early.
+SCREEN_STRIDE = 8  # Quick reachability screening solves every 8th waypoint plus the move targets.
+START_ITERATIONS = 200  # The first waypoint is solved from a fixed posture, further away.
+# RC7 free curve (Move S): at most 200 pass points per curve; point 201 raises controller
+# error 26714 "Free curve pass point overflow" (measured 2026-12-03).
+MAX_SPLINE_POINTS = 200
+CURVE_MODES = ("spline", "arc", "line")  # Free curves (Move S), arcs (Move C) or straight pieces.
 
 
 @dataclass
@@ -64,11 +70,10 @@ def outline(size, placement):
     return corners @ placement.rotation().T + np.array([placement.x, placement.y, placement.z])
 
 
-def order_strokes(strokes, start=None):
-    """Greedy nearest-neighbour order (strokes may be reversed) to shorten pen-up travel."""
-    remaining = list(range(len(strokes)))
-    starts = np.array([s[0] for s in strokes])
-    ends = np.array([s[-1] for s in strokes])
+def _order(starts, ends, start=None):
+    """Greedy nearest-neighbour order: [(index, reversed)] to shorten pen-up travel."""
+    starts, ends = np.asarray(starts, dtype=float), np.asarray(ends, dtype=float)
+    remaining = list(range(len(starts)))
     position = starts[0] if start is None else np.asarray(start, dtype=float)
     ordered = []
     while remaining:
@@ -76,12 +81,105 @@ def order_strokes(strokes, start=None):
         to_start = np.linalg.norm(starts[index] - position, axis=1)
         to_end = np.linalg.norm(ends[index] - position, axis=1)
         best = int(np.argmin(np.minimum(to_start, to_end)))
-        stroke = strokes[remaining.pop(best)]
-        if to_end[best] < to_start[best]:
-            stroke = stroke[::-1]
-        ordered.append(stroke)
-        position = stroke[-1]
+        chosen = remaining.pop(best)
+        flipped = bool(to_end[best] < to_start[best])
+        ordered.append((chosen, flipped))
+        position = starts[chosen] if flipped else ends[chosen]
     return ordered
+
+
+def order_strokes(strokes, start=None):
+    """Greedy nearest-neighbour order (strokes may be reversed) to shorten pen-up travel."""
+    order = _order([s[0] for s in strokes], [s[-1] for s in strokes], start)
+    return [strokes[i][::-1] if flipped else strokes[i] for i, flipped in order]
+
+
+def place_paths(paths, center, placement):
+    """Drawing paths (lists of drawing Pieces) to robot coordinates: [[(kind, (K, 3) mm)]]."""
+    return [[(piece.kind, placed) for piece, placed in zip(path, place([q.points for q in path], center, placement))]
+            for path in paths]
+
+
+def _reverse_path(path):
+    return [(kind, points[::-1]) for kind, points in reversed(path)]
+
+
+def _direction(points, at_end, reach=0.05):
+    """Unit direction of travel at the start or end of a sampled piece, over `reach` mm."""
+    points = points[::-1] if at_end else points
+    for far in points[1:]:
+        if np.linalg.norm(far - points[0]) >= reach:
+            break
+    vector = (points[0] - far) if at_end else (far - points[0])
+    length = np.linalg.norm(vector)
+    return vector / length if length > 0 else vector
+
+
+def stretches(path, corner_deg):
+    """Groups of consecutive pieces between the path's sharp corners: where one piece ends
+    and the next starts with a turn of more than `corner_deg` (exact, from the segments)."""
+    groups = [[path[0]]]
+    for previous, piece in zip(path, path[1:]):
+        incoming, outgoing = _direction(previous[1], True), _direction(piece[1], False)
+        turn = math.degrees(math.acos(float(np.clip(incoming @ outgoing, -1.0, 1.0))))
+        if turn > corner_deg:
+            groups.append([piece])
+        else:
+            groups[-1].append(piece)
+    return groups
+
+
+SPLINE_MAX_STEP_MM = 2.0   # Free-curve points at most this far apart...
+SPLINE_TURN_DEG = 10.0     # ...and at most this much turn of the line apart (closer on tight bends).
+SPLINE_MIN_STEP_MM = 0.05
+SPLINE_GROWTH = 3.0        # Neighbouring gaps differ at most this much (no overshoot at tight bends).
+# Measured on the Suunto logo at 300% against the SVG (a cubic spline through the points standing in
+# for the controller's free curve): median 0.002 mm, 95% 0.004 mm, max 0.03 mm, 1,515 points.
+
+
+def curve_points(pieces, max_step=None, turn_deg=None, min_step=None):
+    """Points on the pieces themselves for a free curve: every piece's ends, and between
+    them a point at least every `max_step` mm and every `turn_deg` of turn, with gaps
+    graded so neighbours differ at most SPLINE_GROWTH times (a smooth curve through
+    unevenly spaced points overshoots where long gaps meet short ones)."""
+    max_step = SPLINE_MAX_STEP_MM if max_step is None else max_step
+    turn_deg = SPLINE_TURN_DEG if turn_deg is None else turn_deg
+    min_step = SPLINE_MIN_STEP_MM if min_step is None else min_step
+    dense, boundaries = [pieces[0][1][:1]], set()
+    for kind, points in pieces:
+        if kind == "line":
+            points = np.vstack([points[:1], _subdivide(points[0], points[-1], max_step / 4)])
+        dense.append(points[1:])
+        boundaries.add(sum(len(d) for d in dense) - 1)
+    dense = np.vstack(dense)
+    steps = np.diff(dense, axis=0)
+    lengths = np.linalg.norm(steps, axis=1)
+    keep, travelled, turned, previous = [0], 0.0, 0.0, None
+    for i in range(1, len(dense)):
+        travelled += lengths[i - 1]
+        if lengths[i - 1] > 1e-12:
+            direction = steps[i - 1] / lengths[i - 1]
+            if previous is not None:
+                turned += math.degrees(math.acos(float(np.clip(previous @ direction, -1.0, 1.0))))
+            previous = direction
+        if (i in boundaries and travelled > 1e-9) or i == len(dense) - 1 or travelled >= max_step \
+                or (turned >= turn_deg and travelled >= min_step):
+            keep.append(i)
+            travelled = turned = 0.0
+    distance = np.concatenate([[0.0], np.cumsum(lengths)])
+    changed = True
+    while changed:
+        changed = False
+        gaps = np.diff(distance[keep])
+        for k in range(len(gaps) - 1, -1, -1):
+            neighbours = [gaps[j] for j in (k - 1, k + 1) if 0 <= j < len(gaps)]
+            if neighbours and gaps[k] > SPLINE_GROWTH * min(neighbours) + 1e-9:
+                a, b = keep[k], keep[k + 1]
+                middle = int(np.searchsorted(distance, (distance[a] + distance[b]) / 2))
+                if a < middle < b:
+                    keep.insert(k + 1, middle)
+                    changed = True
+    return dense[keep]
 
 
 def simplify(points, tolerance=SIMPLIFY_MM):
@@ -268,6 +366,9 @@ class Track:
     # (M,) For a key waypoint reached by an arc (Move C): index of the arc's via waypoint
     # (at mid sweep); -1 for straight moves and non-key waypoints.
     via: np.ndarray = None
+    # (M,) True for a key waypoint reached by a free curve (Move S) through every waypoint
+    # since the previous key.
+    curve: np.ndarray = None
 
     @property
     def draw_length_mm(self):
@@ -280,8 +381,44 @@ class Track:
         return float(steps[~self.down[1:]].sum())
 
 
+CORNER_WINDOW_MM = 1.0  # A corner is a turn over at most this much of the line on each side.
+
+
+def corners(stroke, corner_deg, window=CORNER_WINDOW_MM):
+    """Indexes of the stroke's vertices at its sharp corners: where the line turns by
+    more than `corner_deg` within `window` mm on either side (a corner drawn as a few
+    short segments counts once, at its sharpest vertex; gentle curves never count)."""
+    stroke = np.asarray(stroke, dtype=float)
+    if len(stroke) < 3:
+        return []
+    steps = np.linalg.norm(np.diff(stroke, axis=0), axis=1)
+    distance = np.concatenate([[0.0], np.cumsum(steps)])
+
+    def at(s):
+        k = int(np.clip(np.searchsorted(distance, s), 1, len(stroke) - 1))
+        span = distance[k] - distance[k - 1]
+        f = 0.0 if span <= 0 else (s - distance[k - 1]) / span
+        return stroke[k - 1] + (stroke[k] - stroke[k - 1]) * f
+
+    turns = np.zeros(len(stroke))
+    for i in range(1, len(stroke) - 1):
+        incoming = stroke[i] - at(max(distance[i] - window, 0.0))
+        outgoing = at(min(distance[i] + window, distance[-1])) - stroke[i]
+        lengths = np.linalg.norm(incoming) * np.linalg.norm(outgoing)
+        if lengths > 1e-12:
+            turns[i] = math.degrees(math.acos(np.clip(float(incoming @ outgoing) / lengths, -1.0, 1.0)))
+    found = []
+    for i in np.argsort(-turns):
+        if turns[i] <= corner_deg:
+            break
+        if all(abs(distance[i] - distance[j]) > window for j in found):
+            found.append(int(i))
+    return sorted(found)
+
+
 def build_track(strokes3d, normal, start_lift_mm, travel_lift_mm,
-                draw_step=DRAW_STEP_MM, travel_step=TRAVEL_STEP_MM, tolerance=SIMPLIFY_MM, arcs=False):
+                draw_step=DRAW_STEP_MM, travel_step=TRAVEL_STEP_MM, tolerance=SIMPLIFY_MM, arcs=False,
+                splines=False, corner_deg=MAX_BLEND_CORNER_DEG, paths3d=None):
     """Pen track: approach from `start_lift_mm` above the first point, draw each stroke,
     lift `travel_lift_mm` between strokes and retreat `start_lift_mm` at the end.
 
@@ -289,11 +426,29 @@ def build_track(strokes3d, normal, start_lift_mm, travel_lift_mm,
     circular arcs (see fit_segments). Every piece ends at a key waypoint (a robot move
     target); an arc also marks its via waypoint at mid sweep. The waypoints between keys
     are for checking reachability and self-collision and for the simulation.
+
+    With `splines` (free curves, Move S), key waypoints are only at the drawing's own
+    sharp corners (turns over `corner_deg`, found on the drawing before simplifying, so
+    tight curves are not mistaken for corners), pen down and pen up. Each stretch between
+    them is simplified within `tolerance`; if it is not straight, its key is marked in
+    `curve` and the robot draws it as one free curve through its waypoints.
+
+    With `splines` and `paths3d` (place_paths: the drawing's own segments), the track
+    follows the drawing exactly instead: corners are where segments meet at more than
+    `corner_deg`; a stretch that is a single straight line is a line (Move L), a single
+    circular arc is drawn as arcs (Move C), and anything else is one free curve (Move S)
+    through points on the segments themselves (curve_points). `tolerance` is not used.
     """
     normal = np.asarray(normal, dtype=float) / np.linalg.norm(normal)
-    ordered = order_strokes([np.asarray(s, dtype=float) for s in strokes3d])
+    exact = splines and paths3d is not None and len(paths3d) > 0
+    if exact:
+        order = _order([p[0][1][0] for p in paths3d], [p[-1][1][-1] for p in paths3d])
+        ordered_paths = [_reverse_path(paths3d[i]) if flipped else paths3d[i] for i, flipped in order]
+        ordered = [np.vstack([points for _, points in path]) for path in ordered_paths]
+    else:
+        ordered = order_strokes([np.asarray(s, dtype=float) for s in strokes3d])
     points = [ordered[0][0] + normal * start_lift_mm]
-    down, key, number, via = [False], [True], [1], [-1]
+    down, key, number, via, curve = [False], [True], [1], [-1], [False]
 
     def add(p, drawing, line, is_key):
         points.append(p)
@@ -301,11 +456,12 @@ def build_track(strokes3d, normal, start_lift_mm, travel_lift_mm,
         key.append(is_key)
         number.append(line)
         via.append(-1)
+        curve.append(False)
 
-    def go(target, step, drawing, line):
+    def go(target, step, drawing, line, last_key=True):
         pieces = _subdivide(points[-1], target, step)
         for index, p in enumerate(pieces):
-            add(p, drawing, line, index == len(pieces) - 1)
+            add(p, drawing, line, last_key and index == len(pieces) - 1)
 
     def arc(middle, end, line):
         start = points[-1]
@@ -323,15 +479,42 @@ def build_track(strokes3d, normal, start_lift_mm, travel_lift_mm,
         if index:
             go(stroke[0] + normal * lift, travel_step, False, line)
         go(stroke[0], travel_step, False, line)
-        for end, middle in fit_segments(stroke, tolerance, arcs):
-            if middle is None:
-                go(end, draw_step, True, line)
-            else:
-                arc(middle, end, line)
+        if exact:
+            for group in stretches(ordered_paths[index], corner_deg):
+                kind, piece = group[0]
+                if len(group) == 1 and kind == "line":
+                    go(piece[-1], draw_step, True, line)
+                elif len(group) == 1 and kind == "arc":
+                    steps = np.diff(piece, axis=0)
+                    directions = steps / np.maximum(np.linalg.norm(steps, axis=1), 1e-12)[:, None]
+                    sweep = float(np.degrees(np.arccos(np.clip((directions[:-1] * directions[1:]).sum(1),
+                                                               -1.0, 1.0))).sum())
+                    parts = max(1, math.ceil(sweep / (MAX_ARC_SWEEP_DEG - 10)))
+                    bounds = np.round(np.linspace(0, len(piece) - 1, parts + 1)).astype(int)
+                    for a, b in zip(bounds, bounds[1:]):
+                        arc(piece[(a + b) // 2], piece[b], line)
+                else:
+                    sampled = curve_points(group)
+                    for q in sampled[1:]:
+                        add(q, True, line, False)
+                    key[-1] = curve[-1] = True
+        elif splines:
+            bounds = [0] + corners(stroke, corner_deg) + [len(stroke) - 1]
+            for a, b in zip(bounds, bounds[1:]):
+                segments = fit_segments(stroke[a:b + 1], tolerance, False)
+                for number_in, (end, _) in enumerate(segments):
+                    go(end, draw_step, True, line, last_key=number_in == len(segments) - 1)
+                curve[-1] = len(segments) > 1
+        else:
+            for end, middle in fit_segments(stroke, tolerance, arcs):
+                if middle is None:
+                    go(end, draw_step, True, line)
+                else:
+                    arc(middle, end, line)
         last = index == len(ordered) - 1
         go(stroke[-1] + normal * (start_lift_mm if last else travel_lift_mm), travel_step, False, line)
     return Track(np.array(points), np.array(down), len(ordered), np.array(key), np.array(number),
-                 np.array(via))
+                 np.array(via), np.array(curve))
 
 
 @dataclass
@@ -341,6 +524,8 @@ class TrackSolution:
     failed: np.ndarray  # (M,) bool: checked and not reachable (unchecked rows are neither).
     problems: list      # Human-readable issues (first few).
     collision_checked: bool = False  # The whole track passed the self-collision check.
+    pen_angle_deg: float | None = None  # Pen turn about its own axis (pen_orientation), if chosen.
+    wrist_travel_deg: float | None = None  # Total J4 + J5 + J6 travel over the track.
 
     @property
     def reachable(self):
@@ -403,17 +588,30 @@ def _align_axis(rotation, axis, direction):
 
 
 def solve_track(model, track, seed_deg, tool_offset_m, pen_axis, pen_direction, joint_limits,
-                cancelled=lambda: False, progress=lambda percent: None):
+                cancelled=lambda: False, progress=lambda percent: None, orientation=None, screen=False,
+                fail_fast=False):
     """Joint targets for every waypoint, each seeded from the previous solution.
 
-    The tool keeps one orientation for the whole track: the first waypoint is solved
-    with the pen axis along `pen_direction` (seeded from `seed_deg`), and every
+    The tool keeps one orientation for the whole track: `orientation` (a flange rotation,
+    see pen_orientation) or, without it, the pen axis along `pen_direction` turned the
+    least from the `seed_deg` pose. The first waypoint is solved from `seed_deg` and every
     waypoint is then solved to that exact flange orientation. The J6 flange then moves
     parallel to the pen tip, so the controller's linear moves keep the pen on the line.
     Each linear move between key waypoints is still checked: the pen tip must stay
     within MAX_PEN_DEVIATION_MM of the straight line.
+
+    `screen`: a quick reachability check of the move targets (key and via waypoints) only,
+    without the joint-jump and straight-line checks; the result is not a usable solution.
+    `fail_fast`: stop at the first problem waypoint (screening always does).
     """
     count = len(track.points)
+    if screen and track.key is not None:
+        wanted = track.key.copy()
+        wanted[::SCREEN_STRIDE] = True  # Nearby seeds keep each solve short.
+        if track.via is not None:
+            wanted[track.via[track.via >= 0]] = True
+    else:
+        wanted = np.ones(count, dtype=bool)
     joints = np.full((count, 6), np.nan)
     ok = np.zeros(count, dtype=bool)
     failed = np.zeros(count, dtype=bool)
@@ -428,8 +626,16 @@ def solve_track(model, track, seed_deg, tool_offset_m, pen_axis, pen_direction, 
     for index, point in enumerate(track.points):
         if cancelled():
             return None
+        if not wanted[index]:
+            ok[index] = True  # Screening: only the move targets are solved.
+            continue
         problem = None
-        if rotation is None:
+        if rotation is None and orientation is not None:
+            rotation = np.asarray(orientation, dtype=float)
+            start, _, _ = model.solve_flange_pose(seed, point / 1000.0 - rotation @ offset, rotation,
+                                                  START_ITERATIONS)
+            seed = _wrap_wrist(start)  # Checked below like every waypoint.
+        elif rotation is None:
             first = model.solve_tcp_ik(point / 1000.0, dict(zip(names, seed)), down_axis=pen_axis,
                                        tool_offset=offset, down_vector=pen_direction)
             if first.converged:
@@ -452,7 +658,7 @@ def solve_track(model, track, seed_deg, tool_offset_m, pen_axis, pen_direction, 
                 if outside:
                     problem = (f"waypoint {index + 1} needs J{outside[0] + 1} = {values[outside[0]]:.1f}° "
                                "outside limits")
-                elif previous is not None and np.abs(values - previous).max() > MAX_JOINT_STEP_DEG:
+                elif not screen and previous is not None and np.abs(values - previous).max() > MAX_JOINT_STEP_DEG:
                     problem = (f"arm configuration changes at waypoint {index + 1} "
                                f"(J{int(np.argmax(np.abs(values - previous))) + 1} jumps "
                                f"{np.abs(values - previous).max():.0f}°)")
@@ -463,6 +669,8 @@ def solve_track(model, track, seed_deg, tool_offset_m, pen_axis, pen_direction, 
             failed[index] = True
             if len(problems) < 5:
                 problems.append(problem)
+            if screen or fail_fast:
+                break  # One unreachable waypoint rules this pen angle out.
             if failed.sum() >= MAX_FAILURES and index + 1 < count:
                 problems.append(f"checking stopped after {MAX_FAILURES} problem waypoints "
                                 f"({count - index - 1} not checked)")
@@ -471,9 +679,136 @@ def solve_track(model, track, seed_deg, tool_offset_m, pen_axis, pen_direction, 
         if percent != last_percent:
             progress(percent)
             last_percent = percent
-    if ok.all() and track.key is not None:
+    if ok.all() and track.key is not None and not screen:
         _check_linear_moves(model, track, joints, tool_offset_m, ok, failed, problems)
     return TrackSolution(joints, ok, failed, problems)
+
+
+# The pen angles (turn about the pen's own axis) and wrist postures (J5 sign of the
+# fixed start seed) Generate compares. The arm's current pose plays no part.
+PEN_ANGLES_DEG = tuple(float(a) for a in range(0, 360, 15))
+WRIST_SEEDS_DEG = (60.0, -60.0)
+SEED_SHOULDER_DEG, SEED_ELBOW_DEG = 45.0, 90.0
+
+
+def pen_orientation(pen_axis, pen_direction, angle_deg):
+    """Flange rotation with tool axis `pen_axis` along `pen_direction`, turned `angle_deg`
+    about it. At 0° the next tool axis points along robot X (Y if the pen points along X)."""
+    down = np.asarray(pen_direction, dtype=float)
+    down = down / np.linalg.norm(down)
+    reference = np.array([1.0, 0.0, 0.0])
+    if abs(reference @ down) > 0.9:
+        reference = np.array([0.0, 1.0, 0.0])
+    reference = reference - down * (reference @ down)
+    reference = Rotation.from_rotvec(down * math.radians(angle_deg)).apply(reference / np.linalg.norm(reference))
+    rotation = np.empty((3, 3))
+    rotation[:, pen_axis] = down
+    rotation[:, (pen_axis + 1) % 3] = reference
+    rotation[:, (pen_axis + 2) % 3] = np.cross(down, reference)
+    return rotation
+
+
+def _wrap_wrist(values):
+    """J4 and J6 turned by whole turns to the nearest 0°: the same pose, more room to the limits."""
+    values = np.array(values, dtype=float)
+    for joint in (3, 5):
+        values[joint] -= 360.0 * round(values[joint] / 360.0)
+    return values
+
+
+def _start_pose(model, point, orientation, tool_offset_m, joint_limits, seed):
+    """Joints for the first waypoint at `orientation`, solved from the fixed `seed`; None if
+    not reachable within the joint limits."""
+    offset = np.zeros(3) if tool_offset_m is None else np.asarray(tool_offset_m, dtype=float)
+    values, position_error, rotation_error = model.solve_flange_pose(
+        seed, np.asarray(point) / 1000.0 - orientation @ offset, orientation, START_ITERATIONS)
+    values = _wrap_wrist(values)
+    if position_error > POSE_TOLERANCE_M or rotation_error > POSE_TOLERANCE_DEG:
+        return None
+    if any(not low <= v <= high for v, (low, high) in zip(values, (joint_limits[f"J{i}"] for i in range(1, 7)))):
+        return None
+    return values
+
+
+def wrist_travel_deg(joints):
+    """Total J4 + J5 + J6 travel along the solved rows; the wrist limits speed at high override."""
+    rows = joints[~np.isnan(joints).any(axis=1)]
+    return float(np.abs(np.diff(rows[:, 3:6], axis=0)).sum()) if len(rows) > 1 else 0.0
+
+
+def solve_track_best(model, track, tool_offset_m, pen_axis, pen_direction, joint_limits,
+                     cancelled=lambda: False, progress=lambda percent: None, check=None,
+                     trying=lambda angle: None, angles=PEN_ANGLES_DEG, wrists=WRIST_SEEDS_DEG):
+    """The pen angle and wrist posture with the least wrist travel that draws the whole track.
+
+    Independent of the arm's current pose: angles from `angles` are tried from a fixed
+    start posture per entry of `wrists`, every other angle first and then the neighbours
+    of those that work. Each is screened on the move targets (fast) and scored by wrist
+    travel; the best are then solved in full, and `check(solution)` (the self-collision
+    check) marks problems and returns False when cancelled. Returns the best solution
+    that passes, else the best one only the check failed, else a full report of the first
+    angle; None when cancelled. `trying(angle)` reports each angle screened.
+    """
+    arguments = (model, track)
+    common = (tool_offset_m, pen_axis, pen_direction, joint_limits)
+    first = track.points[0]
+    base = math.degrees(math.atan2(first[1], first[0]))
+    candidates, starts, tried = [], [], set()
+
+    def screen(angle):
+        tried.add(angle)
+        trying(angle)
+        orientation = pen_orientation(pen_axis, pen_direction, angle)
+        for wrist in wrists:
+            if cancelled():
+                return False
+            start = _start_pose(model, first, orientation, tool_offset_m, joint_limits,
+                                [base, SEED_SHOULDER_DEG, SEED_ELBOW_DEG, 0.0, wrist, 0.0])
+            if start is None or any(np.abs(start - other).max() < 1.0 for other in starts):
+                continue  # Not reachable, or the other wrist seed found the same posture.
+            starts.append(start)
+            screened = solve_track(*arguments, start, *common, cancelled=cancelled, orientation=orientation,
+                                   screen=True)
+            if screened is None:
+                return False
+            if screened.reachable:
+                candidates.append((wrist_travel_deg(screened.joints), angle, start, orientation))
+        return True
+
+    for angle in angles[::2]:
+        if not screen(angle):
+            return None
+    working = {candidate[1] for candidate in candidates}
+    for index, angle in enumerate(angles):
+        neighbours = (angles[index - 1], angles[(index + 1) % len(angles)])
+        if angle not in tried and working.intersection(neighbours) and not screen(angle):
+            return None
+    candidates.sort(key=lambda candidate: candidate[:2])
+    collision_failure = None  # The best solution that only the check failed: the most useful report.
+    for travel, angle, start, orientation in candidates:
+        if cancelled():
+            return None
+        solution = solve_track(*arguments, start, *common, cancelled=cancelled, progress=progress,
+                               orientation=orientation, fail_fast=True)
+        if solution is None:
+            return None
+        solution.pen_angle_deg = angle
+        solution.wrist_travel_deg = wrist_travel_deg(solution.joints)
+        if solution.reachable and check is not None and not check(solution):
+            return None
+        if solution.reachable:
+            return solution
+        if collision_failure is None and not np.isnan(solution.joints).any():
+            collision_failure = solution
+    if collision_failure is not None:
+        return collision_failure
+    # Nothing works: the first angle's full report (every problem waypoint, up to MAX_FAILURES).
+    seed = [base, SEED_SHOULDER_DEG, SEED_ELBOW_DEG, 0.0, wrists[0], 0.0]
+    solution = solve_track(*arguments, seed, *common, cancelled=cancelled, progress=progress,
+                           orientation=pen_orientation(pen_axis, pen_direction, angles[0]))
+    if solution is not None:
+        solution.pen_angle_deg = angles[0]
+    return solution
 
 
 def _check_linear_moves(model, track, joints, tool_offset_m, ok, failed, problems):
@@ -486,6 +821,8 @@ def _check_linear_moves(model, track, joints, tool_offset_m, ok, failed, problem
             # solved flange positions. The tool keeps one orientation, so the pen tip
             # follows the same circle shifted by the tool offset: no deviation to check.
             continue
+        if track.curve is not None and track.curve[b]:
+            continue  # Move S: the controller's free curve through the solved waypoints.
         path = tool_path_mm(model, joints[a], joints[b], tool_offset_m, "linear")
         start, end = track.points[a], track.points[b]
         chord = end - start
@@ -512,6 +849,11 @@ class RobotMove:
     blend: bool = False  # Continuous motion: pass through the end point into the next move.
     via: list = None  # Arc: joint position at the arc's mid sweep, degrees.
     via_index: int = -1  # Arc: track waypoint of the via point.
+    drawing: bool = False  # Along a line or the pen-down move: runs at the drawing speed.
+    # Free curve (Move S): joint poses it passes through, from its start (the previous
+    # move's target) to its end; spline_start is the track waypoint where it starts.
+    points: list = None
+    spline_start: int = -1
 
 
 def _directions(track, start, move):
@@ -519,7 +861,28 @@ def _directions(track, start, move):
     a, b = track.points[start], track.points[move.point_index]
     if move.via_index >= 0:
         return arc_tangents(a, track.points[move.via_index], b)
+    if move.path == "spline":
+        first, end = move.spline_start, move.point_index
+        return track.points[first + 1] - track.points[first], track.points[end] - track.points[end - 1]
     return b - a, b - a
+
+
+def _corner_deg(incoming, outgoing):
+    lengths = np.linalg.norm(incoming) * np.linalg.norm(outgoing)
+    if lengths <= 0:
+        return 0.0
+    return math.degrees(math.acos(np.clip(float(incoming @ outgoing) / lengths, -1.0, 1.0)))
+
+
+def _spline_moves(solution, start, end, label):
+    """Free curve moves through waypoints start..end, split evenly when longer than
+    MAX_SPLINE_POINTS waypoints."""
+    waypoints = np.arange(start, end + 1)
+    pieces = math.ceil((len(waypoints) - 1) / (MAX_SPLINE_POINTS - 1))
+    bounds = np.round(np.linspace(0, len(waypoints) - 1, pieces + 1)).astype(int)
+    return [RobotMove(solution.joints[waypoints[b]].tolist(), "spline", label, int(waypoints[b]), drawing=True,
+                      points=solution.joints[waypoints[a:b + 1]].tolist(), spline_start=int(waypoints[a]))
+            for a, b in zip(bounds, bounds[1:])]
 
 
 def _mark_blends(track, moves, max_corner_deg):
@@ -529,41 +892,48 @@ def _mark_blends(track, moves, max_corner_deg):
             continue
         incoming = _directions(track, previous.point_index, move)[1]
         outgoing = _directions(track, b, following)[0]
-        lengths = np.linalg.norm(incoming) * np.linalg.norm(outgoing)
-        if lengths <= 0:
+        if np.linalg.norm(incoming) * np.linalg.norm(outgoing) <= 0:
             continue
-        corner = math.degrees(math.acos(np.clip(float(incoming @ outgoing) / lengths, -1.0, 1.0)))
-        move.blend = corner <= max_corner_deg
+        move.blend = _corner_deg(incoming, outgoing) <= max_corner_deg
 
 
 def robot_moves(track, solution, continuous=False, max_corner_deg=MAX_BLEND_CORNER_DEG):
     """Robot moves for a solved track: a joint move to the start position above the
     first line, then linear moves between key waypoints (pen down, along the lines,
-    pen up, travel and the final lift), and arc moves (Move C) where the track has arcs.
-    With `continuous`, moves along a line are marked to blend into the next one at gentle
-    direction changes (between arcs and lines, the tangents' angle counts)."""
+    pen up, travel and the final lift), arc moves (Move C) where the track has arcs and
+    free curves (Move S) where it has curves (see build_track). With `continuous`, moves
+    along a line are marked to blend into the next one at gentle direction changes (the
+    tangents' angle counts); split free curves always flow into each other."""
     keys = np.flatnonzero(track.key)
     moves = [RobotMove(solution.joints[keys[0]].tolist(), "joint", "start position", int(keys[0]))]
     last = len(track.points) - 1
     for index in keys[1:]:
         line = f"line {int(track.stroke[index])}/{track.stroke_count}"
+        drawing = True
         if track.down[index]:
             label = line
         elif index == last:
-            label = "end position"
+            label, drawing = "end position", False
         elif track.down[index + 1]:
             label = f"pen down, {line}"
         else:
+            drawing = False
             label = f"pen up, {line}"
         joints = solution.joints[index]
-        if np.abs(joints - np.asarray(moves[-1].joints)).max() < MIN_MOVE_DEG:
+        closed_curve = track.curve is not None and track.curve[index]  # May end where it starts.
+        if not closed_curve and np.abs(joints - np.asarray(moves[-1].joints)).max() < MIN_MOVE_DEG:
             continue  # The controller rejects moves to the current position.
         via = int(track.via[index]) if track.via is not None else -1
-        if via >= 0:
+        if track.curve is not None and track.curve[index]:
+            pieces = _spline_moves(solution, moves[-1].point_index, int(index), label)
+            for piece in pieces[:-1]:
+                piece.blend = True  # Split free curves flow into each other.
+            moves.extend(pieces)
+        elif via >= 0:
             moves.append(RobotMove(joints.tolist(), "arc", label, int(index),
-                                   via=solution.joints[via].tolist(), via_index=via))
+                                   via=solution.joints[via].tolist(), via_index=via, drawing=drawing))
         else:
-            moves.append(RobotMove(joints.tolist(), "linear", label, int(index)))
+            moves.append(RobotMove(joints.tolist(), "linear", label, int(index), drawing=drawing))
     if continuous:
         _mark_blends(track, moves, max_corner_deg)
     return moves

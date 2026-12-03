@@ -169,6 +169,30 @@ class ArcClientTests(unittest.TestCase):
         self.client.queue_move(following, self.end, 10., path="arc", via=middle)
         self.assertEqual(self.robslave.writes[-1][1][5], 0)
 
+    def test_speed_share_sends_robslave_move_l_and_move_c(self):
+        self.client.move_joints(self.end, 10., path="linear", blend=True, share=50)
+        self.wire.robot_move.assert_not_called()
+        # Move L (1001), J pose (2), @P (-1), J3, do not wait (1), internal speed 50% for this move.
+        self.assertEqual([h for h, _ in self.robslave.writes], ["J3", "T0"])
+        self.assertEqual(self.robslave.writes[-1][1], [1001, 2, -1, 3, 0, 0, 0, 1, 50, -1])
+        np.testing.assert_allclose(self.robslave.writes[0][1], self.end, atol=1e-4)
+        following = list(self.end); following[0] += 1.0
+        middle = list(self.end); middle[0] += 0.5; middle[1] += 0.2
+        self.comp = 0
+        self.client.queue_move(following, self.end, 10., path="arc", via=middle, share=25)
+        self.assertEqual(self.robslave.writes[-1][1][8], 25)
+        # No share: an ordinary Robot_Move, as before.
+        further = list(following); further[0] += 1.0
+        self.client.queue_move(further, following, 10., path="linear")
+        self.wire.robot_move.assert_called_once()
+
+    def test_speed_share_is_checked(self):
+        for path, share in (("joint", 50), ("linear", 0.5), ("linear", 150)):
+            with self.assertRaises(MotionRejected):
+                self.client.move_joints(self.end, 10., path=path, share=share)
+        self.assertEqual(self.robslave.writes, [])
+        self.wire.robot_move.assert_not_called()
+
     def test_arc_needs_a_via_point_and_a_free_robslave(self):
         with self.assertRaises(MotionRejected):
             self.client.move_joints(self.end, 10., path="arc")

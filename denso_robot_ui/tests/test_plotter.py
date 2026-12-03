@@ -199,6 +199,10 @@ class PlotterTabTests(unittest.TestCase):
                 patch.object(config, "PLOTTER_CONTINUOUS", False, create=True), \
                 patch.object(config, "PLOTTER_SIMPLIFY_MM", 0.2, create=True), \
                 patch.object(config, "PLOTTER_BLEND_CORNER_DEG", 40.0, create=True), \
+                patch.object(config, "PLOTTER_DRAW_SPEED_PERCENT", 100.0, create=True), \
+                patch.object(config, "PLOTTER_CURVES", "spline", create=True), \
+                patch.object(config, "PLOTTER_TRAVEL_SPEED_PERCENT", 100.0, create=True), \
+                patch.object(config, "PLOTTER_ACCELERATION_PERCENT", 50, create=True), \
                 patch.object(config, "PLOTTER_PLACEMENT", {"x": 300, "y": 0, "z": 50}, create=True):
             self.window = UltraWindow(MockRobotClient(), mock=True)
         self.window.resize(1200, 800)
@@ -248,7 +252,12 @@ class PlotterTabTests(unittest.TestCase):
         self.wait_for(lambda: plotter.worker is None)
         self.assertTrue(plotter.solution.reachable, plotter.track_status.text())
         self.assertIn("Track ready", plotter.track_status.text())
-        self.assertTrue(view.plotter_items["track_down"].visible())
+        # Drawing moves are shown by command (the square: four lines), with pen markers.
+        self.assertFalse(view.plotter_items["track_down"].visible())
+        self.assertTrue(view.plotter_items["track_moves"].visible())
+        self.assertTrue(view.plotter_items["pen_down"].visible() and view.plotter_items["pen_up"].visible())
+        self.assertTrue(view.plotter_items["stops"].visible())  # The square's corners.
+        self.assertRegex(plotter.estimate_label.text(), r"^Estimated plot time \d+\.\d s")
         self.assertFalse(view.plotter_items["track_bad"].visible())
         # The solved joints put the pen tip on every waypoint.
         names = [f"joint{i}" for i in range(1, 7)]
@@ -256,11 +265,12 @@ class PlotterTabTests(unittest.TestCase):
             tip = view.model.tcp_pose(dict(zip(names, plotter.solution.joints[index])), view.tool_offset)
             np.testing.assert_allclose(tip[:3, 3] * 1000, plotter.track.points[index], atol=1.0)
         target = [s.value() for s in self.window.joint_spins]
-        plotter.sim_speed.setValue(1000)
+        plotter.sim_rate = 20  # The simulation runs in real time; the test speeds it up.
         plotter.simulate_button.click()
         self.assertEqual(plotter.simulate_button.text(), "Stop simulation")
         self.wait_for(lambda: plotter.sim is None, timeout=20)
-        self.assertEqual(plotter.track_status.text(), "Simulation complete.")
+        self.assertEqual(plotter.track_status.text(),
+                         f"Simulation complete in {plotter.timeline.total_s:.1f} s (estimated plot time).")
         self.assertTrue(view.plotter_items["sim_trail"].visible())
         np.testing.assert_allclose([view.target[n] for n in names], target, atol=1e-9)
         # Changing the placement drops the track.
@@ -274,7 +284,7 @@ class PlotterTabTests(unittest.TestCase):
         plotter.load_file(str(self.svg))
         plotter.place_spins["x"].setValue(800)
         plotter.generate_track()
-        self.wait_for(lambda: plotter.worker is None)
+        self.wait_for(lambda: plotter.worker is None, timeout=90)  # Unreachable waypoints solve slowly.
         self.assertFalse(plotter.solution.reachable)
         self.assertIn("not reachable", plotter.track_status.text())
         self.assertIn("checking stopped after 20", plotter.track_status.text())
@@ -381,7 +391,7 @@ class PlotterTabTests(unittest.TestCase):
         self.assertEqual(plotter.plot_button.text(), "Stop plot")
         self.assertFalse(plotter.setup_boxes[1].isEnabled())
         self.wait_for(lambda: window.sequence is None, timeout=120)
-        self.assertEqual(plotter.track_status.text(), "Plot complete")
+        self.assertRegex(plotter.track_status.text(), r"^Plot complete in \d+\.\d s$")
         # Already at the start, so the plot is only linear moves: pen down, the
         # rectangle's four sides and the final lift.
         self.assertEqual(paths, ["joint"] + ["linear"] * 6)
@@ -401,7 +411,7 @@ class PlotterTabTests(unittest.TestCase):
                            f'viewBox="0 0 40 40"><path d="{path}"/></svg>'.encode())
         plotter.load_file(str(circle))
         plotter.continuous.setChecked(True)
-        plotter.arcs.setChecked(False)  # This test is about the chain of straight pieces.
+        plotter.curves.setCurrentIndex(plotter.curves.findData("line"))  # About the chain of straight pieces.
         self.assertTrue(plotter.settings()["PLOTTER_CONTINUOUS"])
         queued = []
         original = client.queue_move
@@ -412,10 +422,12 @@ class PlotterTabTests(unittest.TestCase):
         self.wait_for(lambda: plotter.worker is None, timeout=60)
         self.assertTrue(plotter.solution.reachable, plotter.track_status.text())
         moves = robot_moves(plotter.track, plotter.solution, continuous=True)
+        # The 3D view marks where one line flows into the next without stopping.
+        self.assertTrue(window.robot_view.plotter_items["joins"].visible())
         plotter.plot_button.click()
         self.assertIn("continuous", window.recent_messages[-1])
         self.wait_for(lambda: window.sequence is None, timeout=120)
-        self.assertEqual(plotter.track_status.text(), "Plot complete")
+        self.assertRegex(plotter.track_status.text(), r"^Plot complete in \d+\.\d s$")
         # Every blended move was sent with pass motion. Moves after a blended one are queued
         # while it runs; if the robot already stopped, the chain restarts from rest.
         self.assertEqual(client.passes.count(True), sum(m.blend for m in moves))
@@ -423,13 +435,92 @@ class PlotterTabTests(unittest.TestCase):
         self.assertLessEqual(len(queued), sum(m.blend for m in moves))
         np.testing.assert_allclose(window.snapshot.joints, plotter.solution.joints[-1], atol=0.1)
         # Stop during a continuous run also drops the queued move.
-        window.speed.setValue(5)
+        plotter.draw_speed.setValue(5)
+        plotter.travel_speed.setValue(5)
         count = len(queued)
         plotter.plot_button.click()
         self.wait_for(lambda: len(queued) > count + 2, timeout=120)
         plotter.plot_button.click()
         self.assertFalse(plotter.plotting)
         self.wait_for(lambda: client._target is None and not client._queue, timeout=5)
+
+    def test_plot_speeds_and_acceleration(self):
+        """Drawing moves get their share of the run's external speed (the faster of the two);
+        travel runs at full speed; the plot acceleration applies only during the run."""
+        window, plotter = self.window, self.plotter
+        client = window.client
+        window.self_collision_guard.setChecked(False)
+        window.acceleration.setValue(20)
+        plotter.load_file(str(self.svg))
+        plotter.continuous.setChecked(True)
+        plotter.draw_speed.setValue(40)
+        plotter.travel_speed.setValue(80)
+        plotter.plot_acceleration.setValue(60)
+        speeds, accelerations = [], []
+        for name in ("move_joints", "queue_move"):
+            original = getattr(client, name)
+            setattr(client, name, lambda *args, _original=original, _name=name, **kwargs: (
+                speeds.append(args[1] if _name == "move_joints" else args[2]),
+                accelerations.append(client.acceleration), _original(*args, **kwargs))[2])
+        window.connection_button.click()
+        self.wait_for(lambda: window.have_state, timeout=10)
+        plotter.generate_track()
+        self.wait_for(lambda: plotter.worker is None)
+        self.assertTrue(plotter.solution.reachable, plotter.track_status.text())
+        moves = robot_moves(plotter.track, plotter.solution, continuous=True)
+        plotter.plot_button.click()
+        self.wait_for(lambda: window.sequence is None, timeout=120)
+        self.assertRegex(plotter.track_status.text(), r"^Plot complete in ")
+        self.assertEqual(set(speeds), {80.0})
+        self.assertEqual(set(accelerations), {60.0})
+        expected = [None if m.path == "joint" else (50.0 if m.drawing else 100.0) for m in moves]
+        self.assertEqual(client.shares, expected)
+        self.assertEqual([m.drawing for m in moves[1:]], [True] * 5 + [False])  # Pen down, 4 sides; lift.
+        self.wait_for(lambda: client.acceleration == 20.0, timeout=5)  # Restored after the run.
+        saved = plotter.settings()
+        self.assertEqual((saved["PLOTTER_DRAW_SPEED_PERCENT"], saved["PLOTTER_TRAVEL_SPEED_PERCENT"],
+                          saved["PLOTTER_ACCELERATION_PERCENT"]), (40.0, 80.0, 60))
+        self.assertNotIn("PLOTTER_SIM_SPEED_MM_S", saved)
+
+    def test_advanced_settings_are_folded_away(self):
+        plotter = self.plotter
+        self.assertFalse(plotter.advanced.isVisibleTo(plotter))
+        plotter.advanced_button.click()
+        self.assertTrue(plotter.advanced.isVisibleTo(plotter))
+        self.assertTrue(plotter.curves.isVisibleTo(plotter) and plotter.continuous.isVisibleTo(plotter))
+        plotter.place_spins["z"].setValue(109.2)
+        self.assertEqual(plotter.paper_label.text(), "Paper at Z 109.2 mm")
+
+    def test_plot_draws_curves_as_free_curves(self):
+        window, plotter = self.window, self.plotter
+        client = window.client
+        window.self_collision_guard.setChecked(False)
+        circle = Path(self.directory.name) / "round.svg"
+        circle.write_bytes(b'<svg xmlns="http://www.w3.org/2000/svg" width="40mm" height="40mm" '
+                           b'viewBox="0 0 40 40"><circle cx="20" cy="20" r="15"/></svg>')
+        plotter.load_file(str(circle))
+        self.assertEqual(plotter.curve_mode(), "spline")  # The default.
+        sent = []
+        for name in ("move_joints", "queue_move"):
+            original = getattr(client, name)
+            setattr(client, name, lambda *args, _original=original, **kwargs: (
+                sent.append((kwargs.get("path", "joint"), kwargs.get("via"))), _original(*args, **kwargs))[1])
+        window.connection_button.click()
+        self.wait_for(lambda: window.have_state, timeout=10)
+        plotter.generate_track()
+        self.wait_for(lambda: plotter.worker is None, timeout=180)
+        self.assertTrue(plotter.solution.reachable, plotter.track_status.text())
+        self.assertIn("1 free curves", plotter.track_status.text())
+        moves = plotter.robot_moves(plotter.solution)
+        plotter.plot_button.click()
+        self.wait_for(lambda: window.sequence is None, timeout=120)
+        self.assertRegex(plotter.track_status.text(), r"^Plot complete in ")
+        curves = [via for path, via in sent if path == "spline"]
+        self.assertEqual(len(curves), 1, (sent and [p for p, _ in sent], list(window.recent_messages)[-12:]))
+        expected = next(m.points for m in moves if m.path == "spline")
+        np.testing.assert_allclose(np.array(curves[0], float), np.array(expected), atol=1e-9)
+        # Defined ahead, while the arm moved to the start.
+        self.assertEqual(client.prepared, [len(expected)])
 
     def test_plot_draws_curves_as_arcs(self):
         window, plotter = self.window, self.plotter
@@ -441,8 +532,8 @@ class PlotterTabTests(unittest.TestCase):
                            b'viewBox="0 0 40 40"><circle cx="20" cy="20" r="15"/></svg>')
         plotter.load_file(str(circle))
         plotter.continuous.setChecked(True)
-        plotter.arcs.setChecked(True)
-        self.assertTrue(plotter.settings()["PLOTTER_ARCS"])
+        plotter.curves.setCurrentIndex(plotter.curves.findData("arc"))
+        self.assertEqual(plotter.settings()["PLOTTER_CURVES"], "arc")
         sent = []
         for name in ("move_joints", "queue_move"):
             original = getattr(client, name)
@@ -457,7 +548,7 @@ class PlotterTabTests(unittest.TestCase):
         moves = robot_moves(plotter.track, plotter.solution, continuous=True)
         plotter.plot_button.click()
         self.wait_for(lambda: window.sequence is None, timeout=120)
-        self.assertEqual(plotter.track_status.text(), "Plot complete")
+        self.assertRegex(plotter.track_status.text(), r"^Plot complete in \d+\.\d s$")
         arcs = [via for path, via in sent if path == "arc"]
         self.assertEqual(len(arcs), 2)
         expected = [m.via for m in moves if m.path == "arc"]

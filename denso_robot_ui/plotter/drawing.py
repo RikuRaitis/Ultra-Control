@@ -5,6 +5,11 @@ Only geometry is read: fills, stroke widths, colours, text and images are ignore
 Curves are flattened finely here; the track simplifies them later at the placed
 scale. The drawing's Y axis points up (SVG's downward Y is flipped).
 
+Next to the flattened strokes, `paths` keeps each line's own segments for the exact
+free-curve track: straight lines (two points), circular arcs and other curves (Béziers,
+ellipses, DXF splines), each sampled every EXACT_STEP_MM along the curve so it counts as
+exact (chord error below 0.001 mm on paper at 300% for radii above 1 mm).
+
 SVG: every shape and path, nested groups, transforms, <use> references and
 width/height/viewBox units. <text> and <image> are skipped and counted.
 DXF: LINE, LWPOLYLINE, POLYLINE, CIRCLE, ARC, ELLIPSE and SPLINE in model space,
@@ -23,6 +28,8 @@ import numpy as np
 SVG_STEP_MM = 0.5         # Curve sample spacing for SVG segments.
 DXF_TOLERANCE_MM = 0.02   # Maximum chord distance when flattening DXF curves.
 MAX_CURVE_SEGMENTS = 2000
+EXACT_STEP_MM = 0.02      # Sample spacing of curves in `paths` (drawing millimetres).
+MAX_EXACT_SAMPLES = 20000
 MM_PER_PX = 25.4 / 96.0
 # DXF $INSUNITS codes to millimetres; 0 (unitless) is read as millimetres.
 DXF_UNITS_MM = {0: 1.0, 1: 25.4, 2: 304.8, 4: 1.0, 5: 10.0, 6: 1000.0, 8: 25.4e-6, 9: 0.0254,
@@ -36,10 +43,19 @@ class DrawingError(ValueError):
 
 
 @dataclass
+class Piece:
+    """One segment of a drawing line: "line" (its two end points), "arc" (a circular arc)
+    or "curve" (anything else), with points sampled on it (mm)."""
+    kind: str
+    points: np.ndarray
+
+
+@dataclass
 class Drawing:
     strokes: list  # [(N, 2) float arrays, mm]
     name: str = ""
     skipped: dict = field(default_factory=dict)  # Unsupported element -> count.
+    paths: list = None  # [[Piece, ...] per line]: the segments themselves (exact free-curve track).
 
     @property
     def bounds(self):
@@ -72,14 +88,39 @@ def parse_drawing(name, data) -> Drawing:
     suffix = Path(name).suffix.lower()
     if suffix == ".svg":
         strokes, skipped = parse_svg(data)
+        paths = svg_paths(data)
     elif suffix == ".dxf":
         strokes, skipped = parse_dxf(data)
+        paths = dxf_paths(data)
     else:
         raise DrawingError(f"Unsupported file type {suffix or '(none)'}; use .svg or .dxf")
     strokes = _clean(strokes)
     if not strokes:
         raise DrawingError("No lines found in the file")
-    return Drawing(strokes, Path(name).name, skipped)
+    return Drawing(strokes, Path(name).name, skipped, _clean_paths(paths))
+
+
+def _clean_paths(paths):
+    """Drop pieces without length (and their repeated points) and empty paths."""
+    result = []
+    for path in paths:
+        pieces = []
+        for piece in path:
+            points = np.asarray(piece.points, dtype=float).reshape(-1, 2)
+            if len(points) < 2 or not np.isfinite(points).all():
+                continue
+            keep = np.ones(len(points), dtype=bool)
+            keep[1:] = np.linalg.norm(np.diff(points, axis=0), axis=1) > 1e-9
+            points = points[keep]
+            if len(points) >= 2 and np.linalg.norm(points[-1] - points[0]) + len(points) > 2 + 1e-6:
+                pieces.append(Piece(piece.kind if len(points) > 2 or piece.kind == "line" else "line", points))
+        if pieces:
+            result.append(pieces)
+    return result
+
+
+def _samples(length_mm):
+    return int(min(MAX_EXACT_SAMPLES, max(8, math.ceil(length_mm / EXACT_STEP_MM))))
 
 
 def _clean(strokes):
@@ -149,6 +190,49 @@ def _shape_strokes(shape, se):
             for stroke in strokes if len(stroke) > 1]
 
 
+def svg_paths(data):
+    """Each SVG line as its pieces (see Piece), in mm with Y up."""
+    import svgelements as se
+
+    try:
+        svg = se.SVG.parse(io.BytesIO(data), reify=True, ppi=96.0)
+    except Exception:
+        return []
+    paths = []
+    for element in svg.elements():
+        if not isinstance(element, se.Shape) or isinstance(element, (se.SVGText, se.SVGImage)):
+            continue
+        if element.values.get("visibility") == "hidden" or element.values.get("display") == "none":
+            continue
+        current = None
+        for segment in element.segments(transformed=True):
+            if isinstance(segment, se.Move):
+                current = []
+                paths.append(current)
+                continue
+            if segment.end is None or segment.start is None:
+                continue
+            if current is None:
+                current = []
+                paths.append(current)
+            if isinstance(segment, (se.Line, se.Close)):
+                points = np.array([(segment.start.x, segment.start.y), (segment.end.x, segment.end.y)], dtype=float)
+                kind = "line"
+            else:
+                count = _samples(segment.length(error=1e-4) * MM_PER_PX)
+                ts = np.linspace(0.0, 1.0, count + 1)
+                if hasattr(segment, "npoint"):
+                    xy = np.asarray(segment.npoint(ts), dtype=float).reshape(-1, 2)
+                    points = xy
+                else:
+                    points = np.array([(q.x, q.y) for q in (segment.point(t) for t in ts)], dtype=float)
+                circular = (isinstance(segment, se.Arc)
+                            and abs(abs(segment.rx) - abs(segment.ry)) <= 1e-9 * max(abs(segment.rx), 1.0))
+                kind = "arc" if circular else "curve"
+            current.append(Piece(kind, np.asarray(points, dtype=float) * [MM_PER_PX, -MM_PER_PX]))
+    return paths
+
+
 # ----- DXF -----
 def parse_dxf(data):
     """(strokes in mm, skipped counts) from ASCII or binary DXF bytes."""
@@ -185,3 +269,58 @@ def parse_dxf(data):
             if len(points) > 1:
                 strokes.append(np.array(points, dtype=float) * scale_mm)
     return strokes, skipped
+
+
+def dxf_paths(data):
+    """Each DXF line as its pieces (see Piece), in mm. ARC and CIRCLE are circular arcs;
+    polylines are lines (bulges become curves); ELLIPSE and SPLINE are curves."""
+    from ezdxf import recover
+    from ezdxf.disassemble import recursive_decompose
+    from ezdxf.math import Bezier3P, Bezier4P
+    from ezdxf.path import Command, make_path
+
+    try:
+        doc, _auditor = recover.read(io.BytesIO(data))
+    except Exception:
+        return []
+    scale_mm = DXF_UNITS_MM.get(doc.header.get("$INSUNITS", 0))
+    if scale_mm is None:
+        return []
+    hidden_layers = {layer.dxf.name.lower() for layer in doc.layers if layer.is_off() or layer.is_frozen()}
+    paths = []
+    for entity in recursive_decompose(doc.modelspace()):
+        kind = entity.dxftype()
+        if kind not in DXF_LINE_TYPES or entity.dxf.get("layer", "0").lower() in hidden_layers:
+            continue
+        if kind in ("ARC", "CIRCLE"):
+            center, radius = entity.dxf.center, entity.dxf.radius
+            start = math.radians(entity.dxf.start_angle) if kind == "ARC" else 0.0
+            end = math.radians(entity.dxf.end_angle) if kind == "ARC" else 2 * math.pi
+            if end <= start:
+                end += 2 * math.pi
+            count = _samples((end - start) * radius * scale_mm)
+            angles = np.linspace(start, end, count + 1)
+            points = np.c_[center.x + radius * np.cos(angles), center.y + radius * np.sin(angles)]
+            paths.append([Piece("arc", points * scale_mm)])
+            continue
+        try:
+            path = make_path(entity)
+        except Exception:
+            continue
+        for sub_path in path.sub_paths():
+            pieces, start = [], sub_path.start
+            for command in sub_path.commands():
+                if command.type == Command.LINE_TO:
+                    pieces.append(Piece("line", np.array([[start.x, start.y], [command.end.x, command.end.y]])
+                                        * scale_mm))
+                elif command.type in (Command.CURVE3_TO, Command.CURVE4_TO):
+                    controls = ([start, command.ctrl, command.end] if command.type == Command.CURVE3_TO
+                                else [start, command.ctrl1, command.ctrl2, command.end])
+                    curve = (Bezier3P if len(controls) == 3 else Bezier4P)(controls)
+                    count = _samples(curve.approximated_length(64) * scale_mm)
+                    points = [(v.x, v.y) for v in curve.approximate(count)]
+                    pieces.append(Piece("curve", np.array(points, dtype=float) * scale_mm))
+                start = command.end
+            if pieces:
+                paths.append(pieces)
+    return paths

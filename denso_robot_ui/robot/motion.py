@@ -29,7 +29,8 @@ class MotionStatus:
         return not self.moving and (self.ready or self.ready_except_motors)
 
 
-def validate_move(targets, current, speed):
+def validate_move(targets, current, speed, allow_same=False):
+    """allow_same: the target may equal the current position (a closed free curve)."""
     targets = numeric_values(targets, 6, "Joint targets")
     current = numeric_values(current, 6, "Actual joints")
     if len(targets) != 6:
@@ -46,6 +47,6 @@ def validate_move(targets, current, speed):
             raise MotionRejected(f"J{i}: actual/target outside configured limits [{low}, {high}]")
     if len(current) > 8 or any(abs(v) > 1e-6 for v in current[6:]):
         raise MotionRejected("Nonzero/unknown additional axes: this version supports only the six-axis arm")
-    if max(abs(t - a) for t, a in zip(targets, current)) < 0.01:
+    if not allow_same and max(abs(t - a) for t, a in zip(targets, current)) < 0.01:
         raise MotionRejected("Target is already at the current position")
     return targets

@@ -134,7 +134,7 @@ The user's WINCAPS III backup (`Documents\Backup`, made 2026-12-03 09:21) contai
   - State `I0`: 1 = doing, 2 = done, 3 = value in `T1`, −1 = error.
 - **Move C directly:** the app writes the via point to `P2`, the end point to `P3`, then `T0` = `(1002, 0, 0, 2, 0, path, 3, 1, 0, -1)`, and waits until `T0` is cleared and `I0` is not 1. RobSlave holds one move behind the running one, as with Move L, so arcs and lines chain with pass motion on the controller. This needs **no WINCAPS change and no new PAC program**, if it works.
 - **Move S directly** (later): spline points with command 10008 (`SetSplinePoint`, needs the free-curve function), then 1003. Unverified; the free-curve option may not be enabled.
-- **Variables in use:** RobSlave reserves `I0`–`I2`, `F0`–`F1`, `S0`, `T0`, `T1`, `T6`–`T9`, `P2`–`P5` (also `J`/`T`/`V` 2–5). The site's own programs (`var_tab.h` and all `.pac` files) name `P1`–`P91`, `I0`–`I53` and `F1`–`F80`; `P100` and above are not named anywhere in the sources. Note: the site's programs also use `I0`–`I4`, `S0` and `F1`, which RobSlave overwrites; that only matters if both run at the same time.
+- **Variables in use:** RobSlave reserves `I0`–`I2`, `F0`–`F1`, `S0`, `T0`, `T1`, `T6`–`T9`, `P2`–`P5` (also `J`/`T`/`V` 2–5). The site's own programs (`var_tab.h` and all `.pac` files) name `P1`–`P91`, `I0`–`I53` and `F1`–`F80`; `P100` and above are not named anywhere in the sources, **but they do not exist on this controller**: `P100` gives `0x80070057` invalid argument (2026-12-03). Use RobSlave's own `P2`–`P5` / `J2`–`J5` as scratch variables. Note: the site's programs also use `I0`–`I4`, `S0` and `F1`, which RobSlave overwrites; that only matters if both run at the same time.
 - **Backup format:** WINCAPS III project version 3.50, robot type `VP-6242 A` (ID 262208), controller at `192.168.1.101`, WINCAPS port 4112. The extension list (`@DAT_OPTION`, `@LST_PACOPTION`) is binary and not decoded.
 
 ## Next steps (2026-12-03)
@@ -146,7 +146,100 @@ The user's WINCAPS III backup (`Documents\Backup`, made 2026-12-03 09:21) contai
    - Sending works like a queued Robot_Move: wait while `T0` holds a command, write, wait until RobSlave has taken it, check `I0`. Stop withdraws an arc RobSlave has not taken yet.
    - Continuous mode blends between arcs and lines by the angle of their tangents.
    - With the self-collision guard on, arcs run only in a track checked at Generate.
-2. **Next:** plot a real drawing with arcs at 10% speed, pen lifted first, then on paper. Then try `SetHighPathAccuracy` for higher speeds.
+2. ~~Plot a real drawing with arcs~~: done 2026-12-03, see "Suunto logo with arcs" below.
+3. ~~Start-pose problem~~: **fixed, then replaced (2026-12-03, offline-tested, not yet run on the robot):** Generate no longer uses the arm's current pose at all. It compares pen angles about the pen's own axis (`pen_orientation`: 0° has the next tool axis along robot X): every 30° first, then the 15° neighbours of angles that work, each from a fixed start posture (J1 towards the first waypoint, J2 45°, J3 90°, J5 ±60°). Each is screened on the move targets plus every 8th waypoint and scored by wrist travel (J4 + J5 + J6); the best is solved in full and collision-checked, then the next best if it fails. The summary shows the chosen angle and its wrist travel. Logo at the current placement: only 195–285° can reach the far end (y ≈ 260–280 mm, J3 near its 19° limit); 240° is chosen (wrist travel 749°); about 30 s of CPU time against 18 s for the old single solve (the collision check comes on top in both).
+4. **Next:** plot the logo with free curves on the robot at 10% and compare the real time with the estimate (offline: 61 moves instead of 121: 27 free curves, 33 lines, the rest pen down/up and travel; it stops only at sharp corners, pen down/up and travel; estimate 42.2 s). Also check drawing 20% / travel 100% (speed shares through RobSlave). Later: `SetHighPathAccuracy` and higher speeds, with fewer points per curve so defining keeps up.
+5. **Plotter settings redesigned (2026-12-03, offline-tested, not yet run on the robot):**
+   - Plot speeds of their own: *Drawing speed* (lines, arcs, pen down) and *Travel speed* (pen up), plus *Acceleration* for plots only. The main window's Speed limit and Acceleration no longer apply to plots; the main acceleration is restored when the plot ends.
+   - How: `ExtSpeed` = the faster speed, set once per run. When the two differ, each line and arc move goes through RobSlave's variables (`Move L` 1001 or `Move C` 1002) with `T0` Az = its share of that speed. RobSlave's source (`*SetSpeed` / `*RestoreSpeed`): a positive Az sets `SPEED` for that move and restores the previous `SPEED` right after issuing it (Az 0 keeps it). Equal speeds keep the proven `Robot_Move` path for lines.
+   - **To check on the robot:** (a) whether a move issued with `NEXT` keeps its own `SPEED` after RobSlave restores the old one before the move runs; (b) pass motion between RobSlave `Move L` moves; (c) measured pen speed at, for example, drawing 20% and travel 100%.
+   - Removed from the main view: Simulation speed (preview only, now fixed 100 mm/s). Moved to *Advanced settings*: paper Z, pen axis, tilt X/Y, corner angle, arcs and continuous (both on by default; continuous was off by default before).
+   - Move S (free curve) **works** through RobSlave's variables (test below): about as accurate as Move C, not more.
+6. **Free curves in the Plotter (2026-12-03, mock-tested, not yet run on the robot):** *Curves* in Advanced settings, default **Free curves (Move S)** (`PLOTTER_CURVES` = `spline`; `arc` and `line` remain).
+   - The track is built as straight pieces within the Accuracy (waypoints 2 mm apart). Consecutive line moves whose bends are at most the corner angle (40°) become one free curve through every waypoint from the previous target to the end; sharp corners, pen down and pen up end it. A single straight side between two sharp corners stays a line. Curves over 200 points are split evenly and flow into each other.
+   - Sending: J points through `J4`, curves 1–3 in rotation. After each move is sent, the window asks the worker to define the next free curve (at most one ahead), so it is ready when the arm gets there. A curve must start where the arm is and end at the move target; a closed curve (ending on its start) is allowed, other zero-length moves are still refused.
+   - With the self-collision guard on, free curves run only in a track checked at Generate (like arcs).
+   - **Corners from the drawing, not the simplified track:** grouping moves of the simplified track made tight curves look like corners (a 2 mm radius simplified to 0.2 mm becomes chords meeting at about 50°): 63 stops on the logo. Now corners are found on the drawing: a turn over the corner angle within 1 mm on either side, counted once at its sharpest vertex. Free-curve tracks have move targets only at those corners, pen down and pen up. Logo: 29 corners, 61 moves (27 free curves of 6–100 points, 33 lines), 60 full stops.
+8. **How closely the track follows the SVG (Claude, 2026-12-03, offline, the logo at 300%):** libraries only read the file (`svgelements` for SVG, `ezdxf` for DXF) and turn curves into points; corners, simplifying, arcs and free curves are the app's own code. Distance from a 0.015 mm reference sampling of the same SVG paths:
+
+   | Stage | Median | 95% | Max |
+   |---|---|---|---|
+   | File reading (curves sampled every 0.5 mm of drawing = 1.5 mm on paper) | 0.003 mm | 0.010 mm | 0.036 mm |
+   | Track, Accuracy 0.2 mm (default) | 0.028 mm | 0.155 mm | 0.203 mm |
+   | Smooth curve through the waypoints, Accuracy 0.2 mm | 0.022 mm | 0.156 mm | 0.220 mm |
+   | Track, Accuracy 0.05 mm | 0.006 mm | 0.037 mm | 0.054 mm |
+   | Smooth curve through the waypoints, Accuracy 0.05 mm | 0.004 mm | 0.037 mm | 0.133 mm |
+
+   - The smooth curve is a cubic spline through the waypoints, a stand-in: DENSO does not document its free-curve maths. Not measured on the robot yet.
+   - For comparison, the robot's own following error at 10%: 0.3–0.7 mm on a 10 mm circle, median 0.08 mm and 95% 0.47 mm on the logo with arcs. So the software adds at most about 0.2 mm at the default Accuracy, less than the robot itself.
+
+9. **Exact free-curve tracks (2026-12-03, offline-tested, not yet run on the robot):** the reader keeps each line's segments (`Drawing.paths`: lines, circular arcs, other curves sampled every 0.02 mm of drawing; DXF ARC/CIRCLE read as arcs, other DXF curves through ezdxf paths). Free-curve tracks are built from them:
+   - Corners: where two segments meet at more than the corner angle (exact). Logo: 33 full stops instead of 60 with the 1 mm search (that search took tight smooth bends for corners).
+   - Single straight line → Move L; single circular arc → Move C (≤ 170° each); everything else → one Move S through points on the curves: at least every 2 mm and every 10° of turn, gaps graded so neighbours differ at most 3× (without grading the curve overshot by up to 0.08 mm where a straight part met a tight bend).
+   - Logo vs the SVG (cubic spline through the points as a stand-in for the controller's curve): median 0.002 mm, 95% 0.004 mm, max 0.03 mm (at a 27° corner under the 40° corner angle, which a smooth curve rounds). Before (simplified track, Accuracy 0.2 mm): 95% 0.16 mm, max 0.22 mm.
+   - Logo: 38 moves (11 free curves of 68–199 points, 1,515 points in all, 26 lines); estimate 35.9 s at 10%, 18.7 s at 100%.
+   - To check on the robot: plot a known Bézier and compare the pen path with the SVG, to see how DENSO's free curve bends between points.
+
+7. **Simulation with the robot's timing (2026-12-03):** `plotter/timing.py` turns the robot moves into a timeline (trapezoidal speed per move, cruise at the drawing or travel speed, a pause after every full stop, half speed through blended joins, waits for free curves not yet defined). Simulate plays it in real time and the Plotter shows the estimated plot time.
+   - Calibration from the user's and Claude's logo plots with arcs at 50% acceleration (same track): cruise 8 mm/s per % of speed (80 mm/s at 10%, measured); acceleration 50 mm/s² per % of the acceleration setting (fitted: 2,540 mm/s² at 50%; a fit with acceleration growing with speed was worse); pause after a full stop 0.14 s (fitted; the 10% run's per-stop cost was also 0.145 s). Model vs measured: 40.0 s vs 40.0 s at 10%, 22.3 s vs 22.0 s at 100%.
+   - Model estimates for the logo with free curves: 42.2 s at 10% (arcs: 40.0 s; more full stops, since every sharp corner stops) and 22.8 s at 100%. To be checked on the robot.
+   - 3D view: drawing moves coloured by command (L yellow, C pink, S blue, each alternating bright and light from move to move), pen down/up, on-paper full stops (white) and moves that change without stopping (grey dots) marked; a draggable splitter between the 3D view and the panel.
+
+### User's arc plots at 100% (2026-12-03, from `app.log`): the slow run was CPU load, not the wrist pose
+
+| Run | Moves | Time | Full stops | Median gap between sends | Wrist range (J4 / J5) | Wrist travel J4 / J5 / J6 |
+|---|---|---|---|---|---|---|
+| 2026-12-02 14:25, straight pieces | 281 | 33.8 s | 139 | 0.09 s | −4…60° / −103…−68° | 278° / 301° / – |
+| 10:05, arcs | 121 (54 arcs) | 22.4 s | 75 | 0.15 s | 39…94° / −92…−70° | 240° / 173° / 310° |
+| 10:07, arcs | 122 | 21.6 s | 78 | 0.14 s | same as 10:05 | same |
+| 10:37, arcs | 121 (54 arcs) | 33.4 s | 85 | 0.24 s | −42…23° / −105…−70° | 291° / 326° / 136° |
+| 13:11, arcs (after the user's question) | 121 | 22.9 s | – | – | −26…38° / −100…−58° | 308° / 327° / 120° |
+
+- First explanation (wrist pose, J5 travel 321° vs 170°) was **wrong**: the 13:11 run has the same wrist configuration and travel as the slow 10:37 run and was as fast as 10:05. Total wrist travel J4 + J5 + J6 is about the same in all arc runs (723–755°): J5 and J6 trade off.
+- More likely cause: at 08:35:49–08:38:40 UTC (10:35–10:38 local) Claude ran a CPU-heavy solver timing script on the same PC, overlapping the 10:37 plot (10:37:04–10:37:39). The app's move sending was slower (median gap 0.24 s vs 0.15 s). The other runs did not overlap heavy jobs. Not proven, but it fits every run.
+- Practical: avoid heavy jobs on the PC while plotting (including Generate in another app window). Wrist travel at this placement does not measurably change the plot time; Generate still picks the least wrist travel, mainly so the result does not depend on the arm's pose.
+
+### Suunto logo with arcs (Claude, 2026-12-03 10:18–10:21, through the app's own window code)
+
+Logo at 3× (337 × 108 mm), 8 lines, line tolerance 0.2 mm, continuous motion, 10% speed, 50% acceleration, self-collision guard on. Track: **121 moves, 54 of them arcs**, 1.72 m drawn + 0.69 m pen-up.
+
+| Run | Time | Pen speed at paper level (median, 10–90%) | Distance from the track (median / 95% / max) | Stops > 0.15 s |
+|---|---|---|---|---|
+| 5 mm above the paper (Z 114.2) | 38.9 s | 66 mm/s, 10–101 | 0.07 / 0.40 / 1.3 mm | none |
+| **On paper (Z 109.2)** | **40.3 s** | 65 mm/s, 7–96 | 0.08 / 0.47 / 1.0 mm | none while drawing |
+
+- Measured from the app's pose feedback (one pose per 65 ms, so short pauses and the worst deviation are approximate). The pen-tip offset was fitted to the track (50 mm below the flange, 10 mm to the side).
+- No errors, no rejected moves; every arc was taken by RobSlave.
+- For comparison, yesterday's logo plot (100% speed, straight pieces, before fixes 1–5) stopped for 0.5–0.7 s after every full stop.
+- **Start-pose problem found:** the track keeps one pen orientation, taken from the arm's live pose. From the live pose this morning (wrist J4 91°, J6 −21°) the far corner of the logo (X 375, Y 70) was **not reachable**; from the circle-test pose (J4 56°, J6 −9°) the whole logo was. The runs above were solved from the circle-test pose; the first joint move (up to 37°) brought the wrist there, with the pen tip at least 139 mm high on the way (checked in the model before sending).
+
+### Move S free curve through RobSlave's variables (Claude, 2026-12-03 14:01–14:02, user asked for the test)
+
+- Spot: flange at X 282.6, Y 240.1, Z 192.1 (where the arm was; pen tip about 33 mm above the paper). 10 mm radius circle toward the base (centre 10 mm in −X), starting and ending at that pose, 50% acceleration. Scripts: `robot_moves.py`, `robot_moves_speed.py` and `robot_movec_here.py` in Claude's scratchpad.
+- Commands, from `userextension.pac` / `robslave.pac`: `ClrSplinePoint` `T0` = [10007, curve no, 0 …, −1]; `SetSplinePoint` [10008, curve no, pose type (0 = P), P index, 0 …, −1], one call per point, appending; `Move S` [1003, 0, path (0 = @0), curve no, 0, 0, 0, completion (1 = NEXT), speed, −1]. The pose is copied when `SetSplinePoint` runs, so `P2` is reused for every point. All were taken with `I0` = 2. 9 points (every 45°, first = last = start).
+- `P100` does not exist (invalid argument); the first try stopped there before anything moved.
+
+| Same circle, same spot | Speed | Time for 62.8 mm | Radial error max / mean | Speed along the curve | Missed the far point by |
+|---|---|---|---|---|---|
+| Move S, 9 points | 10% | 0.95 s | 0.70 / 0.34 mm | 71–83 mm/s | 0.56 mm |
+| Move C, 2 arcs | 10% | 0.96 s | 0.58 / 0.29 mm | 41–93 mm/s (dip at the arc joint) | 0.57 mm |
+| Move S, 9 points | 50% | 0.55 s | 5.39 / 0.54 mm | up to 251 mm/s | 4.75 mm |
+| Move C, 2 arcs | 50% | 0.55 s | 5.07 / 0.54 mm | up to 220 mm/s | 4.87 mm |
+
+- **Move S works and behaves like Move C:** the same time, the same steady inward offset at 10% (servo lag), and the same shrinking at 50% (the pen ran about 5 mm inside a 10 mm radius at 200–250 mm/s). Here Move C at 50% cut 5 mm, against 2.5 mm at the earlier spot (X 326, Y 97): the arm pose matters at speed.
+- Move S has no speed dip at the joint (one curve), Move C dips at the arc joint at 10%.
+- **What Move S could add:** one command per smooth stretch of a line through points, without fitting arcs; curvature-continuous. Corners must still split the curve. **What it does not add:** accuracy at speed; tight curves at high speed shrink either way. Open: maximum points per curve and number of curves (not checked), how evenly it follows a long irregular curve, and whether a curve can start with pass motion from the previous move.
+
+### Move S probes for the plotter (Claude, 2026-12-03 14:09–14:12, user approved)
+
+Same spot and circle as above, 10% speed, 50% acceleration. Script: `robot_moves_probe.py` / `robot_moves_probe3.py` in Claude's scratchpad.
+
+- **Joint (J) spline points work:** `SetSplinePoint` [10008, curve, 2 (J), 2 (`J2`), …] with poses solved by the app's own arm model. 9-point circle: 0.96 s, radial error 0.70 mm max, 0.45 mm mean, as with P points.
+- **At most 200 points per curve.** Point 201 raised controller error **26714 (0x685A) "Free curve pass point overflow"**: RobSlave stopped and the motors went off (the arm was still; it only stores points). The user cleared it on the pendant; the app restarted RobSlave and the motors. Defining points takes **7.5–10.6 ms each** (200 points ≈ 1.5–2 s).
+- **The next curve can be defined while one runs:** curve 2 (51 points) was cleared and defined during curve 1's motion (RobSlave takes commands while a `Move S` issued with NEXT runs), and `Move S` 2 was queued behind it.
+- **Queued Move S curves join without stopping, even with `@0`:** between curve 1 and curve 2 the pen slowed to about 37–40 mm/s (from 75) and passed 0.33 mm from the joint point, then carried on. Radial error over both laps 0.71 mm max, 0.49 mm mean. So a stop at a sharp corner needs the app to wait for the motion to end before sending the next curve; a queued curve rounds the joint a little.
+- **Curve numbers 1, 2 and 3 exist** (`ClrSplinePoint` 3 accepted). Higher numbers were not tried: an invalid one would likely raise a controller error.
+- Controller left with motors ON, RobSlave running, external speed 100%, acceleration 50%, arm at its start.
 
 ### Move C through RobSlave's variables: circle test (Claude, 2026-12-03 09:30, user approved)
 
@@ -196,14 +289,14 @@ Two half arcs per circle as above. "Inward" = how far the measured pen path runs
 - [x] **Acceleration rule:** confirmed, speed² / 100 when only the speed is sent.
 - [x] **Chain with full acceleration:** 4× faster at the same speed (table above).
 - [x] **Move C formats through RobSlave:** 7 formats refused. Arcs need another route.
-- [x] **Move S pose as text:** refused. Closed: no `Move S` through RobSlave.
+- [x] **Move S pose as text:** refused through the b-CAP server. **Move S through RobSlave's variables works** (2026-12-03, see "Move S free curve" below).
 - [x] **Streaming mode probe:** `slvGetMode` answered 0, so slave-mode commands exist in RobSlave.
 - [x] **Higher speeds and speed evenness on the test curve:** measured (table above). Even at 10%, uneven at 25–50%; 1–3 mm corner rounding.
 - [ ] **Real track:** plot the Suunto logo track (fine 0.2 mm segments) with 50% acceleration at 10% and 25% speed, pen lifted, and measure speed and deviation the same way. This shows whether the quick win is good enough for real drawings.
 - [ ] **Pass distance option:** does RobSlave accept a pass option with a distance (DENSO PAC has variants beyond `@P`/`@0`, such as `@E` and numeric values; unverified for the RC7)? A limited blend distance would cap the corner rounding.
 - [ ] **Slave mode (b-CAP streaming):** RC7 b-CAP guide section on `slvChangeMode` / `slvMove`: modes, cycle time, licence. Do not switch modes before reading it: in slave mode the controller expects a new pose every cycle.
-- [ ] **Free-curve option (WINCAPS III):** a 3–4 point test program with `Move S`. Compiles and runs: available. "Option not enabled" or "unsupported": DENSO must enable it.
-- [ ] **Own controller program (WINCAPS III):** can a new PAC program be added next to the existing ones and started over b-CAP? Probably not needed if Move C through RobSlave's variables works. Free variables: `P100` and above (see "RobSlave source").
+- [x] **Free-curve option:** available. `ClrSplinePoint`, `SetSplinePoint` and `Move S` all run through RobSlave's variables.
+- [ ] **Own controller program (WINCAPS III):** can a new PAC program be added next to the existing ones and started over b-CAP? Probably not needed if Move C through RobSlave's variables works. No free `P100+` variables exist (see "RobSlave source").
 - [x] **Controller variables over b-CAP:** reading and writing work (`P2`, `P3`, `T0` written with `c_float` arrays, 2026-12-03).
 - [x] **Move C through RobSlave's variables:** works; even speed, 0.3–0.5 mm inside a 10 mm circle at 75 mm/s.
 - [ ] **Arc accuracy at larger radii and higher speed**, and a line-to-arc pass.
@@ -243,11 +336,14 @@ The app keeps doing what only it can do well: reading drawings, planning, checki
 
 ## Log of tests
 
-- 2026-12-02 13:22–13:24 (user, robot PC): Move S and spline commands refused through RobSlave; Move L chain 18.2 mm/s at 10%.
+- 2026-12-02 13:22–13:24 (user, robot PC): Move S and spline commands refused through the b-CAP server; Move L chain 18.2 mm/s at 10%.
+- 2026-12-03 14:09–14:12 (Claude, user approved): Move S probes: J points work, 200 points per curve (error 26714 at 201, cleared by the user), next curve definable while one runs, queued curves join without a stop, curves 1–3 exist.
+- 2026-12-03 14:01–14:02 (Claude, robot connected, user asked): Move S free curve through RobSlave's variables works; 10 mm circle compared with Move C at 10% and 50% at the same spot. External speed left at 100%, acceleration 50%, motors ON, arm back at its start.
 - 2026-12-02 13:51–13:52 (user, this PC): controller info including `@EXTACCEL`/`@EXTDECEL` = 1.0; Move C with `["P(via)", "@P P(end)"]` refused; Move L chain 18.7 mm/s at 10%.
 - 2026-12-02 13:55 (Claude, probe script, same start and curve): acceleration rule confirmed; `slvGetMode` = 0; Move L chain 3.05 s → 0.77 s with acceleration 1% → 100%; 6 more Move C formats and Move S `"@0 1"` refused. External speed/acceleration restored to 10/1/1 afterwards; robot left at the start with motors ON.
 - 2026-12-02 14:34 (Claude, slave mode step 1, no motion): `slvChangeMode 0x101` refused (`0x80004005`); controller error 30718 "System extension is invalid"; RobSlave stopped and motors off. Step 2 not run.
 - 2026-12-02 14:09 (user, logo plot, 100% / 50% accel, continuous): stopped at line 2/8 by the self-collision guard (link4 / link6, J5 beyond −110°); 0.5–0.7 s pauses after every full stop.
 - 2026-12-03 (Claude, backup and read-only b-CAP): read the RobSlave sources from the backup; read `S0`, `F0`, `I0`–`I2`, `T0`, `T1`, `T6`–`T9`, `P2`–`P5` over b-CAP (all as the source predicts). Robot state: motors OFF, RobSlave stopped (`@STATUS=1`) since the slave-mode error. The Move C circle test was first blocked by Claude's permission check before anything was sent.
 - 2026-12-03 09:29–09:30 (Claude, user approved): started RobSlave and motors ON; the first run stopped before any motion because the arm was 112 mm from the old start. The user chose to run at the current spot. 10 mm Move C circle: works, 73–82 mm/s, 0.3–0.5 mm inside the circle. Afterwards external speed 10% with automatic acceleration; robot at the start of the circle, motors ON, RobSlave running.
+- 2026-12-03 10:12–10:21 (Claude, user approved, `robot_plot.py` driving the app window offscreen): first attempt refused (the user's app held the connection); second: track not reachable from the live pose (nothing sent); then the logo with arcs 5 mm above the paper (38.9 s) and on paper (40.3 s), both complete. Robot left at the logo's end lift, motors ON, RobSlave running.
 - 2026-12-02 14:00–14:01 (Claude, speed script through the app's new acceleration code): pose sampled during the chain at 10/50, 25/50, 25/100 and 50/100 (speed/accel %); results in the evenness table. Restored 10/1/1; robot at the start, motors ON.

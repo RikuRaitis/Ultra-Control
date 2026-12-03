@@ -9,7 +9,7 @@ from PySide6.QtGui import QDesktopServices
 import numpy as np
 from PySide6.QtWidgets import (QMainWindow, QWidget, QHBoxLayout, QVBoxLayout, QGridLayout,
     QGroupBox, QLabel, QLineEdit, QSpinBox, QDoubleSpinBox, QPushButton, QCheckBox,
-    QComboBox, QScrollArea, QSlider, QToolButton, QTabWidget, QTableWidget,
+    QComboBox, QScrollArea, QSlider, QSplitter, QToolButton, QTabWidget, QTableWidget,
     QTableWidgetItem, QHeaderView, QAbstractItemView)
 from .. import config
 from ..logging_setup import LOG_FILE
@@ -63,13 +63,14 @@ class UltraWindow(QMainWindow):
     connect_requested = Signal(str, int, int); disconnect_requested = Signal(); rate_requested = Signal(int)
     robs_slave_requested = Signal(bool); motor_requested = Signal(bool)
     # Continuous motion: first move of a chain; also every arc move (last value: via joints or None).
-    blend_move_requested = Signal(object, float, str, bool, object)
+    blend_move_requested = Signal(object, float, str, bool, object, object)  # ..., via, speed share
     # Continuous motion: following moves (target, previous target, speed, path, blend, via).
-    queue_move_requested = Signal(object, object, float, str, bool, object)
+    queue_move_requested = Signal(object, object, float, str, bool, object, object)
     move_requested = Signal(object, float, str); halt_requested = Signal(); shutdown_requested = Signal()
     collision_guard_requested = Signal(bool)
     acceleration_requested = Signal(object)  # Percent, or None for automatic.
     prechecked_requested = Signal(object)    # Targets whose path was checked in advance.
+    spline_prepare_requested = Signal(object)  # Free curve points to define ahead of their move.
 
     def __init__(self, client, mock=False):
         super().__init__(); self.client = client; self.mock = mock
@@ -91,12 +92,19 @@ class UltraWindow(QMainWindow):
 
     def _build(self):
         root = QWidget(); layout = QHBoxLayout(root); layout.setContentsMargins(8, 8, 8, 8); self.setCentralWidget(root)
-        self.robot_view = RobotView(); layout.addWidget(self.robot_view, 3)
+        # Movable divider between the 3D view and the right-hand panel (saved as MAIN_SPLITTER_SIZES).
+        self.splitter = QSplitter(Qt.Horizontal); self.splitter.setChildrenCollapsible(False)
+        self.splitter.setHandleWidth(6); layout.addWidget(self.splitter)
+        self.robot_view = RobotView(); self.splitter.addWidget(self.robot_view)
         try:
             self._collision_checker = SelfCollisionChecker(self.robot_view.model)
         except Exception as exc:
             self._collision_setup_error = str(exc)
-        scroll = QScrollArea(); scroll.setWidgetResizable(True); panel = QWidget(); self.right = QVBoxLayout(panel); scroll.setWidget(panel); scroll.setMinimumWidth(440); layout.addWidget(scroll, 2)
+        scroll = QScrollArea(); scroll.setWidgetResizable(True); panel = QWidget(); self.right = QVBoxLayout(panel); scroll.setWidget(panel); scroll.setMinimumWidth(440); self.splitter.addWidget(scroll)
+        self.splitter.setStretchFactor(0, 3); self.splitter.setStretchFactor(1, 2)
+        sizes = getattr(config, "MAIN_SPLITTER_SIZES", None)
+        if isinstance(sizes, list) and len(sizes) == 2 and all(isinstance(v, int) and v > 0 for v in sizes):
+            self.splitter.setSizes(sizes)
         self._connection_box()
         self.tabs = QTabWidget(); self.right.addWidget(self.tabs)
         self._tool_box(); self._motion_box(); self._joint_box(); self._points_box(); self._view_settings()
@@ -489,9 +497,16 @@ class UltraWindow(QMainWindow):
         self._send_sequence_move()
 
     def start_moves(self, kind, names, joints, paths, status_label, on_move=None, blends=None,
-                    prechecked=False, trust_motion_complete=False, vias=None):
+                    prechecked=False, trust_motion_complete=False, vias=None, speed=None,
+                    acceleration=None, shares=None):
         """Run joint targets in order, each with its own path type (used by the plotter).
-        Path "arc" moves need vias[i]: the joint position the arc passes through.
+        Path "arc" moves need vias[i]: the joint position the arc passes through. Path
+        "spline" moves (Move S) need vias[i]: the joint points of the free curve, from
+        the previous target to this one; the next curve is defined while a move runs.
+
+        speed (%) and acceleration (%, 0 = automatic) replace the Speed limit and
+        Acceleration settings for this run only. shares[i] (%, linear and arc moves)
+        slows move i to speed x share / 100 (None = full speed).
 
         Uses the same engine as point runs: every move waits until the robot has
         settled on its target, and Stop, a rejected move or lost feedback ends the run.
@@ -518,11 +533,16 @@ class UltraWindow(QMainWindow):
                          "moved": False, "noun": "", "status": status_label, "on_move": on_move,
                          "blends": list(blends) if blends and any(blends) else None,
                          "trust_comp": trust_motion_complete, "prechecked": prechecked,
-                         "vias": list(vias) if vias else [None] * len(joints)}
+                         "vias": list(vias) if vias else [None] * len(joints),
+                         "speed": float(speed) if speed is not None else self.speed.value(),
+                         "shares": list(shares) if shares and any(v is not None for v in shares) else None,
+                         "restore_acceleration": acceleration is not None}
+        if acceleration is not None:
+            self.acceleration_requested.emit(float(acceleration) if acceleration else None)
         if prechecked:
             self.prechecked_requested.emit([tuple(j) for j in joints[1:]])
         continuous = ", continuous" if self.sequence["blends"] else ""
-        self.message(f"{kind}: {len(joints)} moves ({self.speed.value():g}%{continuous})")
+        self.message(f"{kind}: {len(joints)} moves ({self.sequence['speed']:g}%{continuous})")
         self._send_sequence_move()
         return True
 
@@ -538,7 +558,9 @@ class UltraWindow(QMainWindow):
         self._show_joint_target(joints)
         # Already at this point (duplicate point, Go to the current point, one-point
         # cycle): the controller would reject a zero-length move, so count it as reached.
-        if self.snapshot and max(abs(a - b) for a, b in zip(self.snapshot.joints[:6], joints)) < 0.01:
+        # A closed free curve ends where it starts but is not a zero-length move.
+        closed_curve = (seq.get("paths") or [None] * (seq["index"] + 1))[seq["index"]] == "spline"
+        if not closed_curve and self.snapshot and                 max(abs(a - b) for a, b in zip(self.snapshot.joints[:6], joints)) < 0.01:
             self._advance_sequence()
             return
         if not self._can_run:
@@ -556,16 +578,38 @@ class UltraWindow(QMainWindow):
         self.move_pending = True; self._update_controls()
         path = seq["paths"][seq["index"]] if "paths" in seq else self.path_type.currentData()
         blend = self._blends_after(seq, seq["index"])
-        if blend or path == "arc":
-            self.blend_move_requested.emit(tuple(joints), self.speed.value(), path, blend,
-                                           self._via(seq, seq["index"]))
+        share = self._share(seq, seq["index"])
+        speed = seq.get("speed", self.speed.value())
+        if blend or path in ("arc", "spline") or share is not None:
+            self.blend_move_requested.emit(tuple(joints), speed, path, blend,
+                                           self._via(seq, seq["index"]), share)
         else:
-            self.move_requested.emit(tuple(joints), self.speed.value(), path)
+            self.move_requested.emit(tuple(joints), speed, path)
+        self._prepare_next_spline(seq, seq["index"])
+
+    def _prepare_next_spline(self, seq, sent):
+        """After move `sent` went out, define the next free curve while the arm runs, so
+        it is ready when its move is sent. One curve ahead at most: the controller keeps
+        three curves, and one may still be running while the next waits behind it."""
+        paths = seq.get("paths") or ()
+        following = next((i for i in range(sent + 1, len(paths)) if paths[i] == "spline"), None)
+        if following is not None and following > seq.get("prepared", -1):
+            seq["prepared"] = following
+            self.spline_prepare_requested.emit(self._via(seq, following))
 
     @staticmethod
     def _via(seq, index):
         via = seq.get("vias", [None] * (index + 1))[index]
-        return tuple(via) if via is not None else None
+        if via is None:
+            return None
+        if (seq.get("paths") or [None] * (index + 1))[index] == "spline":
+            return [tuple(point) for point in via]
+        return tuple(via)
+
+    @staticmethod
+    def _share(seq, index):
+        shares = seq.get("shares")
+        return shares[index] if shares else None
 
     @staticmethod
     def _blends_after(seq, index):
@@ -588,8 +632,10 @@ class UltraWindow(QMainWindow):
         seq["queue"] = "sending"
         self.move_pending = True; self._update_controls()
         self.queue_move_requested.emit(tuple(seq["joints"][following]), tuple(seq["joints"][sent]),
-                                       self.speed.value(), seq["paths"][following],
-                                       self._blends_after(seq, following), self._via(seq, following))
+                                       seq.get("speed", self.speed.value()), seq["paths"][following],
+                                       self._blends_after(seq, following), self._via(seq, following),
+                                       self._share(seq, following))
+        self._prepare_next_spline(seq, following)
 
     def _track_chain(self, joints):
         """Follow the robot through queued moves: it has started the next move once it
@@ -666,6 +712,8 @@ class UltraWindow(QMainWindow):
                 self.rate_requested.emit(self.rate.value())
             if seq.get("prechecked"):
                 self.prechecked_requested.emit(None)
+            if seq.get("restore_acceleration"):
+                self._acceleration_changed(self.acceleration.value())
             text = f"{seq['kind']} {reason}"
             seq.get("status", self.sequence_status).setText(text)
             self.message(text, logging.WARNING if warning else logging.INFO)
@@ -889,6 +937,7 @@ class UltraWindow(QMainWindow):
         self.collision_guard_requested.connect(self.worker.set_collision_guard)
         self.acceleration_requested.connect(self.worker.set_acceleration)
         self.prechecked_requested.connect(self.worker.set_prechecked)
+        self.spline_prepare_requested.connect(self.worker.prepare_spline)
         self.acceleration.valueChanged.connect(self._acceleration_changed)
         self._acceleration_changed(self.acceleration.value())
         self.move_requested.connect(self.worker.prepare_move, Qt.DirectConnection)
@@ -1128,6 +1177,7 @@ class UltraWindow(QMainWindow):
             CARTESIAN_TARGET_AT_TOOL=self.cartesian_at_tool.isChecked(),
             TOOL_OFFSET_MM=self.tool_offset_mm(),
             PATH_TYPE=self.path_type.currentData(),
+            MAIN_SPLITTER_SIZES=[int(v) for v in self.splitter.sizes()],
             POINTS=[{"name": name, "x": x, "y": y, "z": z} for name, (x, y, z) in self.points()],
             **self.plotter.settings(),
             **self.test_tab.settings(),

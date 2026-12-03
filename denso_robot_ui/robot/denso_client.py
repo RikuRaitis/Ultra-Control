@@ -27,6 +27,8 @@ class DensoRobotClient:
         self._run_speed = None    # External speed verified for the current run.
         self._skips = 0
         self._last_skip = 0.0
+        self._splines = {}  # Defined free curves: points key -> curve number.
+        self._spline_turn = 0
         # External acceleration/deceleration in % for moves; None = automatic
         # (speed² / 100, what the controller sets when only the speed is sent).
         self.acceleration = None
@@ -102,6 +104,7 @@ class DensoRobotClient:
             self._variables.clear()
             self._motion_active = self._motion_uncertain = self._continuous = False
             self._run_speed = None
+            self._splines.clear()
             self._explicit_accel = True  # Unknown after reconnect: Auto resets it once.
             LOG.info("Disconnected; socket closed")
         if errors:
@@ -307,7 +310,7 @@ class DensoRobotClient:
         return status(True, "Motors ON; RobSlave running. Ready for a joint move.")
 
     PATH_COMP = {"joint": 1, "linear": 2}
-    PATHS = ("joint", "linear", "arc")
+    PATHS = ("joint", "linear", "arc", "spline")
     # Arc moves (Move C) bypass Robot_Move, whose RC7 b-CAP translation refuses comp 3.
     # RobSlave 1.300 (robslave.pac in the controller backup, 2026-12-03) polls T0 for a
     # command: X = command, Y = pose type, Z/Oz = path, Ox/Ax = pose variable indexes,
@@ -315,7 +318,16 @@ class DensoRobotClient:
     # T0's X after taking the command and sets I0 (2 done, -1 error). The b-CAP server
     # writes its own moves the same way, so a command is only written while T0 is free.
     # Verified on the robot 2026-12-03 (P poses; Plotter uses J poses, same layout).
-    RBS_MOVE_C = 1002
+    RBS_MOVE_L, RBS_MOVE_C, RBS_MOVE_S = 1001, 1002, 1003
+    # Free curves (Move S, measured 2026-12-03): ClrSplinePoint 10007 [curve], SetSplinePoint
+    # 10008 [curve, pose type, variable] appends one point (copied when it runs), Move S 1003
+    # [-, path, curve, ..., completion, speed]. At most 200 points per curve (point 201 raises
+    # controller error 26714, which stops RobSlave). Points can be defined while another curve
+    # runs. Curves 1-3 rotate, so a curve is never redefined while it may still be moving.
+    RBS_CLR_SPLINE, RBS_SET_SPLINE = 10007, 10008
+    RBS_SPLINE_POINT = 4  # J4: RobSlave's reserved parameter variable, unused by arcs.
+    SPLINE_CURVES = (1, 2, 3)
+    MAX_SPLINE_POINTS = 200
     RBS_POSE_J = 2
     RBS_VIA, RBS_END = 2, 3  # J2 / J3: RobSlave's reserved parameter variables.
     RBS_PATH = {True: -1, False: 0}  # Blend: @P (pass motion); otherwise @0.
@@ -413,18 +425,116 @@ class DensoRobotClient:
         """Clear an arc command RobSlave has not taken yet. If RobSlave takes it at the same
         moment, it runs as a normal move and the following MotionSkip stops it."""
         command = self._client.variable_getvalue(self._rbs_variable("T0"))
-        if command[0] == self.RBS_MOVE_C:
+        if command[0] in (self.RBS_MOVE_L, self.RBS_MOVE_C, self.RBS_MOVE_S,
+                          self.RBS_CLR_SPLINE, self.RBS_SET_SPLINE):
             self._rbs_put("T0", [0] * 9 + [-1])
-            LOG.info("Withdrew an arc move RobSlave had not taken yet")
+            LOG.info("Withdrew a command RobSlave had not taken yet")
 
-    def _send_arc(self, via, targets, blend, cancelled=None):
-        """Move C to joint `targets` through joint `via`, written into RobSlave's variables.
+    @staticmethod
+    def _spline_key(points):
+        return tuple(round(float(v), 4) for point in points for v in point[:6])
+
+    def _rbs_run(self, command, cancelled):
+        """One RobSlave command that does not move the arm: wait while RobSlave is busy,
+        write it, wait until it is taken and done. A command not taken in QUEUE_WAIT_S
+        means RobSlave stopped (for example on a controller error)."""
+        deadline = time.monotonic() + self.QUEUE_WAIT_S
+        while self._rbs_command_pending():
+            if cancelled() or self._stop_requested:
+                raise MotionRejected("Stopped while defining a free curve")
+            if time.monotonic() >= deadline:
+                raise MotionUncertain("RobSlave stayed busy; free curve not defined. Check the controller")
+            time.sleep(self.BUSY_RETRY_S)
+        self._rbs_put("T0", command)
+        deadline = time.monotonic() + self.QUEUE_WAIT_S
+        while self._rbs_command_pending():
+            if time.monotonic() >= deadline:
+                self._withdraw_arc()
+                raise MotionUncertain("RobSlave stopped taking commands (controller error?); check the pendant")
+            time.sleep(0.001)
+        state = self._client.variable_getvalue(self._rbs_variable("I0"))
+        for _ in range(20):  # RobSlave clears T0 just before it sets I0.
+            if state != 1:
+                break
+            time.sleep(0.002)
+            state = self._client.variable_getvalue(self._rbs_variable("I0"))
+        if state == -1:
+            raise MotionRejected(f"RobSlave refused free curve command {int(command[0])}")
+
+    def prepare_spline(self, points, cancelled=lambda: False):
+        """Define a free curve through joint `points` (the first is where it starts) and
+        return its curve number. Already defined: returned at once. Safe while another
+        curve runs (the Plotter defines the next curve during the current one)."""
+        points = [[float(v) for v in point[:6]] for point in points]
+        key = self._spline_key(points)
+        if key in self._splines:
+            return self._splines[key]
+        self._require_connection()
+        if self._motion_uncertain or self._stop_requested:
+            raise MotionRejected("Stop requested or a move outcome is uncertain; free curve not defined")
+        if not 2 <= len(points) <= self.MAX_SPLINE_POINTS:
+            raise MotionRejected(f"A free curve needs 2–{self.MAX_SPLINE_POINTS} points, not {len(points)}")
+        curve = self.SPLINE_CURVES[self._spline_turn % len(self.SPLINE_CURVES)]
+        self._spline_turn += 1
+        self._splines = {k: c for k, c in self._splines.items() if c != curve}
+        started = time.monotonic()
+        try:
+            self._rbs_run([self.RBS_CLR_SPLINE, curve] + [0] * 7 + [-1], cancelled)
+            for point in points:
+                self._rbs_put(f"J{self.RBS_SPLINE_POINT}", point)
+                self._rbs_run([self.RBS_SET_SPLINE, curve, self.RBS_POSE_J, self.RBS_SPLINE_POINT]
+                              + [0] * 5 + [-1], cancelled)
+        except MotionUncertain:
+            self._motion_uncertain = True
+            raise
+        except MotionRejected:
+            raise
+        except Exception as exc:
+            self._motion_uncertain = True
+            raise MotionUncertain("Defining a free curve failed; check the controller") from exc
+        self._splines[key] = curve
+        LOG.info("Free curve %d defined: %d points in %.2f s", curve, len(points), time.monotonic() - started)
+        return curve
+
+    def _check_spline(self, points, start, speed, targets):
+        """Joint points of a free curve: the first at `start` (within 0.5°), the last at
+        `targets`, every point within the joint limits and apart from the one before."""
+        if not isinstance(points, (list, tuple)) or not 2 <= len(points) <= self.MAX_SPLINE_POINTS:
+            raise MotionRejected(f"A free curve needs 2–{self.MAX_SPLINE_POINTS} points; no move sent")
+        first = [float(v) for v in points[0][:6]]
+        if max(abs(a - b) for a, b in zip(first, start[:6])) > 0.5:
+            raise MotionRejected("A free curve must start where the arm is; no move sent")
+        previous = first
+        for point in points[1:]:
+            previous = validate_move(point, previous, speed)
+        if max(abs(a - float(b)) for a, b in zip(previous, targets[:6])) > 0.01:
+            raise MotionRejected("A free curve must end at the move's target; no move sent")
+        return points
+
+    @staticmethod
+    def _check_share(share):
+        """Internal speed (%) for one move, within the external speed; None = unchanged."""
+        if share is None:
+            return 0  # RobSlave: 0 keeps the current internal speed.
+        if not isinstance(share, (int, float)) or not 1.0 <= share <= 100.0:
+            raise MotionRejected(f"Invalid move speed share {share!r}; no move sent")
+        return float(share)
+
+    def _send_arc(self, via, targets, blend, cancelled=None, share=None, curve=None):
+        """Move C to joint `targets` through joint `via` (or, with `via` None, Move L to
+        `targets`), written into RobSlave's variables.
+
+        With `curve`, a Move S along that defined free curve (ending at `targets`).
+
+        `share` sets RobSlave's internal SPEED for this move only (RobSlave restores the
+        previous one after it): the move runs at external speed x share / 100.
 
         Like a queued Robot_Move, it waits while RobSlave is busy (T0 still holds a
         command), then until RobSlave has taken this one, so status polls never meet a
         pending command. Without `cancelled` (first move of a run) a busy RobSlave
         rejects the move. Stop or QUEUE_WAIT_S withdraws a command not yet taken."""
         cancelled = cancelled or (lambda: False)
+        speed = self._check_share(share)
         deadline = time.monotonic() + self.QUEUE_WAIT_S
         try:
             while self._rbs_command_pending():
@@ -443,19 +553,31 @@ class DensoRobotClient:
         self._motion_active = True  # Set before writing: a failed write is ambiguous.
         self._motion_started = time.monotonic()
         path = self.RBS_PATH[bool(blend)]
-        LOG.info("Sending RC7 arc move (RobSlave Move C, path %d): via J(%s) to J(%s)", path,
-                 ",".join(f"{v:.4f}" for v in via), ",".join(f"{v:.4f}" for v in targets))
+        end = ",".join(f"{v:.4f}" for v in targets)
         try:
-            self._rbs_put(f"J{self.RBS_VIA}", via[:6])
-            self._rbs_put(f"J{self.RBS_END}", targets[:6])
-            self._rbs_put("T0", [self.RBS_MOVE_C, self.RBS_POSE_J, 0, self.RBS_VIA, 0, path,
-                                 self.RBS_END, 1, 0, -1])
+            if curve is not None:
+                LOG.info("Sending RC7 free curve move (RobSlave Move S, path %d, curve %d, speed share %g) "
+                         "to J(%s)", path, curve, speed, end)
+                self._rbs_put("T0", [self.RBS_MOVE_S, 0, path, curve, 0, 0, 0, 1, speed, -1])
+            elif via is None:
+                LOG.info("Sending RC7 linear move (RobSlave Move L, path %d, speed share %g): J(%s)",
+                         path, speed, end)
+                self._rbs_put(f"J{self.RBS_END}", targets[:6])
+                self._rbs_put("T0", [self.RBS_MOVE_L, self.RBS_POSE_J, path, self.RBS_END, 0, 0,
+                                     0, 1, speed, -1])
+            else:
+                LOG.info("Sending RC7 arc move (RobSlave Move C, path %d, speed share %g): via J(%s) to J(%s)",
+                         path, speed, ",".join(f"{v:.4f}" for v in via), end)
+                self._rbs_put(f"J{self.RBS_VIA}", via[:6])
+                self._rbs_put(f"J{self.RBS_END}", targets[:6])
+                self._rbs_put("T0", [self.RBS_MOVE_C, self.RBS_POSE_J, 0, self.RBS_VIA, 0, path,
+                                     self.RBS_END, 1, speed, -1])
             while self._rbs_command_pending():
                 if cancelled() or self._stop_requested or time.monotonic() >= deadline:
                     self._withdraw_arc()
                     if self._rbs_command_pending():
                         continue  # Taken meanwhile: it runs and the run's stop handles it.
-                    raise MotionRejected("Arc move withdrawn before RobSlave took it; no move sent")
+                    raise MotionRejected("Move withdrawn before RobSlave took it; no move sent")
                 time.sleep(self.BUSY_RETRY_S)
             state = self._client.variable_getvalue(self._rbs_variable("I0"))
             for _ in range(20):  # RobSlave clears T0 just before it sets I0.
@@ -469,13 +591,14 @@ class DensoRobotClient:
             raise
         except Exception as exc:
             self._motion_uncertain = True
-            raise MotionUncertain("Arc move write failed; outcome unknown. Do not retry; "
+            raise MotionUncertain("RobSlave move write failed; outcome unknown. Do not retry; "
                                   "use Stop/physical controls.") from exc
         if state == -1:
             self._motion_uncertain = True
-            raise MotionUncertain("RobSlave refused the arc move (I0 = -1); use Stop/physical controls")
+            raise MotionUncertain("RobSlave refused the move (I0 = -1); use Stop/physical controls")
 
-    def queue_move(self, targets, start, speed, path="joint", blend=False, cancelled=lambda: False, via=None):
+    def queue_move(self, targets, start, speed, path="joint", blend=False, cancelled=lambda: False, via=None,
+                   share=None):
         """Send a move while the previous one may still be running (continuous motion).
 
         `start` is the previous move's target, where this move begins. The external
@@ -489,13 +612,16 @@ class DensoRobotClient:
         raises MotionUncertain and stops the robot. That keeps a queued send to one
         controller request, fast enough for ~0.1 s segments.
 
-        path "arc" is a Move C from `start` through joint position `via` (see _send_arc).
+        path "arc" is a Move C from `start` through joint position `via` (see _send_arc);
+        path "spline" a Move S through the joint points in `via` (see prepare_spline).
+        `share` (%, linear and arc only) slows this move to external speed x share / 100;
+        a linear move with a share goes through RobSlave's Move L.
         """
-        via = self._check_path(path, via, start, speed)
+        via = self._check_path(path, via, start, speed, share, targets)
         self._require_connection()
         if self._motion_uncertain or self._stop_requested:
             raise MotionRejected("Stop requested or a move outcome is uncertain; no move sent")
-        targets = validate_move(targets, start, speed)
+        targets = validate_move(targets, start, speed, allow_same=path == "spline")
         if self._motion_active and self._run_speed is not None:
             actual_speed = self._run_speed
         else:
@@ -506,51 +632,73 @@ class DensoRobotClient:
         if not isinstance(actual_speed, (int, float)) or abs(actual_speed - speed) > 1e-3:
             raise MotionRejected(f"External speed changed during the run ({actual_speed!r}); no move sent")
         self._run_speed = actual_speed
-        if self._motion_active:
+        if path == "spline":
+            stop = lambda: cancelled() or self._stop_requested  # noqa: E731
+            curve = self.prepare_spline(via, cancelled=stop)
+            if self._motion_active:
+                self._continuous = True
+                self._send_arc(None, targets, blend, cancelled=stop, share=share, curve=curve)
+            else:
+                self._send_arc(None, targets, blend, share=share, curve=curve)
+        elif self._motion_active:
             self._continuous = True
             stop = lambda: cancelled() or self._stop_requested  # noqa: E731
-            if path == "arc":
-                self._send_arc(via, targets, blend, cancelled=stop)
+            if path == "arc" or share is not None:
+                self._send_arc(via, targets, blend, cancelled=stop, share=share)
             else:
                 self._send_move(self.PATH_COMP[path], path, self._pose_text(targets, blend), actual_speed,
                                 cancelled=stop)
-        elif path == "arc":
-            self._send_arc(via, targets, blend)
+        elif path == "arc" or share is not None:
+            self._send_arc(via, targets, blend, share=share)
         else:
             self._send_move(self.PATH_COMP[path], path, self._pose_text(targets, blend), actual_speed)
         return f"{path.capitalize()} move queued"
 
-    def _check_path(self, path, via, start, speed):
+    def _check_path(self, path, via, start, speed, share=None, targets=None):
         if path not in self.PATHS:
             raise MotionRejected(f"Unknown path type {path!r}")
+        if share is not None and path == "joint":
+            raise MotionRejected("A move speed share is for linear and arc moves only; no move sent")
+        self._check_share(share)
+        if path == "spline":
+            return self._check_spline(via, start, speed, targets)
         if path != "arc":
             return None
         if via is None:
             raise MotionRejected("Arc move without a via point; no move sent")
         return validate_move(via, start, speed)
 
-    def move_joints(self, targets, speed, path="joint", blend=False, via=None):
+    def move_joints(self, targets, speed, path="joint", blend=False, via=None, share=None):
         if path not in self.PATHS:
             raise MotionRejected(f"Unknown path type {path!r}")
-        if path == "arc" and via is None:
-            raise MotionRejected("Arc move without a via point; no move sent")
+        if path in ("arc", "spline") and via is None:
+            raise MotionRejected(f"{path.capitalize()} move without its points; no move sent")
+        if share is not None and path == "joint":
+            raise MotionRejected("A move speed share is for linear and arc moves only; no move sent")
+        self._check_share(share)
         self._require_connection()
         if self._motion_active or self._motion_uncertain:
             raise MotionRejected("A move is already active or its outcome is uncertain")
         # Validate fresh actual positions, not the GUI's potentially old sample.
-        targets = validate_move(targets, self.get_joint_positions(), speed)
+        targets = validate_move(targets, self.get_joint_positions(), speed, allow_same=path == "spline")
         status = self.motion_status()
         if not status.ready:
             raise MotionRejected(status.reason)
         actual_speed = self._set_run_speed(speed)
         # Recheck after prerequisite reads/speed update.
         current = self.get_joint_positions()
-        targets = validate_move(targets, current, speed)
+        targets = validate_move(targets, current, speed, allow_same=path == "spline")
         self._stop_requested = self._continuous = False
         self._skips = 0
         self._run_speed = actual_speed
         if path == "arc":
-            self._send_arc(validate_move(via, current, speed), targets, blend)
+            self._send_arc(validate_move(via, current, speed), targets, blend, share=share)
+        elif path == "spline":
+            self._check_spline(via, current, speed, targets)
+            curve = self.prepare_spline(via)
+            self._send_arc(None, targets, blend, share=share, curve=curve)
+        elif share is not None:
+            self._send_arc(None, targets, blend, share=share)
         else:
             self._send_move(self.PATH_COMP[path], path, self._pose_text(targets, blend), actual_speed)
         return f"{path.capitalize()} move accepted; waiting for controller MotionComp"

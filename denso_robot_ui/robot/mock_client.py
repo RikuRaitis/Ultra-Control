@@ -14,6 +14,8 @@ class MockRobotClient:
         self._target = None
         self._queue = []  # Continuous moves waiting behind the current one.
         self.passes = []  # Pass (blend) flag of every move sent.
+        self.shares = []  # Speed share (%) of every move sent; None = full external speed.
+        self.prepared = []  # Point counts of free curves defined ahead (prepare_spline).
         self._speed = 1.0
         self._motors_on = False
         self._robs_slave_running = False
@@ -88,13 +90,14 @@ class MockRobotClient:
             self._target = None
         return f"MOCK: motors {'ON' if enabled else 'OFF'} confirmed"
 
-    def queue_move(self, targets, start, speed, path="joint", blend=False, cancelled=None, via=None):
-        self._check_path(path, via)
+    def queue_move(self, targets, start, speed, path="joint", blend=False, cancelled=None, via=None,
+                   share=None):
+        self._check_path(path, via, share)
         if not self._connected or not self._motors_on or not self._robs_slave_running:
             raise MotionRejected("Robot is not ready for motion")
         if speed != self._speed:
             raise MotionRejected("External speed changed during the run")
-        targets = validate_move(targets, start, speed)
+        targets = validate_move(targets, start, speed, allow_same=path == "spline")
         self.get_joint_positions()
         if self._target is None:
             self._target = targets
@@ -102,26 +105,39 @@ class MockRobotClient:
             self._queue.append(targets)
         self.last_path = path
         self.passes.append(blend)
+        self.shares.append(share)
         LOG.info("MOCK queued %s move: targets=%s", path, targets)
         return f"MOCK {path} move queued"
 
     @staticmethod
-    def _check_path(path, via):
-        if path not in ("joint", "linear", "arc"):
+    def _check_path(path, via, share=None):
+        if path not in ("joint", "linear", "arc", "spline"):
             raise MotionRejected(f"Unknown path type {path!r}")
-        if path == "arc" and via is None:
-            raise MotionRejected("Arc move without a via point")
+        if path in ("arc", "spline") and via is None:
+            raise MotionRejected(f"{path.capitalize()} move without its points")
+        if path == "spline" and not 2 <= len(via) <= 200:
+            raise MotionRejected("A free curve needs 2–200 points")
+        if share is not None and (path == "joint" or not 1.0 <= share <= 100.0):
+            raise MotionRejected(f"Invalid move speed share {share!r}")
 
-    def move_joints(self, targets, speed, path="joint", blend=False, via=None):
-        self._check_path(path, via)
+    def prepare_spline(self, points, cancelled=None):
+        if not self._connected:
+            raise MotionRejected("Robot is not connected")
+        self._check_path("spline", list(points))
+        self.prepared.append(len(points))
+        return 1
+
+    def move_joints(self, targets, speed, path="joint", blend=False, via=None, share=None):
+        self._check_path(path, via, share)
         if not self._connected or not self.motion_status().ready:
             raise MotionRejected("Robot is not ready for motion")
         if self._target is not None:
             raise MotionRejected("Mock move already in progress")
-        self._target = validate_move(targets, self.get_joint_positions(), speed)
+        self._target = validate_move(targets, self.get_joint_positions(), speed, allow_same=path == "spline")
         self._speed = speed
         self.last_path = path
         self.passes.append(blend)
+        self.shares.append(share)
         # The simulation always steps joints; it does not draw a straight line.
         LOG.info("MOCK %s move: targets=%s speed=%s%%", path, targets, speed)
         return f"MOCK {path} move accepted (simulation only)"

@@ -54,7 +54,10 @@ class SettingsTests(unittest.TestCase):
                     window.show_points.setChecked(False)
                     window.plotter.load_file(str(drawing))
                     window.plotter.travel_lift.setValue(7)
-                    window.plotter.arcs.setChecked(False)
+                    window.plotter.curves.setCurrentIndex(window.plotter.curves.findData("arc"))
+                    window.plotter.draw_speed.setValue(35)
+                    window.plotter.travel_speed.setValue(90)
+                    window.plotter.plot_acceleration.setValue(40)
                     window.plotter.place_spins["rz"].setValue(30)
                     window.cartesian_at_tool.setChecked(False)
                     window.path_type.setCurrentIndex(window.path_type.findData("linear"))
@@ -81,7 +84,10 @@ class SettingsTests(unittest.TestCase):
                 self.assertFalse(saved["SHOW_TOOL_AXES"])
                 self.assertFalse(saved["SHOW_POINTS"])
                 self.assertEqual(saved["PLOTTER_TRAVEL_LIFT_MM"], 7)
-                self.assertFalse(saved["PLOTTER_ARCS"])
+                self.assertEqual(saved["PLOTTER_CURVES"], "arc")
+                self.assertEqual(saved["PLOTTER_DRAW_SPEED_PERCENT"], 35)
+                self.assertEqual(saved["PLOTTER_TRAVEL_SPEED_PERCENT"], 90)
+                self.assertEqual(saved["PLOTTER_ACCELERATION_PERCENT"], 40)
                 self.assertEqual(saved["PLOTTER_PLACEMENT"]["rz"], 30)
                 self.assertEqual(saved["PLOTTER_DRAWING"]["name"], "square.svg")
                 self.assertEqual(saved["PLOTTER_FILE"], str(drawing))
@@ -126,7 +132,10 @@ assert not restored.show_tcp_axes.isChecked()
 assert not restored.show_tool_axes.isChecked()
 assert not restored.show_points.isChecked()
 assert restored.plotter.travel_lift.value() == 7
-assert not restored.plotter.arcs.isChecked()
+assert restored.plotter.curve_mode() == "arc"
+assert restored.plotter.draw_speed.value() == 35
+assert restored.plotter.travel_speed.value() == 90
+assert restored.plotter.plot_acceleration.value() == 40
 assert restored.plotter.place_spins["rz"].value() == 30
 assert restored.plotter.drawing is not None and len(restored.plotter.drawing.strokes) == 1
 assert restored.plotter.file_label.text().startswith("square.svg: 1 lines, 20.0 × 10.0 mm"), restored.plotter.file_label.text()

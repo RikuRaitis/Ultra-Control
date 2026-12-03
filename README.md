@@ -86,44 +86,96 @@ preferences and are not restored.
   libraries; DXF may be ASCII or binary). Lines, curves, arcs and DXF blocks are read; text,
   fills, images, hatches, dimensions and hidden DXF layers are skipped and listed. The
   drawing itself is stored in `settings.json` (`PLOTTER_DRAWING`, up to 5 MB), so it comes
-  back at startup even if the file is moved. Place the drawing centre (X/Y/Z), rotate it
-  (RX/RY/RZ) and scale it numerically, or in the 3D view with **Shift + drag** (move),
-  **Shift + right-drag** (rotate in the drawing plane) and **Shift + wheel** (scale).
-  *Set Z zero from pen tip* sets the drawing plane Z from the tool head (live robot when
-  connected, otherwise the target). The pen tip is the tool head from Tool settings, and
-  *Pen axis* is the tool axis that points into the paper. *Lift at start / stop* and
-  *Lift between lines* set the pen-up heights.
-  - *Generate track* simplifies curves to within 0.1 mm, orders the lines to shorten pen-up
-    travel and adds the lifts. It then solves every waypoint (2 mm apart when drawing,
-    10 mm when the pen is up) in the background, starting from the current pose. The tool
-    keeps one fixed orientation for the whole drawing, so the pen tip stays within 0.02 mm
-    of each waypoint and on the straight line during linear moves (checked; 0.3 mm limit).
-    Unreachable waypoints, joint limits, arm configuration jumps and pen drift are shown in
-    red; checking stops after 20 problems.
-  - *Simulate* plays a reachable track on the target preview at the set speed.
-  - *Move to start position* makes a joint move to the start lift above the first line.
+  back at startup even if the file is moved. The tab has these sections:
+  - **Placement**: the drawing centre X/Y, its *Rotation* on the paper and *Scale*, or in
+    the 3D view **Shift + drag** (move), **Shift + right-drag** (rotate) and **Shift +
+    wheel** (scale). Lower the pen onto the paper and press *Set Z zero from pen tip*: it
+    sets the paper height from the tool head (live robot when connected, otherwise the
+    target) and the pen axis to the tool axis that points into the paper. The pen tip is
+    the tool head from Tool settings.
+  - **Pen**: *Lift between lines* and *Lift at start / end* set the pen-up heights.
+  - **Plot**: *Drawing speed* is the top speed with the pen on the paper (lines, arcs and
+    the pen-down move); curves and corners may be slower. *Travel speed* is for pen-up
+    moves between lines and to the start and end. *Acceleration* (0 = Auto) applies only
+    while plotting; the main window's Speed limit and Acceleration are not used for plots.
+    *Accuracy* is how far the robot's lines and arcs may deviate from the drawing (0.2 mm
+    by default). Arcs are accurate to under 0.5 mm at 10% drawing speed; faster, tight
+    curves come out smaller (2.5–3.6 mm on 10–20 mm radii at 50%).
+  - **Track and robot**: Generate, Simulate, Move to start position and Plot on robot. A
+    finished plot shows how long it took. After Generate the 3D view shows every drawing
+    move by command (lines yellow, arcs pink, free curves blue, each alternating between a
+    bright and a light shade from move to move), pen-up travel in grey, pen down (green),
+    pen up (orange), full stops with the pen on the paper (white) and places where one move
+    flows into the next without stopping (small grey dots), with a legend under the status. The *estimated plot time* uses the same timing as Simulate.
+  - *Simulate* plays the track in real time with the robot's own moves: each move speeds
+    up and slows down at the plot Acceleration, cruises at the Drawing or Travel speed,
+    stops at the end of an unblended move with the controller's pause, slows at blended
+    joins, and waits for a free curve that is not yet defined. The model
+    (`plotter/timing.py`) was calibrated on this robot with the logo: measured 40.0 s at
+    10% and 22.0 s at 100% speed (50% acceleration), model 40.0 s and 22.3 s. Other
+    drawings and settings are estimates; the move to the start position is not included.
+  - The divider between the 3D view and the right-hand panel can be dragged; its position
+    is saved as `MAIN_SPLITTER_SIZES`.
+  - **Advanced settings** (folded away): paper Z, pen axis, tilt X/Y of the drawing plane,
+    *Stop at corners sharper than* (default 40°), *Curves* and *Continuous motion* (on by
+    default; off only for troubleshooting). *Curves*: **Free curves (Move S)** (default)
+    follows the drawing's own segments exactly, without simplifying: the file's lines,
+    circular arcs and curves (Béziers, ellipses, DXF splines) are kept as such when it is
+    read. Sharp corners are where two segments meet at more than the corner angle; between
+    them, a single straight line is drawn as a line (Move L), a single circular arc as
+    arcs (Move C, at most 170° each), and anything else as one smooth free curve (Move S)
+    through points taken on the curves themselves: at least every 2 mm and every 10° of
+    turn, with neighbouring gaps differing at most 3 times so the curve does not overshoot
+    at tight bends. On the Suunto logo the free curves stay within 0.004 mm of the SVG
+    for 95% of the line and 0.03 mm at most (estimated with a smooth curve through the
+    same points; DENSO does not document its free curve). *Accuracy* is greyed out in this
+    mode; changing the corner angle regenerates the track. *Arcs (Move C)* fits
+    circular arcs and lines instead; *Straight pieces* uses lines only.
+  - *Generate track* simplifies each drawing line within the Accuracy (with lines and
+    circular arcs when *Curves* is Arcs),
+    orders the lines to shorten pen-up travel and adds the lifts. It then solves every
+    waypoint (2 mm apart when drawing, 10 mm when the pen is up) in the background. The
+    tool keeps one fixed orientation for the whole drawing, so the pen tip stays within
+    0.02 mm of each waypoint and on the straight line during linear moves (checked; 0.3 mm
+    limit). The arm's current pose plays no part: Generate compares pen angles about the
+    pen's own axis (every 30° first, then the 15° neighbours of those that work, each from a
+    fixed start posture with the wrist either way) on the move targets, and solves in full
+    the one with the least wrist travel (J4 + J5 + J6). If that fails the full solve or the
+    self-collision check, the next best is tried. The summary shows the chosen angle; 0°
+    has the next tool axis along robot X. The move to the start position can turn the wrist
+    a lot. Unreachable waypoints, joint limits, arm configuration jumps and pen drift are
+    shown in red; if no angle works, the 0° angle's problems are shown (checking stops
+    after 20).
   - *Plot on robot* (Stop plot while running) runs the track: a joint move to the start
-    position, then linear moves for pen down, each straight piece of line, pen up and travel
-    (linear so the pen never dips between lines). It uses the Motion speed and, when
-    enabled, the self-collision guard for every move. Each move waits until the robot has
-    stopped on its target, as in a point run; Stop, a rejected move or lost feedback ends the
-    run. Placement and pen settings are locked while plotting, and a tool change stops the
-    run. Every move stops at its corner, so long drawings take a while: about one move per
-    corner or curve segment.
-  - Linear moves use RC7 `comp=2` with the J6 flange; see *Path type* below. Test a plot
-    at low speed with the pen lifted first (raise the drawing Z).
-  - *Draw curves as arcs (Move C)* (on by default) fits lines and circular arcs to each
-    line of the drawing, all within the line tolerance, and draws each arc as one true arc
-    instead of many short straight pieces. The track summary shows how many arcs it has.
-    The b-CAP server refuses arc moves (`Robot_Move` comp 3), so the app writes them
-    straight into RobSlave's own command variables (`J2` via, `J3` end, `T0` command
-    1002), the way the server sends its own moves. Arcs are accurate at about 10% speed
-    (under 0.5 mm on 10–20 mm circles); faster, the pen cuts inside tight curves by
-    millimetres. With the self-collision guard on, arcs run only as part of a track checked
-    at Generate. See [PenPlotterPlan.md](PenPlotterPlan.md).
+    position, then linear moves for pen down, straight sides, pen up and travel, and free
+    curves (Move S) or arcs (Move C) for the rest. Pen down, pen up, sharp corners and
+    travel stop exactly; consecutive pieces of one smooth stretch flow into each other.
+  - **Free curves on the controller:** the b-CAP server refuses `Move S`, so the app writes
+    RobSlave's own commands: `ClrSplinePoint` (10007), one `SetSplinePoint` (10008) per
+    joint point (copied from `J4`), then `Move S` (1003). A curve holds at most 200
+    points (point 201 raises controller error 26714, "Free curve pass point overflow");
+    longer stretches are split evenly into several curves that flow into each other.
+    Defining takes about 10 ms per point, so the app defines the next curve while the arm
+    runs the current move, rotating through curves 1–3 so a running curve is never
+    redefined. With the self-collision guard
+    on, the track is checked once at Generate. Stop, a rejected move or lost feedback ends
+    the run; setup is locked while plotting. Test a new drawing at low speed with the pen
+    lifted first (raise the paper Z).
+  - **How the speeds reach the controller:** the external speed (`ExtSpeed`) is set once
+    per run to the faster of the two speeds and cannot change during motion. When the
+    drawing and travel speeds differ, every line and arc move is written into RobSlave's
+    own command variables (`Move L` 1001 or `Move C` 1002, joint poses in `J2`/`J3`,
+    command in `T0`) with its share of that speed in `T0`'s speed field; RobSlave sets the
+    internal `SPEED` for that one move and restores it afterwards. When both speeds are
+    equal, line moves use the ordinary b-CAP `Robot_Move` as before. Arcs always go through
+    RobSlave, because the b-CAP server refuses `Robot_Move` comp 3. Per-move speed through
+    RobSlave is offline-tested only (not yet run on the robot).
   - Saved as `PLOTTER_FILE`, `PLOTTER_DRAWING`, `PLOTTER_PLACEMENT`, `PLOTTER_PEN_AXIS`,
-    `PLOTTER_START_LIFT_MM`, `PLOTTER_TRAVEL_LIFT_MM`, `PLOTTER_SIM_SPEED_MM_S` and
-    `PLOTTER_ARCS`.
+    `PLOTTER_START_LIFT_MM`, `PLOTTER_TRAVEL_LIFT_MM`, `PLOTTER_DRAW_SPEED_PERCENT`,
+    `PLOTTER_TRAVEL_SPEED_PERCENT`, `PLOTTER_ACCELERATION_PERCENT`, `PLOTTER_SIMPLIFY_MM`,
+    `PLOTTER_BLEND_CORNER_DEG`, `PLOTTER_CURVES` (`spline`, `arc` or `line`) and
+    `PLOTTER_CONTINUOUS`. See
+    [PenPlotterPlan.md](PenPlotterPlan.md).
   - After updating, install the new libraries on the control PC with the `pip install -r`
     command above.
 - **Status bar and log file**: the latest message is shown in the status bar
