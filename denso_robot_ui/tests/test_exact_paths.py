@@ -9,7 +9,8 @@ from scipy.interpolate import CubicSpline
 
 from denso_robot_ui.plotter.drawing import parse_drawing
 from denso_robot_ui.plotter.track import (Placement, TrackSolution, build_track, curve_points, place_paths,
-                                          robot_moves, stretches, SPLINE_GROWTH, SPLINE_MAX_STEP_MM)
+                                          robot_moves, stretches, SPLINE_GROWTH, SPLINE_MAX_STEP_MM,
+                                          SPLINE_TOLERANCE_MM)
 
 SVG = (b'<svg xmlns="http://www.w3.org/2000/svg" width="100mm" height="100mm" viewBox="0 0 100 100">'
        b'<path d="M 10 10 L 40 10 L 40 40"/>'                      # Two lines, a 90 degree corner.
@@ -96,7 +97,8 @@ class ExactTrackTests(unittest.TestCase):
         smooth = CubicSpline(u, points, axis=0)(np.linspace(0, u[-1], 5000))
         truth = np.vstack([np.linspace(lead[0], lead[1], 20001), dense])
         nearest = np.min(np.linalg.norm(smooth[:, None, :2] - truth[None, ::10, :2], axis=2), axis=1)
-        self.assertLess(nearest.max(), 0.02)
+        self.assertLess(nearest.max(), SPLINE_TOLERANCE_MM + 0.01)
+        self.assertLess(len(points), 40)  # Few points: the controller takes about 10 ms per point.
 
     def test_circle_is_one_closed_free_curve(self):
         svg = (b'<svg xmlns="http://www.w3.org/2000/svg" width="40mm" height="40mm" viewBox="0 0 40 40">'
@@ -108,8 +110,10 @@ class ExactTrackTests(unittest.TestCase):
         np.testing.assert_allclose(track.points[curves[0].point_index], track.points[curves[0].spline_start],
                                    atol=1e-9)  # Closed: ends where it starts.
         drawn = track.points[track.down]
-        center = drawn.mean(axis=0)
-        np.testing.assert_allclose(np.linalg.norm(drawn - center, axis=1), 15.0, atol=1e-3)
+        # Points are spaced unevenly, so fit the centre (the drawing lies in a plane of constant Z).
+        xy = drawn[:, :2]
+        solution = np.linalg.lstsq(np.c_[2 * xy, np.ones(len(xy))], (xy ** 2).sum(axis=1), rcond=None)[0]
+        np.testing.assert_allclose(np.linalg.norm(xy - solution[:2], axis=1), 15.0, atol=1e-3)
 
 
 if __name__ == "__main__":

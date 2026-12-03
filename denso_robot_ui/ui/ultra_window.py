@@ -498,7 +498,7 @@ class UltraWindow(QMainWindow):
 
     def start_moves(self, kind, names, joints, paths, status_label, on_move=None, blends=None,
                     prechecked=False, trust_motion_complete=False, vias=None, speed=None,
-                    acceleration=None, shares=None):
+                    acceleration=None, shares=None, aheads=None):
         """Run joint targets in order, each with its own path type (used by the plotter).
         Path "arc" moves need vias[i]: the joint position the arc passes through. Path
         "spline" moves (Move S) need vias[i]: the joint points of the free curve, from
@@ -521,6 +521,8 @@ class UltraWindow(QMainWindow):
         blends[i] (continuous motion) lets move i pass into move i + 1: the next move
         is sent while move i runs, and at most one move waits behind the running one.
         A chain of blended moves ends with a normal move that settles on its target.
+        aheads[i]: move i stops on its target, but move i + 1 is sent while it runs, so
+        the arm starts it without waiting for the app.
         """
         if self.sequence is not None or not self._can_run:
             self.message(f"{kind} rejected: controller not ready or another run is active")
@@ -532,6 +534,7 @@ class UltraWindow(QMainWindow):
                          "index": 0, "repeat": False, "cycle": 1, "phase": "idle", "kind": kind,
                          "moved": False, "noun": "", "status": status_label, "on_move": on_move,
                          "blends": list(blends) if blends and any(blends) else None,
+                         "aheads": list(aheads) if aheads and any(aheads) else None,
                          "trust_comp": trust_motion_complete, "prechecked": prechecked,
                          "vias": list(vias) if vias else [None] * len(joints),
                          "speed": float(speed) if speed is not None else self.speed.value(),
@@ -616,6 +619,12 @@ class UltraWindow(QMainWindow):
         blends = seq.get("blends")
         return bool(blends and blends[index] and index + 1 < len(seq["joints"]))
 
+    @classmethod
+    def _queues_after(cls, seq, index):
+        """Move index + 1 is sent while move `index` runs (blended or sent ahead)."""
+        aheads = seq.get("aheads")
+        return cls._blends_after(seq, index) or bool(aheads and aheads[index] and index + 1 < len(seq["joints"]))
+
     def _continue_chain(self):
         """Continuous motion: send the next move while the current one runs."""
         seq = self.sequence
@@ -625,7 +634,7 @@ class UltraWindow(QMainWindow):
         # The RC7 holds one move behind the running one. The next is handed to the worker
         # already, which resends it while the controller is busy, so it goes out the
         # moment there is room, without waiting for a poll.
-        if sent - seq["index"] >= CONTINUOUS_LOOKAHEAD or not self._blends_after(seq, sent):
+        if sent - seq["index"] >= CONTINUOUS_LOOKAHEAD or not self._queues_after(seq, sent):
             return
         following = sent + 1
         seq["sent"] = following

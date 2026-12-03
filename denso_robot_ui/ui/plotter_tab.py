@@ -255,7 +255,8 @@ class PlotterTab(QWidget):
                                                             MAX_BLEND_CORNER_DEG)), " °",
                                        decimals=0, step=5, name="Sharp corner angle")
         self.blend_corner.setToolTip("The pen keeps moving through bends up to this angle and stops at "
-                                     "sharper corners. Larger values keep it moving but round more corners.")
+                                     "sharper corners. Larger values keep it moving but round more corners. "
+                                     "Used by Free curves, and by Lines and Arcs with Continuous motion.")
         a.addWidget(QLabel("Stop at corners sharper than"), 2, 0, 1, 2); a.addWidget(self.blend_corner, 2, 2)
         self.curves = QComboBox()
         for label, mode in CURVE_LABELS:
@@ -297,6 +298,7 @@ class PlotterTab(QWidget):
         self.pen_axis.currentIndexChanged.connect(lambda *_: self.invalidate_track())
         self.curves.currentIndexChanged.connect(lambda *_: self.invalidate_track())
         self.curves.currentIndexChanged.connect(self._accuracy_state)
+        self.curves.currentIndexChanged.connect(lambda *_: self._update_buttons())
         self._accuracy_state()
         self.generate_button.clicked.connect(self.generate_or_cancel)
         self.simulate_button.clicked.connect(self.simulate_or_stop)
@@ -725,7 +727,7 @@ class PlotterTab(QWidget):
         self.track_status.setStyleSheet("")
         self.window.start_moves(kind, [m.label for m in moves], [m.joints for m in moves],
                                 [m.path for m in moves], self.track_status, self._robot_move_sent,
-                                blends=[m.blend for m in moves], vias=[m.points if m.path == "spline" else m.via for m in moves],
+                                blends=[m.blend for m in moves], aheads=[m.ahead for m in moves], vias=[m.points if m.path == "spline" else m.via for m in moves],
                                 prechecked=self.solution.collision_checked, trust_motion_complete=True,
                                 speed=speed, acceleration=self.plot_acceleration.value(), shares=shares)
         self._plot_started = time.monotonic()
@@ -769,7 +771,8 @@ class PlotterTab(QWidget):
         self.plot_button.setEnabled(plotting or can_move)
         for box in self.setup_boxes:
             box.setEnabled(not plotting)
-        self.blend_corner.setEnabled(not plotting and self.continuous.isChecked())
+        # Free curves always split at sharp corners; lines and arcs use it for continuous motion.
+        self.blend_corner.setEnabled(not plotting and (self.continuous.isChecked() or self.curve_mode() == "spline"))
         self.generate_button.setEnabled(self.drawing is not None and not plotting)
 
     def shutdown(self):

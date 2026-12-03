@@ -55,6 +55,24 @@ class TimelineTests(unittest.TestCase):
         self.assertLess(len(with_curve.stops), 6)  # Down, the curve, up, travel, end.
         self.assertLess(with_curve.total_s, with_lines.total_s)  # No stop between the pieces.
 
+    def test_pen_changes_flow_without_the_app_pause(self):
+        first = np.array([[0, 0, 0], [40, 0, 0]], float) + [300, 0, 50]
+        second = np.array([[0, 30, 0], [40, 30, 0]], float) + [300, 0, 50]
+        track = build_track([first, second], [0, 0, 1], 30, 5)
+        moves = robot_moves(track, solved(track))
+        timeline = plot_timeline(track, moves, 100, 100, 100)
+        # Lift and travel pass through in the air, so they are not stops.
+        lift, travel = (m for m in moves if m.label.startswith("pen up"))
+        self.assertNotIn(lift.point_index, timeline.stops)
+        self.assertNotIn(travel.point_index, timeline.stops)
+        # Stops whose next move was sent ahead cost no app pause.
+        for move in moves:
+            move.ahead = False
+        waiting = plot_timeline(track, moves, 100, 100, 100)
+        ahead = sum(1 for m in robot_moves(track, solved(track)) if m.ahead)
+        self.assertEqual(ahead, 6)  # Approach, pen down and the end of the line, twice.
+        self.assertAlmostEqual(waiting.total_s - timeline.total_s, ahead * timing.STOP_PAUSE_S, places=6)
+
     def test_position_follows_the_times(self):
         track = build_track([SQUARE], [0, 0, 1], 30, 5)
         timeline = plot_timeline(track, robot_moves(track, solved(track)), 10, 10, 50)

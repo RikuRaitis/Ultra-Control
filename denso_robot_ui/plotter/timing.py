@@ -3,7 +3,8 @@
 The robot moves (robot_moves) are timed with a trapezoidal speed profile along their
 path: they speed up and slow down at the Acceleration setting, cruise at the drawing or
 travel speed, stop exactly at the end of an unblended move (and wait a moment for the
-controller and the app before the next one), and slow down at blended joins. A free
+controller and the app before the next one, unless the next move was sent ahead), and
+slow down at blended joins. A free
 curve that is not yet defined when the arm gets there waits for it.
 
 Calibrated on this RC7 / VP-6242 (2026-12-03): at 10% speed lines and curves cruise at
@@ -128,7 +129,8 @@ def plot_timeline(track, moves, draw_speed, travel_speed, acceleration, start_in
         else:
             v_join = 0.0
             stops.append(b)
-            clock += STOP_PAUSE_S
+            if not getattr(move, "ahead", False):  # Sent ahead: the arm starts it at once.
+                clock += STOP_PAUSE_S
             times.append(clock)
             index.append(float(b))
     times = np.maximum.accumulate(np.asarray(times))

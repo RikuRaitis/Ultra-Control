@@ -19,6 +19,9 @@ MIN_MOVE_DEG = 0.02  # Robot moves smaller than this on every joint are left out
 # Continuous motion blends into the next move only along a line, at direction changes
 # up to this angle; sharper corners, pen down/up and travel still stop exactly.
 MAX_BLEND_CORNER_DEG = 40.0
+# The pen comes down in two steps: the travel blends into a move to this height above the
+# paper, where the arm stops, then it goes straight down. So it never lands moving sideways.
+PEN_APPROACH_MM = 1.0
 POSE_TOLERANCE_M = 0.00002  # Pen tip within 0.02 mm of each waypoint.
 POSE_TOLERANCE_DEG = 0.05   # Tool orientation within this of the track's fixed orientation.
 POSE_ITERATIONS = 100  # Near singular poses converge slowly; reachable ones stop early.
@@ -129,26 +132,54 @@ def stretches(path, corner_deg):
     return groups
 
 
-SPLINE_MAX_STEP_MM = 2.0   # Free-curve points at most this far apart...
-SPLINE_TURN_DEG = 10.0     # ...and at most this much turn of the line apart (closer on tight bends).
+SPLINE_MAX_STEP_MM = 40.0  # Free-curve points at most this far apart...
+SPLINE_TURN_DEG = 45.0     # ...and at most this much turn of the line apart, to start with;
+SPLINE_TOLERANCE_MM = 0.05  # then more points only where the curve would leave the drawing by more.
 SPLINE_MIN_STEP_MM = 0.05
 SPLINE_GROWTH = 3.0        # Neighbouring gaps differ at most this much (no overshoot at tight bends).
-# Measured on the Suunto logo at 300% against the SVG (a cubic spline through the points standing in
-# for the controller's free curve): median 0.002 mm, 95% 0.004 mm, max 0.03 mm, 1,515 points.
+# The controller takes about 10 ms per point, so fewer points keep fast plots from waiting for
+# the next curve. Measured on the Suunto logo at 300% against the SVG (a cubic spline through the
+# points standing in for the controller's free curve): 562 points, error median 0.005 mm, 95%
+# 0.023 mm, max 0.048 mm (before: every 2 mm and 10°, 1,511 points, max 0.032 mm).
+_TRUTH_STEP_MM = 0.02  # Spacing of the drawing's points the curve is checked against.
+_CHECKS_PER_GAP = 8    # Curve samples checked between neighbouring points.
 
 
-def curve_points(pieces, max_step=None, turn_deg=None, min_step=None):
+def _grade(keep, distance):
+    """Insert points where neighbouring gaps differ more than SPLINE_GROWTH times."""
+    changed = True
+    while changed:
+        changed = False
+        gaps = np.diff(distance[keep])
+        for k in range(len(gaps) - 1, -1, -1):
+            neighbours = [gaps[j] for j in (k - 1, k + 1) if 0 <= j < len(gaps)]
+            if neighbours and gaps[k] > SPLINE_GROWTH * min(neighbours) + 1e-9:
+                a, b = keep[k], keep[k + 1]
+                middle = int(np.searchsorted(distance, (distance[a] + distance[b]) / 2))
+                if a < middle < b:
+                    keep.insert(k + 1, middle)
+                    changed = True
+    return keep
+
+
+def curve_points(pieces, max_step=None, turn_deg=None, min_step=None, tolerance=None):
     """Points on the pieces themselves for a free curve: every piece's ends, and between
     them a point at least every `max_step` mm and every `turn_deg` of turn, with gaps
     graded so neighbours differ at most SPLINE_GROWTH times (a smooth curve through
-    unevenly spaced points overshoots where long gaps meet short ones)."""
+    unevenly spaced points overshoots where long gaps meet short ones). Then, while a
+    smooth curve through the points (a cubic spline, standing in for the controller's)
+    leaves the drawing by more than `tolerance` mm between two points, a point is added
+    halfway between them."""
+    from scipy.interpolate import CubicSpline
+    from scipy.spatial import cKDTree
     max_step = SPLINE_MAX_STEP_MM if max_step is None else max_step
     turn_deg = SPLINE_TURN_DEG if turn_deg is None else turn_deg
     min_step = SPLINE_MIN_STEP_MM if min_step is None else min_step
+    tolerance = SPLINE_TOLERANCE_MM if tolerance is None else tolerance
     dense, boundaries = [pieces[0][1][:1]], set()
     for kind, points in pieces:
         if kind == "line":
-            points = np.vstack([points[:1], _subdivide(points[0], points[-1], max_step / 4)])
+            points = np.vstack([points[:1], _subdivide(points[0], points[-1], min(max_step / 4, 0.5))])
         dense.append(points[1:])
         boundaries.add(sum(len(d) for d in dense) - 1)
     dense = np.vstack(dense)
@@ -162,24 +193,38 @@ def curve_points(pieces, max_step=None, turn_deg=None, min_step=None):
             if previous is not None:
                 turned += math.degrees(math.acos(float(np.clip(previous @ direction, -1.0, 1.0))))
             previous = direction
-        if (i in boundaries and travelled > 1e-9) or i == len(dense) - 1 or travelled >= max_step \
-                or (turned >= turn_deg and travelled >= min_step):
+        if (i in boundaries and travelled > 1e-9) or i == len(dense) - 1 or travelled >= max_step                 or (turned >= turn_deg and travelled >= min_step):
             keep.append(i)
             travelled = turned = 0.0
     distance = np.concatenate([[0.0], np.cumsum(lengths)])
-    changed = True
-    while changed:
-        changed = False
-        gaps = np.diff(distance[keep])
-        for k in range(len(gaps) - 1, -1, -1):
-            neighbours = [gaps[j] for j in (k - 1, k + 1) if 0 <= j < len(gaps)]
-            if neighbours and gaps[k] > SPLINE_GROWTH * min(neighbours) + 1e-9:
-                a, b = keep[k], keep[k + 1]
-                middle = int(np.searchsorted(distance, (distance[a] + distance[b]) / 2))
-                if a < middle < b:
-                    keep.insert(k + 1, middle)
-                    changed = True
-    return dense[keep]
+    keep = _grade(keep, distance)
+    if tolerance <= 0 or len(keep) < 3:
+        return dense[keep]
+    truth = [dense[:1]]
+    for a, b, length in zip(dense[:-1], dense[1:], lengths):
+        count = max(1, math.ceil(length / _TRUTH_STEP_MM))
+        truth.append(a + (b - a) * (np.arange(1, count + 1) / count)[:, None])
+    tree = cKDTree(np.vstack(truth))
+    fractions = (np.arange(_CHECKS_PER_GAP) + 0.5) / _CHECKS_PER_GAP
+    while True:
+        points = dense[keep]
+        u = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1))])
+        if (np.diff(u) <= 1e-12).any():
+            return points
+        curve = CubicSpline(u, points, axis=0)
+        samples = (u[:-1, None] + np.diff(u)[:, None] * fractions[None, :]).ravel()
+        errors = tree.query(curve(samples))[0].reshape(-1, _CHECKS_PER_GAP).max(axis=1)
+        added = False
+        for k in np.flatnonzero(errors > tolerance)[::-1]:
+            a, b = keep[k], keep[k + 1]
+            middle = int(np.searchsorted(distance, (distance[a] + distance[b]) / 2))
+            middle = min(max(middle, a + 1), b - 1)
+            if a < middle < b:
+                keep.insert(k + 1, middle)
+                added = True
+        if not added:
+            return dense[keep]
+        keep = _grade(keep, distance)
 
 
 def simplify(points, tolerance=SIMPLIFY_MM):
@@ -478,6 +523,8 @@ def build_track(strokes3d, normal, start_lift_mm, travel_lift_mm,
         lift = start_lift_mm if index == 0 else travel_lift_mm
         if index:
             go(stroke[0] + normal * lift, travel_step, False, line)
+        if lift > PEN_APPROACH_MM + 1e-6:
+            go(stroke[0] + normal * PEN_APPROACH_MM, travel_step, False, line)
         go(stroke[0], travel_step, False, line)
         if exact:
             for group in stretches(ordered_paths[index], corner_deg):
@@ -850,6 +897,9 @@ class RobotMove:
     via: list = None  # Arc: joint position at the arc's mid sweep, degrees.
     via_index: int = -1  # Arc: track waypoint of the via point.
     drawing: bool = False  # Along a line or the pen-down move: runs at the drawing speed.
+    # Stops at its target (no blend), but the next move is sent while this one runs, so the
+    # arm starts it without waiting for the app (pen down / pen up stops).
+    ahead: bool = False
     # Free curve (Move S): joint poses it passes through, from its start (the previous
     # move's target) to its end; spline_start is the track waypoint where it starts.
     points: list = None
@@ -918,7 +968,9 @@ def robot_moves(track, solution, continuous=False, max_corner_deg=MAX_BLEND_CORN
             label = f"pen down, {line}"
         else:
             drawing = False
-            label = f"pen up, {line}"
+            following = keys[keys > index]
+            landing = len(following) and following[0] + 1 <= last and track.down[following[0] + 1]
+            label = f"{'approach' if landing and index > 0 and not track.down[index] else 'pen up'}, {line}"
         joints = solution.joints[index]
         closed_curve = track.curve is not None and track.curve[index]  # May end where it starts.
         if not closed_curve and np.abs(joints - np.asarray(moves[-1].joints)).max() < MIN_MOVE_DEG:
@@ -936,4 +988,24 @@ def robot_moves(track, solution, continuous=False, max_corner_deg=MAX_BLEND_CORN
             moves.append(RobotMove(joints.tolist(), "linear", label, int(index), drawing=drawing))
     if continuous:
         _mark_blends(track, moves, max_corner_deg)
+    _mark_pen_changes(track, moves)
     return moves
+
+
+def _on_paper(track, move):
+    return bool(track.down[move.point_index])
+
+
+def _mark_pen_changes(track, moves):
+    """Pen up and travel moves pass into the next move in the air (the approach above the
+    paper still stops, so the pen lands straight down). Every other stop except sharp
+    corners on the paper sends the next move ahead: the arm stops exactly and starts the
+    next move without waiting for the app. Corners keep the app's wait, since a move sent
+    ahead may round the join slightly (measured with free curves)."""
+    for number, (move, following) in enumerate(zip(moves, moves[1:])):
+        if number == 0:
+            continue  # The start position (joint move from the live pose) stops as before.
+        if not move.drawing and not following.drawing and move.path == "linear":
+            move.blend = True
+        elif not move.blend and not (_on_paper(track, move) and _on_paper(track, following)):
+            move.ahead = True

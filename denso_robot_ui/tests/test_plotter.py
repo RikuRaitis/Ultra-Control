@@ -144,14 +144,22 @@ class TrackTests(unittest.TestCase):
         moves = robot_moves(track, solution)
         self.assertEqual([m.path for m in moves], ["joint"] + ["linear"] * (len(moves) - 1))
         tips = [track.points[m.point_index] for m in moves]
-        expected = [[0, 0, 30], [0, 0, 0], [10, 0, 0], [10, 5, 0], [10, 5, 5], [30, 0, 5], [30, 0, 0],
-                    [40, 0, 0], [40, 0, 30]]
+        # The pen comes down to 1 mm above the paper, stops, then goes straight down.
+        expected = [[0, 0, 30], [0, 0, 1], [0, 0, 0], [10, 0, 0], [10, 5, 0], [10, 5, 5], [30, 0, 5],
+                    [30, 0, 1], [30, 0, 0], [40, 0, 0], [40, 0, 30]]
         np.testing.assert_allclose(tips, expected)
         self.assertEqual([m.label for m in moves],
-                         ["start position", "pen down, line 1/2", "line 1/2", "line 1/2", "pen up, line 1/2",
-                          "pen up, line 2/2", "pen down, line 2/2", "line 2/2", "end position"])
+                         ["start position", "approach, line 1/2", "pen down, line 1/2", "line 1/2", "line 1/2",
+                          "pen up, line 1/2", "pen up, line 2/2", "approach, line 2/2", "pen down, line 2/2",
+                          "line 2/2", "end position"])
         self.assertEqual(moves[3].joints[0], float(moves[3].point_index))
-        self.assertFalse(any(m.blend for m in moves))
+        # Without continuous motion only the moves in the air blend: the lift into the travel
+        # and the travel into the approach.
+        self.assertEqual([m.blend for m in moves],
+                         [False, False, False, False, False, True, True, False, False, False, False])
+        # Stops at pen changes send the next move ahead; the corner on the paper does not.
+        self.assertEqual([m.ahead for m in moves],
+                         [False, True, True, False, True, False, False, True, True, True, False])
 
     def test_continuous_blends_only_gentle_bends_inside_a_line(self):
         angles = np.radians([0, 10, 20, 30])
@@ -164,10 +172,10 @@ class TrackTests(unittest.TestCase):
         solution = TrackSolution(joints, np.ones(count, bool), np.zeros(count, bool), [])
         moves = robot_moves(track, solution, continuous=True)
         self.assertEqual([m.label for m in moves],
-                         ["start position", "pen down, line 1/1", "line 1/1", "line 1/1", "line 1/1",
-                          "line 1/1", "end position"])
+                         ["start position", "approach, line 1/1", "pen down, line 1/1", "line 1/1", "line 1/1",
+                          "line 1/1", "line 1/1", "end position"])
         # Pen down stops; the arc's 10° bends blend; the sharp corner and the last side stop.
-        self.assertEqual([m.blend for m in moves], [False, False, True, True, False, False, False])
+        self.assertEqual([m.blend for m in moves], [False, False, False, True, True, False, False, False])
 
 
 class FakeMouse:
@@ -329,7 +337,11 @@ class PlotterTabTests(unittest.TestCase):
         plotter = self.plotter
         self.assertEqual(plotter.tolerance.value(), 0.2)
         self.assertEqual(plotter.blend_corner.value(), 40)
-        self.assertFalse(plotter.blend_corner.isEnabled())  # Only used with continuous motion.
+        plotter.curves.setCurrentIndex(plotter.curves.findData("line"))
+        self.assertFalse(plotter.blend_corner.isEnabled())  # Lines and arcs: only with continuous motion.
+        plotter.curves.setCurrentIndex(plotter.curves.findData("spline"))
+        self.assertTrue(plotter.blend_corner.isEnabled())  # Free curves always split at sharp corners.
+        plotter.curves.setCurrentIndex(plotter.curves.findData("line"))
         plotter.continuous.setChecked(True)
         self.assertTrue(plotter.blend_corner.isEnabled())
         plotter.load_file(str(self.svg))
@@ -367,11 +379,18 @@ class PlotterTabTests(unittest.TestCase):
         paths = []
         original = client.move_joints
 
+        queue = client.queue_move
+
         def record(targets, speed, path="joint"):
             paths.append(path)
             return original(targets, speed, path=path)
 
+        def record_queued(*args, **kwargs):
+            paths.append(kwargs.get("path", "joint"))
+            return queue(*args, **kwargs)
+
         client.move_joints = record
+        client.queue_move = record_queued
         plotter.load_file(str(self.svg))
         window.connection_button.click()
         self.wait_for(lambda: window.have_state, timeout=10)
@@ -392,9 +411,9 @@ class PlotterTabTests(unittest.TestCase):
         self.assertFalse(plotter.setup_boxes[1].isEnabled())
         self.wait_for(lambda: window.sequence is None, timeout=120)
         self.assertRegex(plotter.track_status.text(), r"^Plot complete in \d+\.\d s$")
-        # Already at the start, so the plot is only linear moves: pen down, the
+        # Already at the start, so the plot is only linear moves: approach, pen down, the
         # rectangle's four sides and the final lift.
-        self.assertEqual(paths, ["joint"] + ["linear"] * 6)
+        self.assertEqual(paths, ["joint"] + ["linear"] * 7)
         np.testing.assert_allclose(window.snapshot.joints, plotter.solution.joints[-1], atol=0.1)
         self.assertTrue(plotter.setup_boxes[1].isEnabled())
         self.assertTrue(self.window.robot_view.plotter_items["sim_trail"].visible())
@@ -432,7 +451,7 @@ class PlotterTabTests(unittest.TestCase):
         # while it runs; if the robot already stopped, the chain restarts from rest.
         self.assertEqual(client.passes.count(True), sum(m.blend for m in moves))
         self.assertGreater(len(queued), 5)
-        self.assertLessEqual(len(queued), sum(m.blend for m in moves))
+        self.assertLessEqual(len(queued), sum(m.blend or m.ahead for m in moves))
         np.testing.assert_allclose(window.snapshot.joints, plotter.solution.joints[-1], atol=0.1)
         # Stop during a continuous run also drops the queued move.
         plotter.draw_speed.setValue(5)
@@ -475,7 +494,8 @@ class PlotterTabTests(unittest.TestCase):
         self.assertEqual(set(accelerations), {60.0})
         expected = [None if m.path == "joint" else (50.0 if m.drawing else 100.0) for m in moves]
         self.assertEqual(client.shares, expected)
-        self.assertEqual([m.drawing for m in moves[1:]], [True] * 5 + [False])  # Pen down, 4 sides; lift.
+        # Approach; pen down, 4 sides; lift.
+        self.assertEqual([m.drawing for m in moves[1:]], [False] + [True] * 5 + [False])
         self.wait_for(lambda: client.acceleration == 20.0, timeout=5)  # Restored after the run.
         saved = plotter.settings()
         self.assertEqual((saved["PLOTTER_DRAW_SPEED_PERCENT"], saved["PLOTTER_TRAVEL_SPEED_PERCENT"],
