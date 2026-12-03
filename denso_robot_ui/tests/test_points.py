@@ -261,7 +261,7 @@ class PointsTests(unittest.TestCase):
         self.assertFalse(window.go_point.isEnabled())
         self.assertTrue(window.update_point.isEnabled())
         self.assertEqual([window.tabs.tabText(i) for i in range(window.tabs.count())],
-                         ["Tool settings", "Angles && target", "Points", "Plotter"])
+                         ["Tool settings", "Angles && target", "Points", "Plotter", "Test"])
 
 
 if __name__ == "__main__":

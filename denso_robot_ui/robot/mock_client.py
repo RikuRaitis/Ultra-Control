@@ -17,6 +17,7 @@ class MockRobotClient:
         self._speed = 1.0
         self._motors_on = False
         self._robs_slave_running = False
+        self.acceleration = None  # Recorded only; the simulation ignores it.
 
     def connect(self, ip, port):
         self._connected = True
@@ -87,9 +88,8 @@ class MockRobotClient:
             self._target = None
         return f"MOCK: motors {'ON' if enabled else 'OFF'} confirmed"
 
-    def queue_move(self, targets, start, speed, path="joint", blend=False, cancelled=None):
-        if path not in ("joint", "linear"):
-            raise MotionRejected(f"Unknown path type {path!r}")
+    def queue_move(self, targets, start, speed, path="joint", blend=False, cancelled=None, via=None):
+        self._check_path(path, via)
         if not self._connected or not self._motors_on or not self._robs_slave_running:
             raise MotionRejected("Robot is not ready for motion")
         if speed != self._speed:
@@ -105,9 +105,15 @@ class MockRobotClient:
         LOG.info("MOCK queued %s move: targets=%s", path, targets)
         return f"MOCK {path} move queued"
 
-    def move_joints(self, targets, speed, path="joint", blend=False):
-        if path not in ("joint", "linear"):
+    @staticmethod
+    def _check_path(path, via):
+        if path not in ("joint", "linear", "arc"):
             raise MotionRejected(f"Unknown path type {path!r}")
+        if path == "arc" and via is None:
+            raise MotionRejected("Arc move without a via point")
+
+    def move_joints(self, targets, speed, path="joint", blend=False, via=None):
+        self._check_path(path, via)
         if not self._connected or not self.motion_status().ready:
             raise MotionRejected("Robot is not ready for motion")
         if self._target is not None:

@@ -27,6 +27,11 @@ class DensoRobotClient:
         self._run_speed = None    # External speed verified for the current run.
         self._skips = 0
         self._last_skip = 0.0
+        # External acceleration/deceleration in % for moves; None = automatic
+        # (speed² / 100, what the controller sets when only the speed is sent).
+        self.acceleration = None
+        # Unknown at start (another client may have set it): Auto resets it once.
+        self._explicit_accel = True
 
     def connect(self, ip, port):
         if self._client is not None:
@@ -97,6 +102,7 @@ class DensoRobotClient:
             self._variables.clear()
             self._motion_active = self._motion_uncertain = self._continuous = False
             self._run_speed = None
+            self._explicit_accel = True  # Unknown after reconnect: Auto resets it once.
             LOG.info("Disconnected; socket closed")
         if errors:
             stop_note = " Stop NOT confirmed: use physical stop controls." if stop_error else ""
@@ -301,6 +307,18 @@ class DensoRobotClient:
         return status(True, "Motors ON; RobSlave running. Ready for a joint move.")
 
     PATH_COMP = {"joint": 1, "linear": 2}
+    PATHS = ("joint", "linear", "arc")
+    # Arc moves (Move C) bypass Robot_Move, whose RC7 b-CAP translation refuses comp 3.
+    # RobSlave 1.300 (robslave.pac in the controller backup, 2026-12-03) polls T0 for a
+    # command: X = command, Y = pose type, Z/Oz = path, Ox/Ax = pose variable indexes,
+    # Ay = completion (non-zero: do not wait, like NEXT), Az = speed (0: keep). It clears
+    # T0's X after taking the command and sets I0 (2 done, -1 error). The b-CAP server
+    # writes its own moves the same way, so a command is only written while T0 is free.
+    # Verified on the robot 2026-12-03 (P poses; Plotter uses J poses, same layout).
+    RBS_MOVE_C = 1002
+    RBS_POSE_J = 2
+    RBS_VIA, RBS_END = 2, 3  # J2 / J3: RobSlave's reserved parameter variables.
+    RBS_PATH = {True: -1, False: 0}  # Blend: @P (pass motion); otherwise @0.
     SKIP_REPEAT_S = 0.1  # Each poll (20 Hz during runs) may repeat it.
     MAX_SKIPS = 15
     # Observed on the RC7 (2026-12-02, not in the guide): while one move waits behind
@@ -377,7 +395,87 @@ class DensoRobotClient:
                                          "continuous move not sent") from exc
             time.sleep(self.BUSY_RETRY_S)
 
-    def queue_move(self, targets, start, speed, path="joint", blend=False, cancelled=lambda: False):
+    def _rbs_variable(self, name):
+        key = f"rbs:{name}"
+        if key not in self._variables:
+            handle = self._client.controller_getvariable(self._controller, name, "")
+            self._variables[key] = handle
+            self._cleanup.append((self._client.variable_release, (handle,)))
+        return self._variables[key]
+
+    def _rbs_command_pending(self):
+        return self._client.variable_getvalue(self._rbs_variable("T0"))[0] > 0
+
+    def _rbs_put(self, name, values):
+        self._client.variable_putvalue(self._rbs_variable(name), [c_float(float(v)) for v in values])
+
+    def _withdraw_arc(self):
+        """Clear an arc command RobSlave has not taken yet. If RobSlave takes it at the same
+        moment, it runs as a normal move and the following MotionSkip stops it."""
+        command = self._client.variable_getvalue(self._rbs_variable("T0"))
+        if command[0] == self.RBS_MOVE_C:
+            self._rbs_put("T0", [0] * 9 + [-1])
+            LOG.info("Withdrew an arc move RobSlave had not taken yet")
+
+    def _send_arc(self, via, targets, blend, cancelled=None):
+        """Move C to joint `targets` through joint `via`, written into RobSlave's variables.
+
+        Like a queued Robot_Move, it waits while RobSlave is busy (T0 still holds a
+        command), then until RobSlave has taken this one, so status polls never meet a
+        pending command. Without `cancelled` (first move of a run) a busy RobSlave
+        rejects the move. Stop or QUEUE_WAIT_S withdraws a command not yet taken."""
+        cancelled = cancelled or (lambda: False)
+        deadline = time.monotonic() + self.QUEUE_WAIT_S
+        try:
+            while self._rbs_command_pending():
+                if not self._motion_active:
+                    raise MotionRejected("RobSlave is busy with another command; no move sent")
+                if cancelled():
+                    raise MotionRejected("Move cancelled while the controller was busy; no move sent")
+                if time.monotonic() >= deadline:
+                    raise MotionRejected(f"Controller stayed busy for {self.QUEUE_WAIT_S:g} s; "
+                                         "continuous move not sent")
+                time.sleep(self.BUSY_RETRY_S)
+        except MotionRejected:
+            raise
+        except Exception as exc:
+            raise MotionUncertain("Reading RobSlave's command variable failed; use Stop/physical controls") from exc
+        self._motion_active = True  # Set before writing: a failed write is ambiguous.
+        self._motion_started = time.monotonic()
+        path = self.RBS_PATH[bool(blend)]
+        LOG.info("Sending RC7 arc move (RobSlave Move C, path %d): via J(%s) to J(%s)", path,
+                 ",".join(f"{v:.4f}" for v in via), ",".join(f"{v:.4f}" for v in targets))
+        try:
+            self._rbs_put(f"J{self.RBS_VIA}", via[:6])
+            self._rbs_put(f"J{self.RBS_END}", targets[:6])
+            self._rbs_put("T0", [self.RBS_MOVE_C, self.RBS_POSE_J, 0, self.RBS_VIA, 0, path,
+                                 self.RBS_END, 1, 0, -1])
+            while self._rbs_command_pending():
+                if cancelled() or self._stop_requested or time.monotonic() >= deadline:
+                    self._withdraw_arc()
+                    if self._rbs_command_pending():
+                        continue  # Taken meanwhile: it runs and the run's stop handles it.
+                    raise MotionRejected("Arc move withdrawn before RobSlave took it; no move sent")
+                time.sleep(self.BUSY_RETRY_S)
+            state = self._client.variable_getvalue(self._rbs_variable("I0"))
+            for _ in range(20):  # RobSlave clears T0 just before it sets I0.
+                if state != 1:
+                    break
+                time.sleep(0.002)
+                state = self._client.variable_getvalue(self._rbs_variable("I0"))
+        except MotionRejected:
+            if not self._continuous:
+                self._motion_active = False  # Nothing was taken and nothing else runs.
+            raise
+        except Exception as exc:
+            self._motion_uncertain = True
+            raise MotionUncertain("Arc move write failed; outcome unknown. Do not retry; "
+                                  "use Stop/physical controls.") from exc
+        if state == -1:
+            self._motion_uncertain = True
+            raise MotionUncertain("RobSlave refused the arc move (I0 = -1); use Stop/physical controls")
+
+    def queue_move(self, targets, start, speed, path="joint", blend=False, cancelled=lambda: False, via=None):
         """Send a move while the previous one may still be running (continuous motion).
 
         `start` is the previous move's target, where this move begins. The external
@@ -390,9 +488,10 @@ class DensoRobotClient:
         inputs) are not re-read here: every poll reads them and a loss during motion
         raises MotionUncertain and stops the robot. That keeps a queued send to one
         controller request, fast enough for ~0.1 s segments.
+
+        path "arc" is a Move C from `start` through joint position `via` (see _send_arc).
         """
-        if path not in self.PATH_COMP:
-            raise MotionRejected(f"Unknown path type {path!r}")
+        via = self._check_path(path, via, start, speed)
         self._require_connection()
         if self._motion_uncertain or self._stop_requested:
             raise MotionRejected("Stop requested or a move outcome is uncertain; no move sent")
@@ -409,16 +508,32 @@ class DensoRobotClient:
         self._run_speed = actual_speed
         if self._motion_active:
             self._continuous = True
-            self._send_move(self.PATH_COMP[path], path, self._pose_text(targets, blend), actual_speed,
-                            cancelled=lambda: cancelled() or self._stop_requested)
+            stop = lambda: cancelled() or self._stop_requested  # noqa: E731
+            if path == "arc":
+                self._send_arc(via, targets, blend, cancelled=stop)
+            else:
+                self._send_move(self.PATH_COMP[path], path, self._pose_text(targets, blend), actual_speed,
+                                cancelled=stop)
+        elif path == "arc":
+            self._send_arc(via, targets, blend)
         else:
             self._send_move(self.PATH_COMP[path], path, self._pose_text(targets, blend), actual_speed)
         return f"{path.capitalize()} move queued"
 
-    def move_joints(self, targets, speed, path="joint", blend=False):
-        if path not in self.PATH_COMP:
+    def _check_path(self, path, via, start, speed):
+        if path not in self.PATHS:
             raise MotionRejected(f"Unknown path type {path!r}")
-        comp = self.PATH_COMP[path]
+        if path != "arc":
+            return None
+        if via is None:
+            raise MotionRejected("Arc move without a via point; no move sent")
+        return validate_move(via, start, speed)
+
+    def move_joints(self, targets, speed, path="joint", blend=False, via=None):
+        if path not in self.PATHS:
+            raise MotionRejected(f"Unknown path type {path!r}")
+        if path == "arc" and via is None:
+            raise MotionRejected("Arc move without a via point; no move sent")
         self._require_connection()
         if self._motion_active or self._motion_uncertain:
             raise MotionRejected("A move is already active or its outcome is uncertain")
@@ -429,27 +544,49 @@ class DensoRobotClient:
             raise MotionRejected(status.reason)
         actual_speed = self._set_run_speed(speed)
         # Recheck after prerequisite reads/speed update.
-        targets = validate_move(targets, self.get_joint_positions(), speed)
+        current = self.get_joint_positions()
+        targets = validate_move(targets, current, speed)
         self._stop_requested = self._continuous = False
         self._skips = 0
         self._run_speed = actual_speed
-        self._send_move(comp, path, self._pose_text(targets, blend), actual_speed)
+        if path == "arc":
+            self._send_arc(validate_move(via, current, speed), targets, blend)
+        else:
+            self._send_move(self.PATH_COMP[path], path, self._pose_text(targets, blend), actual_speed)
         return f"{path.capitalize()} move accepted; waiting for controller MotionComp"
 
     def _set_run_speed(self, speed):
-        """Confirm no motion is running, then set and verify the external speed."""
+        """Confirm no motion is running, then set and verify the external speed
+        and, when `acceleration` is set, the external acceleration/deceleration."""
         if self._client.robot_execute(self._robot, "MotionComp") != 1:
             raise MotionRejected("Controller already has a motion in progress")
-        # RC7 Guide pp.53-54: ExtSpeed takes VT_ARRAY|VT_R4. Only the speed
-        # element is supplied; acceleration/deceleration remain untouched.
+        # RC7 Guide pp.53-54: ExtSpeed takes VT_ARRAY|VT_R4: [speed, accel, decel].
+        # Measured on this RC7 (2026-12-02): with the speed alone, the controller
+        # sets external acceleration and deceleration to speed² / 100 (10% -> 1%).
         existing = self._robot_value("@EXTSPEED")
         if not isinstance(existing, (int, float)) or not 0.1 <= existing <= 100.0:
             raise MotionRejected(f"Invalid external speed feedback: {existing!r}")
-        # The UI speed is an explicit controller-wide external-speed request.
-        # Earlier commissioning code only allowed reductions, which left an
-        # old 1% value in force when the user later selected 100%.
-        if abs(existing - speed) > 1e-5:
-            self._client.robot_execute(self._robot, "ExtSpeed", [c_float(speed)])
+        accel = self.acceleration
+        if accel is None:
+            # Automatic: the speed alone, which also resets an explicit acceleration.
+            # The UI speed is an explicit controller-wide external-speed request.
+            # Earlier commissioning code only allowed reductions, which left an
+            # old 1% value in force when the user later selected 100%.
+            if abs(existing - speed) > 1e-5 or self._explicit_accel:
+                self._client.robot_execute(self._robot, "ExtSpeed", [c_float(speed)])
+                self._explicit_accel = False
+        else:
+            if not 1.0 <= accel <= 100.0:
+                raise MotionRejected(f"Invalid acceleration setting {accel!r}; no move sent")
+            current = (existing, self._robot_value("@EXTACCEL"), self._robot_value("@EXTDECEL"))
+            if any(not isinstance(v, (int, float)) or abs(v - want) > 1e-3
+                   for v, want in zip(current, (speed, accel, accel))):
+                self._client.robot_execute(self._robot, "ExtSpeed",
+                                           [c_float(speed), c_float(accel), c_float(accel)])
+            self._explicit_accel = True
+            actual = (self._robot_value("@EXTACCEL"), self._robot_value("@EXTDECEL"))
+            if any(not isinstance(v, (int, float)) or abs(v - accel) > 1e-3 for v in actual):
+                raise MotionRejected(f"External acceleration verification failed ({actual!r}); no move sent")
         actual_speed = self._robot_value("@EXTSPEED")
         if not isinstance(actual_speed, (int, float)) or not 0.1 <= actual_speed <= 100.0 \
                 or abs(actual_speed - speed) > 1e-3:
@@ -606,6 +743,10 @@ class DensoRobotClient:
         # MotionSkip is documented on p.55; it aborts current RobSlave motion.
         LOG.info("Sending RC7 MotionSkip (software stop request)")
         self._stop_requested = True  # Before sending: no more continuous moves.
+        try:
+            self._withdraw_arc()
+        except Exception:
+            LOG.exception("Could not check for an arc move waiting in RobSlave")
         # With a continuous move waiting, the RC7 replies busy until it starts; the
         # retry then aborts that move.
         self._motion_skip(self.SKIP_WAIT_S)

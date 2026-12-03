@@ -29,6 +29,21 @@ class RobotWorker(QObject):
         self.collision_checker = collision_checker
         self.collision_guard_enabled = collision_guard_enabled
         self._move_cancelled = Event()
+        # Targets of a run whose whole path was already self-collision checked (plotter
+        # track checked at Generate); their per-move check is skipped.
+        self._prechecked = frozenset()
+
+    @staticmethod
+    def _key(targets):
+        return tuple(round(float(v), 6) for v in targets[:6])
+
+    @Slot(object)
+    def set_prechecked(self, targets):
+        """Targets whose path was checked in advance; None or empty clears the list."""
+        self._prechecked = frozenset(self._key(t) for t in targets) if targets else frozenset()
+
+    def _is_prechecked(self, targets):
+        return self._key(targets) in self._prechecked
 
     @Slot()
     def prepare_move(self):
@@ -49,10 +64,13 @@ class RobotWorker(QObject):
         self.collision_guard_enabled = enabled
 
     def _validate_collision_path(self, current, targets, path="joint"):
-        if not self.collision_guard_enabled:
+        if not self.collision_guard_enabled or self._is_prechecked(targets):
             return
         if self.collision_checker is None:
             raise MotionRejected("Self-collision guard unavailable; no move sent")
+        if path == "arc":
+            raise MotionRejected("The self-collision guard checks arc moves only as part of a "
+                                 "track checked in advance; no move sent")
         try:
             options = {"cancelled": self._move_cancelled.is_set}
             if path != "joint":
@@ -187,7 +205,8 @@ class RobotWorker(QObject):
             self.motor_finished.emit()
 
     @Slot(object, object, float, str, bool)
-    def queue_move(self, targets, start, speed, path, blend):
+    @Slot(object, object, float, str, bool, object)
+    def queue_move(self, targets, start, speed, path, blend, via=None):
         """Continuous motion: send the next move while the previous one runs.
 
         The robot is moving, so the path is checked from the previous target
@@ -199,9 +218,12 @@ class RobotWorker(QObject):
                 raise MotionRejected("robot disconnected")
             self._check_move_cancelled()
             validate_move(targets, start, speed)
-            if self.collision_guard_enabled:
+            if self.collision_guard_enabled and not self._is_prechecked(targets):
                 if self.collision_checker is None:
                     raise MotionRejected("Self-collision guard unavailable; no move sent")
+                if path == "arc":
+                    raise MotionRejected("The self-collision guard checks arc moves only as part of a "
+                                         "track checked in advance; no move sent")
                 options = {"cancelled": self._move_cancelled.is_set}
                 if path != "joint":
                     options["path"] = path
@@ -212,8 +234,9 @@ class RobotWorker(QObject):
                 except Exception as exc:
                     raise MotionRejected(f"Self-collision check failed; no move sent: {exc}") from exc
             self._check_move_cancelled()
+            options = {"via": via} if path == "arc" else {}
             self.client.queue_move(targets, start, speed, path=path, blend=blend,
-                                   cancelled=self._move_cancelled.is_set)
+                                   cancelled=self._move_cancelled.is_set, **options)
             accepted = True
         except (ValueError, MotionRejected) as exc:
             self.message.emit(f"Continuous move rejected: {exc}")
@@ -229,7 +252,8 @@ class RobotWorker(QObject):
     @Slot(object, float)
     @Slot(object, float, str)
     @Slot(object, float, str, bool)
-    def move(self, targets, speed, path="joint", blend=False):
+    @Slot(object, float, str, bool, object)
+    def move(self, targets, speed, path="joint", blend=False, via=None):
         if not self.client.is_connected():
             self.message.emit("Move rejected: robot disconnected")
             self.move_result.emit(False)
@@ -237,8 +261,10 @@ class RobotWorker(QObject):
             return
         accepted = False
         try:
-            if path not in ("joint", "linear"):
+            if path not in ("joint", "linear", "arc"):
                 raise MotionRejected(f"Unknown path type {path!r}")
+            if path == "arc" and via is None:
+                raise MotionRejected("Arc move without a via point")
             # Validate the requested target before changing motor state.
             current = self.client.get_joint_positions()
             validate_move(targets, current, speed)
@@ -261,6 +287,8 @@ class RobotWorker(QObject):
             options = {"path": path} if path != "joint" else {}
             if blend:
                 options["blend"] = True
+            if path == "arc":
+                options["via"] = via
             self.message.emit(self.client.move_joints(targets, speed, **options))
             accepted = True
             self.state.emit(self.read_state())
@@ -273,6 +301,11 @@ class RobotWorker(QObject):
         finally:
             self.move_result.emit(accepted)
             self.request_finished.emit()
+
+    @Slot(object)
+    def set_acceleration(self, percent):
+        """External acceleration/deceleration (%) for the next run; None = automatic."""
+        self.client.acceleration = percent
 
     @Slot(object, float, object)
     def run_test(self, steps, speed, start):

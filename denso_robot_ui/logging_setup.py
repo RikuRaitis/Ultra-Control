@@ -1,12 +1,15 @@
 """Application logging: a size-limited rotating file plus the console."""
 import logging
 from logging.handlers import RotatingFileHandler
+import os
 from pathlib import Path
 import sys
 import threading
 
 LOG_DIR = Path(__file__).resolve().parent / "logs"
-LOG_FILE = LOG_DIR / "app.log"
+# Tests set ULTRA_CONTROL_LOG_FILE (denso_robot_ui/tests/__init__.py) so that their
+# windows, mock robots and subprocesses never write into the application's log.
+LOG_FILE = Path(os.environ.get("ULTRA_CONTROL_LOG_FILE") or LOG_DIR / "app.log")
 # Total disk use stays at or below 10 MB: app.log (5 MB) + one backup app.log.1 (5 MB).
 MAX_TOTAL_BYTES = 10 * 1024 * 1024
 BACKUP_COUNT = 1

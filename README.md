@@ -112,8 +112,18 @@ preferences and are not restored.
     corner or curve segment.
   - Linear moves use RC7 `comp=2` with the J6 flange; see *Path type* below. Test a plot
     at low speed with the pen lifted first (raise the drawing Z).
+  - *Draw curves as arcs (Move C)* (on by default) fits lines and circular arcs to each
+    line of the drawing, all within the line tolerance, and draws each arc as one true arc
+    instead of many short straight pieces. The track summary shows how many arcs it has.
+    The b-CAP server refuses arc moves (`Robot_Move` comp 3), so the app writes them
+    straight into RobSlave's own command variables (`J2` via, `J3` end, `T0` command
+    1002), the way the server sends its own moves. Arcs are accurate at about 10% speed
+    (under 0.5 mm on 10–20 mm circles); faster, the pen cuts inside tight curves by
+    millimetres. With the self-collision guard on, arcs run only as part of a track checked
+    at Generate. See [PenPlotterPlan.md](PenPlotterPlan.md).
   - Saved as `PLOTTER_FILE`, `PLOTTER_DRAWING`, `PLOTTER_PLACEMENT`, `PLOTTER_PEN_AXIS`,
-    `PLOTTER_START_LIFT_MM`, `PLOTTER_TRAVEL_LIFT_MM` and `PLOTTER_SIM_SPEED_MM_S`.
+    `PLOTTER_START_LIFT_MM`, `PLOTTER_TRAVEL_LIFT_MM`, `PLOTTER_SIM_SPEED_MM_S` and
+    `PLOTTER_ARCS`.
   - After updating, install the new libraries on the control PC with the `pip install -r`
     command above.
 - **Status bar and log file**: the latest message is shown in the status bar
@@ -165,6 +175,12 @@ preferences and are not restored.
   not an exact boundary or a validated path from the current pose or between grid
   points. Move separately checks a sampled joint-interpolated path to the
   requested target. Drawing does not change targets or move the robot.
+- **Acceleration** (Motion box, next to Speed limit): external acceleration and
+  deceleration for every move, sent with the speed as `ExtSpeed [speed, accel, decel]`
+  and verified before moving. Default 50%; **Auto** (0) sends the speed alone, and the
+  RC7 then uses speed² / 100 (only 1% at 10% speed). Measured on a short plotter curve
+  at 10% speed: 3.05 s on Auto, 0.78 s at 50%. Saved as `ACCELERATION_PERCENT`.
+  See [PenPlotterPlan.md](PenPlotterPlan.md) for the measurements.
 - **Test** tab (experimental): tries DENSO free-curve motion (`Move S`) on the RC7 and
   compares it with the Plotter's chain of linear moves (`@P` pass motion) on a small
   S-curve from the current position (orientation kept). Steps: **Use current position

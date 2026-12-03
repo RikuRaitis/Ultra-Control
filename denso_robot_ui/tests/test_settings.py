@@ -54,6 +54,7 @@ class SettingsTests(unittest.TestCase):
                     window.show_points.setChecked(False)
                     window.plotter.load_file(str(drawing))
                     window.plotter.travel_lift.setValue(7)
+                    window.plotter.arcs.setChecked(False)
                     window.plotter.place_spins["rz"].setValue(30)
                     window.cartesian_at_tool.setChecked(False)
                     window.path_type.setCurrentIndex(window.path_type.findData("linear"))
@@ -80,6 +81,7 @@ class SettingsTests(unittest.TestCase):
                 self.assertFalse(saved["SHOW_TOOL_AXES"])
                 self.assertFalse(saved["SHOW_POINTS"])
                 self.assertEqual(saved["PLOTTER_TRAVEL_LIFT_MM"], 7)
+                self.assertFalse(saved["PLOTTER_ARCS"])
                 self.assertEqual(saved["PLOTTER_PLACEMENT"]["rz"], 30)
                 self.assertEqual(saved["PLOTTER_DRAWING"]["name"], "square.svg")
                 self.assertEqual(saved["PLOTTER_FILE"], str(drawing))
@@ -124,6 +126,7 @@ assert not restored.show_tcp_axes.isChecked()
 assert not restored.show_tool_axes.isChecked()
 assert not restored.show_points.isChecked()
 assert restored.plotter.travel_lift.value() == 7
+assert not restored.plotter.arcs.isChecked()
 assert restored.plotter.place_spins["rz"].value() == 30
 assert restored.plotter.drawing is not None and len(restored.plotter.drawing.strokes) == 1
 assert restored.plotter.file_label.text().startswith("square.svg: 1 lines, 20.0 × 10.0 mm"), restored.plotter.file_label.text()

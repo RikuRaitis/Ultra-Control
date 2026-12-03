@@ -62,10 +62,14 @@ class FeedbackToggle(QPushButton):
 class UltraWindow(QMainWindow):
     connect_requested = Signal(str, int, int); disconnect_requested = Signal(); rate_requested = Signal(int)
     robs_slave_requested = Signal(bool); motor_requested = Signal(bool)
-    blend_move_requested = Signal(object, float, str, bool)  # Continuous motion: first move of a chain.
-    queue_move_requested = Signal(object, object, float, str, bool)  # Continuous motion: following moves.
+    # Continuous motion: first move of a chain; also every arc move (last value: via joints or None).
+    blend_move_requested = Signal(object, float, str, bool, object)
+    # Continuous motion: following moves (target, previous target, speed, path, blend, via).
+    queue_move_requested = Signal(object, object, float, str, bool, object)
     move_requested = Signal(object, float, str); halt_requested = Signal(); shutdown_requested = Signal()
     collision_guard_requested = Signal(bool)
+    acceleration_requested = Signal(object)  # Percent, or None for automatic.
+    prechecked_requested = Signal(object)    # Targets whose path was checked in advance.
 
     def __init__(self, client, mock=False):
         super().__init__(); self.client = client; self.mock = mock
@@ -218,9 +222,18 @@ class UltraWindow(QMainWindow):
         self.speed=QDoubleSpinBox(); self.speed.setRange(.1,config.MAX_MOTION_SPEED_PERCENT); self.speed.setValue(config.DEFAULT_SPEED_PERCENT); self.speed.setSuffix(" %")
         g.addWidget(QLabel("Speed limit"),1,0); g.addWidget(self.speed,1,1)
         self.execute=QPushButton("Move to target")
-        g.addWidget(self.execute,1,2,1,2)
+        g.addWidget(self.execute,1,2,2,2)
+        self.acceleration=QSpinBox(); self.acceleration.setRange(0,100); self.acceleration.setSuffix(" %")
+        self.acceleration.setSpecialValueText("Auto (speed²/100)")
+        self.acceleration.setValue(int(getattr(config, "ACCELERATION_PERCENT", 50)))
+        self.acceleration.setToolTip(
+            "External acceleration and deceleration for every move, sent with the speed.\n"
+            "Auto (0): the controller's default, speed² / 100 — only 1% at 10% speed, which makes\n"
+            "short moves very slow. Measured: an 8-move plotter curve at 10% speed took 3.05 s on Auto\n"
+            "and 0.78 s at 50%. Higher values make starts and stops more abrupt.")
+        g.addWidget(QLabel("Acceleration"),2,0); g.addWidget(self.acceleration,2,1)
         self.readiness=QLabel("Connect to read readiness"); self.readiness.setWordWrap(True)
-        g.addWidget(self.readiness,2,0,1,4)
+        g.addWidget(self.readiness,3,0,1,4)
         self.self_collision_guard = QCheckBox("Self-collision guard (approximate)")
         self.self_collision_guard.setChecked(config.SELF_COLLISION_GUARD_ENABLED)
         self.self_collision_guard.setToolTip(
@@ -228,10 +241,10 @@ class UltraWindow(QMainWindow):
             "Adjacent links, tooling and surroundings are excluded; controller motion may differ. "
             "This is an additional model check, not a safety guarantee.")
         self.self_collision_guard.toggled.connect(self._collision_guard_changed)
-        g.addWidget(self.self_collision_guard,3,0,1,4)
+        g.addWidget(self.self_collision_guard,4,0,1,4)
         self.collision_status = QLabel()
         self.collision_status.setWordWrap(True)
-        g.addWidget(self.collision_status,4,0,1,4)
+        g.addWidget(self.collision_status,5,0,1,4)
         self.execute.clicked.connect(self.move_or_stop)
 
     def _points_box(self):
@@ -475,12 +488,20 @@ class UltraWindow(QMainWindow):
                      f"({self.path_type.currentText()}, {self.speed.value():g}%)")
         self._send_sequence_move()
 
-    def start_moves(self, kind, names, joints, paths, status_label, on_move=None, blends=None):
+    def start_moves(self, kind, names, joints, paths, status_label, on_move=None, blends=None,
+                    prechecked=False, trust_motion_complete=False, vias=None):
         """Run joint targets in order, each with its own path type (used by the plotter).
+        Path "arc" moves need vias[i]: the joint position the arc passes through.
 
         Uses the same engine as point runs: every move waits until the robot has
         settled on its target, and Stop, a rejected move or lost feedback ends the run.
         on_move(index) is called when the robot starts each move.
+
+        prechecked: the path through moves 1.. was self-collision checked in advance
+        (the first move, from the live pose, is still checked by the worker).
+        trust_motion_complete: advance as soon as the controller reports the move
+        complete (MotionComp), without waiting for the reported pose to settle; the
+        pose feedback lags the controller by about 70 ms.
 
         blends[i] (continuous motion) lets move i pass into move i + 1: the next move
         is sent while move i runs, and at most one move waits behind the running one.
@@ -495,7 +516,11 @@ class UltraWindow(QMainWindow):
         self.sequence = {"names": list(names), "joints": [list(j) for j in joints], "paths": list(paths),
                          "index": 0, "repeat": False, "cycle": 1, "phase": "idle", "kind": kind,
                          "moved": False, "noun": "", "status": status_label, "on_move": on_move,
-                         "blends": list(blends) if blends and any(blends) else None}
+                         "blends": list(blends) if blends and any(blends) else None,
+                         "trust_comp": trust_motion_complete, "prechecked": prechecked,
+                         "vias": list(vias) if vias else [None] * len(joints)}
+        if prechecked:
+            self.prechecked_requested.emit([tuple(j) for j in joints[1:]])
         continuous = ", continuous" if self.sequence["blends"] else ""
         self.message(f"{kind}: {len(joints)} moves ({self.speed.value():g}%{continuous})")
         self._send_sequence_move()
@@ -530,10 +555,17 @@ class UltraWindow(QMainWindow):
         self._update_sequence_status()
         self.move_pending = True; self._update_controls()
         path = seq["paths"][seq["index"]] if "paths" in seq else self.path_type.currentData()
-        if self._blends_after(seq, seq["index"]):
-            self.blend_move_requested.emit(tuple(joints), self.speed.value(), path, True)
+        blend = self._blends_after(seq, seq["index"])
+        if blend or path == "arc":
+            self.blend_move_requested.emit(tuple(joints), self.speed.value(), path, blend,
+                                           self._via(seq, seq["index"]))
         else:
             self.move_requested.emit(tuple(joints), self.speed.value(), path)
+
+    @staticmethod
+    def _via(seq, index):
+        via = seq.get("vias", [None] * (index + 1))[index]
+        return tuple(via) if via is not None else None
 
     @staticmethod
     def _blends_after(seq, index):
@@ -557,7 +589,7 @@ class UltraWindow(QMainWindow):
         self.move_pending = True; self._update_controls()
         self.queue_move_requested.emit(tuple(seq["joints"][following]), tuple(seq["joints"][sent]),
                                        self.speed.value(), seq["paths"][following],
-                                       self._blends_after(seq, following))
+                                       self._blends_after(seq, following), self._via(seq, following))
 
     def _track_chain(self, joints):
         """Follow the robot through queued moves: it has started the next move once it
@@ -594,6 +626,9 @@ class UltraWindow(QMainWindow):
     def _sequence_feedback(self, joints):
         """Advance once the robot has settled on the point after MotionComp."""
         seq = self.sequence
+        if seq.get("trust_comp"):
+            self._advance_sequence()  # MotionComp is the controller's completion signal.
+            return
         target = seq["joints"][seq["index"]]
         error = max(abs(a - b) for a, b in zip(joints[:6], target))
         last, seq["last_joints"] = seq.get("last_joints"), tuple(joints[:6])
@@ -629,9 +664,13 @@ class UltraWindow(QMainWindow):
         if seq is not None:
             if seq.get("fast_poll"):
                 self.rate_requested.emit(self.rate.value())
+            if seq.get("prechecked"):
+                self.prechecked_requested.emit(None)
             text = f"{seq['kind']} {reason}"
             seq.get("status", self.sequence_status).setText(text)
             self.message(text, logging.WARNING if warning else logging.INFO)
+            if hasattr(self, "plotter"):
+                self.plotter.run_ended(seq["kind"], text, warning and reason != "stopped by user")
         self._update_controls()
 
     def _update_sequence_status(self):
@@ -840,10 +879,18 @@ class UltraWindow(QMainWindow):
             opacity_layout.addWidget(slider, row * 2 + 1, 0, 1, 2)
         self.robot_view.overlay_layout.insertWidget(3, opacity_controls)
 
+    def _acceleration_changed(self, value):
+        # Applied when the next move or run sets the external speed.
+        self.acceleration_requested.emit(float(value) if value else None)
+
     def _start_worker(self):
         self.thread=QThread(self); self.worker=RobotWorker(
             self.client, self._collision_checker, self.self_collision_guard.isChecked()); self.worker.moveToThread(self.thread)
         self.collision_guard_requested.connect(self.worker.set_collision_guard)
+        self.acceleration_requested.connect(self.worker.set_acceleration)
+        self.prechecked_requested.connect(self.worker.set_prechecked)
+        self.acceleration.valueChanged.connect(self._acceleration_changed)
+        self._acceleration_changed(self.acceleration.value())
         self.move_requested.connect(self.worker.prepare_move, Qt.DirectConnection)
         self.blend_move_requested.connect(self.worker.prepare_move, Qt.DirectConnection)
         self.queue_move_requested.connect(self.worker.prepare_move, Qt.DirectConnection)
@@ -1069,6 +1116,7 @@ class UltraWindow(QMainWindow):
             CONTROLLER_PORT=self.port.value(),
             POLL_HZ=self.rate.value(),
             DEFAULT_SPEED_PERCENT=self.speed.value(),
+            ACCELERATION_PERCENT=self.acceleration.value(),
             SHOW_JOINT_CENTERS=self.show_joint_centers.isChecked(),
             SHOW_TCP_AXES=self.show_tcp_axes.isChecked(),
             LIVE_ROBOT_OPACITY=self.live_opacity.value() / 100.0,

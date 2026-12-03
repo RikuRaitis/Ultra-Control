@@ -222,9 +222,21 @@ class PlotterTabTests(unittest.TestCase):
             time.sleep(0.01)
         self.assertTrue(condition(), "Timed out waiting for Qt condition")
 
+    def test_plot_stopped_by_a_problem_is_shown(self):
+        plotter = self.plotter
+        plotter.run_ended("Plot", "Plot continuous move to line 2/8 was rejected", True)
+        self.assertIn("e45b4a", plotter.track_status.styleSheet())
+        self.assertTrue(plotter._stop_box.isVisible())
+        self.assertIn("line 2/8", plotter._stop_box.text())
+        plotter._stop_box.close()
+        plotter.run_ended("Plot", "Plot stopped by user", False)
+        self.assertEqual(plotter.track_status.styleSheet(), "")
+        plotter.run_ended("Run", "Run stopped", True)  # Point runs are not the plotter's.
+        self.assertEqual(plotter.track_status.styleSheet(), "")
+
     def test_load_place_generate_and_simulate(self):
         plotter, view = self.plotter, self.window.robot_view
-        self.assertEqual(self.window.tabs.tabText(self.window.tabs.count() - 1), "Plotter")
+        self.assertEqual(self.window.tabs.tabText(self.window.tabs.indexOf(plotter)), "Plotter")
         self.assertFalse(plotter.generate_button.isEnabled())
         plotter.load_file(str(self.svg))
         self.assertIn("1 lines, 20.0 × 10.0 mm", plotter.file_label.text())
@@ -389,6 +401,7 @@ class PlotterTabTests(unittest.TestCase):
                            f'viewBox="0 0 40 40"><path d="{path}"/></svg>'.encode())
         plotter.load_file(str(circle))
         plotter.continuous.setChecked(True)
+        plotter.arcs.setChecked(False)  # This test is about the chain of straight pieces.
         self.assertTrue(plotter.settings()["PLOTTER_CONTINUOUS"])
         queued = []
         original = client.queue_move
@@ -417,6 +430,39 @@ class PlotterTabTests(unittest.TestCase):
         plotter.plot_button.click()
         self.assertFalse(plotter.plotting)
         self.wait_for(lambda: client._target is None and not client._queue, timeout=5)
+
+    def test_plot_draws_curves_as_arcs(self):
+        window, plotter = self.window, self.plotter
+        client = window.client
+        window.self_collision_guard.setChecked(False)
+        window.speed.setValue(100)
+        circle = Path(self.directory.name) / "round.svg"
+        circle.write_bytes(b'<svg xmlns="http://www.w3.org/2000/svg" width="40mm" height="40mm" '
+                           b'viewBox="0 0 40 40"><circle cx="20" cy="20" r="15"/></svg>')
+        plotter.load_file(str(circle))
+        plotter.continuous.setChecked(True)
+        plotter.arcs.setChecked(True)
+        self.assertTrue(plotter.settings()["PLOTTER_ARCS"])
+        sent = []
+        for name in ("move_joints", "queue_move"):
+            original = getattr(client, name)
+            setattr(client, name, lambda *args, _original=original, **kwargs: (
+                sent.append((kwargs.get("path", "joint"), kwargs.get("via"))), _original(*args, **kwargs))[1])
+        window.connection_button.click()
+        self.wait_for(lambda: window.have_state, timeout=10)
+        plotter.generate_track()
+        self.wait_for(lambda: plotter.worker is None, timeout=60)
+        self.assertTrue(plotter.solution.reachable, plotter.track_status.text())
+        self.assertIn("2 arcs", plotter.track_status.text())
+        moves = robot_moves(plotter.track, plotter.solution, continuous=True)
+        plotter.plot_button.click()
+        self.wait_for(lambda: window.sequence is None, timeout=120)
+        self.assertEqual(plotter.track_status.text(), "Plot complete")
+        arcs = [via for path, via in sent if path == "arc"]
+        self.assertEqual(len(arcs), 2)
+        expected = [m.via for m in moves if m.path == "arc"]
+        np.testing.assert_allclose(np.array(arcs, float), np.array(expected), atol=1e-9)
+        np.testing.assert_allclose(window.snapshot.joints, plotter.solution.joints[-1], atol=0.1)
 
     def test_stop_ends_plot(self):
         window, plotter = self.window, self.plotter

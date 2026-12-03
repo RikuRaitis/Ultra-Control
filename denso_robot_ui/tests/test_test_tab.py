@@ -65,14 +65,46 @@ class ClientTests(unittest.TestCase):
             getattr(self.wire, name).side_effect = lambda handle, name, option: name
         self.wire.variable_getvalue.side_effect = lambda handle: self.values[handle]
         self.comp = 1
+        self.sent = []
+        self.values.update({"@EXTACCEL": 25.0, "@EXTDECEL": 25.0})
         def execute(robot, command, param=None):
             if command == "MotionComp":
                 return self.comp
             if command == "ExtSpeed":
+                self.sent.append([p.value for p in param])
                 self.values["@EXTSPEED"] = param[0].value
+                # Measured RC7 rule: the speed alone sets accel/decel to speed² / 100.
+                accel = param[1].value if len(param) > 1 else param[0].value ** 2 / 100
+                decel = param[2].value if len(param) > 2 else accel
+                self.values["@EXTACCEL"], self.values["@EXTDECEL"] = accel, decel
         self.wire.robot_execute.side_effect = execute
         self.client = DensoRobotClient()
         self.client.connect("fake", 5007)
+
+    def test_acceleration_is_sent_with_speed_and_auto_resets_it(self):
+        # Auto: the speed alone, sent once per session even when the speed matches,
+        # because another client may have left an explicit acceleration.
+        self.client.test_prepare(50.0)
+        self.assertEqual(self.sent, [[50.0]])
+        self.assertEqual(self.values["@EXTACCEL"], 25.0)
+        self.client.test_prepare(50.0)
+        self.assertEqual(len(self.sent), 1)  # Nothing changed: nothing sent.
+        # Explicit: all three values, verified; unchanged values are not resent.
+        self.client.acceleration = 60.0
+        self.client.test_prepare(10.0)
+        self.assertEqual(self.sent[-1], [10.0, 60.0, 60.0])
+        self.client.test_prepare(10.0)
+        self.assertEqual(len(self.sent), 2)
+        # Back to Auto: the speed alone resets acceleration to speed² / 100.
+        self.client.acceleration = None
+        self.client.test_prepare(10.0)
+        self.assertEqual(self.sent[-1], [10.0])
+        self.assertEqual(self.values["@EXTACCEL"], 1.0)
+        # A controller that does not take the acceleration blocks the move.
+        self.client.acceleration = 60.0
+        self.wire.robot_execute.side_effect = lambda robot, command, param=None: 1 if command == "MotionComp" else None
+        with self.assertRaises(MotionRejected):
+            self.client.test_prepare(10.0)
 
     def test_refused_move_is_rejected_not_uncertain(self):
         self.client.test_prepare(10.0)

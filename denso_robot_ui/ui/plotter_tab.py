@@ -9,13 +9,13 @@ from pathlib import Path
 import numpy as np
 from PySide6.QtCore import QThread, QTimer, Qt, Signal, QSignalBlocker
 from PySide6.QtWidgets import (QCheckBox, QComboBox,QDoubleSpinBox, QFileDialog, QGridLayout, QGroupBox,
-                               QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget)
+                               QHBoxLayout, QLabel, QMessageBox, QPushButton, QVBoxLayout, QWidget)
 from scipy.spatial.transform import Rotation
 
 from .. import config
 from ..plotter.drawing import DrawingError, parse_drawing
 from ..plotter.track import (MAX_BLEND_CORNER_DEG, SIMPLIFY_MM, Placement, build_track, outline, place,
-                             robot_moves, solve_track)
+                             robot_moves, solve_track, check_track_collisions)
 
 LOG = logging.getLogger(__name__)
 PEN_AXES = (("Tool Z", 2), ("Tool X", 0), ("Tool Y", 1))
@@ -32,17 +32,29 @@ class TrackWorker(QThread):
     solved = Signal(object)
     failed = Signal(str)
 
-    def __init__(self, model, track, seed, tool_offset_m, pen_axis, pen_direction, parent=None):
+    checking = Signal()  # Solving done; the self-collision check of the track starts.
+
+    def __init__(self, model, track, seed, tool_offset_m, pen_axis, pen_direction, parent=None,
+                 collision_checker=None):
         super().__init__(parent)
         self.arguments = (model, track, list(seed), np.array(tool_offset_m), pen_axis,
                           np.array(pen_direction), dict(config.JOINT_LIMITS))
+        self.track = track
+        self.collision_checker = collision_checker
 
     def run(self):
         try:
             solution = solve_track(*self.arguments, cancelled=self.isInterruptionRequested,
                                    progress=self.progress.emit)
-            if solution is not None:
-                self.solved.emit(solution)
+            if solution is None:
+                return
+            if solution.reachable and self.collision_checker is not None:
+                self.checking.emit()
+                if not check_track_collisions(self.collision_checker, self.track, solution,
+                                              cancelled=self.isInterruptionRequested,
+                                              progress=self.progress.emit):
+                    return
+            self.solved.emit(solution)
         except Exception as exc:  # Reported to the user; never crash the UI thread.
             LOG.exception("Track generation failed")
             self.failed.emit(str(exc))
@@ -164,9 +176,16 @@ class PlotterTab(QWidget):
         t.addWidget(self.generate_button, 0, 0); t.addWidget(self.simulate_button, 0, 1)
         t.addWidget(QLabel("Line tolerance"), 1, 0); t.addWidget(self.tolerance, 1, 1)
         t.addWidget(QLabel("Simulation speed"), 2, 0); t.addWidget(self.sim_speed, 2, 1)
+        self.arcs = QCheckBox("Draw curves as arcs (Move C)")
+        self.arcs.setChecked(bool(getattr(config, "PLOTTER_ARCS", True)))
+        self.arcs.setToolTip(
+            "Fit circular arcs to curves (within the line tolerance) and draw them as true arcs "
+            "instead of short straight pieces: smoother curves at an even pen speed. Arcs are most "
+            "accurate at about 10% speed; faster, the pen cuts inside tight curves.")
+        t.addWidget(self.arcs, 3, 0, 1, 2)
         self.track_status = QLabel("Load a drawing to start.")
         self.track_status.setWordWrap(True)
-        t.addWidget(self.track_status, 3, 0, 1, 2)
+        t.addWidget(self.track_status, 4, 0, 1, 2)
         layout.addWidget(track_box)
 
         robot_box = QGroupBox("Robot"); r = QGridLayout(robot_box)
@@ -174,7 +193,8 @@ class PlotterTab(QWidget):
         self.start_button.setToolTip("Joint move to the track start, the start lift above the first line.")
         self.plot_button = QPushButton("Plot on robot")
         self.plot_button.setToolTip("Run the track on the robot: a joint move to the start position, "
-                                    "then linear moves for pen down, the lines, pen up and travel.")
+                                    "then linear moves for pen down, the lines, pen up and travel, and "
+                                    "arc moves (Move C) for curves when arcs are on.")
         r.addWidget(self.start_button, 0, 0); r.addWidget(self.plot_button, 0, 1)
         self.continuous = QCheckBox("Continuous motion along lines (experimental)")
         self.continuous.setChecked(bool(getattr(config, "PLOTTER_CONTINUOUS", False)))
@@ -206,6 +226,7 @@ class PlotterTab(QWidget):
         for widget in (self.start_lift, self.travel_lift, self.tolerance):
             widget.valueChanged.connect(lambda *_: self.invalidate_track())
         self.pen_axis.currentIndexChanged.connect(lambda *_: self.invalidate_track())
+        self.arcs.toggled.connect(lambda *_: self.invalidate_track())
         self.generate_button.clicked.connect(self.generate_or_cancel)
         self.simulate_button.clicked.connect(self.simulate_or_stop)
         self.start_button.clicked.connect(lambda: self.run_on_robot(start_only=True))
@@ -404,13 +425,21 @@ class PlotterTab(QWidget):
         placement = self.placement()
         strokes = place(self.drawing.strokes, self.drawing.center, placement)
         self.track = build_track(strokes, placement.normal(), self.start_lift.value(), self.travel_lift.value(),
-                                 tolerance=self.tolerance.value())
+                                 tolerance=self.tolerance.value(), arcs=self.arcs.isChecked())
         self.view.set_plotter_layer("track_up", _runs(self.track.points, self.track.down, False))
         seed = self.window._run_seed()
+        guard = self.window.self_collision_guard.isChecked()
+        checker = self.window._collision_checker if guard else None
+        if guard and checker is None:
+            self.track_status.setText("Self-collision guard unavailable; switch it off to plot.")
+            return
         self.worker = TrackWorker(self.view.model, self.track, seed, self.view.tool_offset,
-                                  self.pen_axis.currentData(), -placement.normal(), self)
+                                  self.pen_axis.currentData(), -placement.normal(), self,
+                                  collision_checker=checker)
+        self._work = "Solving"
+        self.worker.checking.connect(lambda: setattr(self, "_work", "Checking self-collision on"))
         self.worker.progress.connect(lambda percent: self.track_status.setText(
-            f"Solving {len(self.track.points)} waypoints… {percent}%"))
+            f"{self._work} {len(self.track.points)} waypoints… {percent}%"))
         self.worker.solved.connect(self._track_solved)
         self.worker.failed.connect(lambda text: self.window.message(f"Track generation failed: {text}"))
         self.worker.finished.connect(self._worker_finished)
@@ -439,7 +468,9 @@ class PlotterTab(QWidget):
         self.view.set_plotter_layer("track_down", _runs(track.points, track.down, True))
         self.view.set_plotter_layer("track_up", _runs(track.points, track.down, False))
         self.view.set_plotter_layer("track_bad", track.points[solution.failed])
-        summary = (f"{track.stroke_count} lines, {len(track.points)} waypoints, "
+        moves = int(track.key.sum()) - 1
+        arcs = int((track.via >= 0).sum()) if track.via is not None else 0
+        summary = (f"{track.stroke_count} lines, {moves} robot moves ({arcs} arcs), {len(track.points)} waypoints, "
                    f"{track.draw_length_mm / 1000:.2f} m drawing + {track.travel_length_mm / 1000:.2f} m pen-up.")
         if solution.reachable:
             self.track_status.setText(f"Track ready: {summary}")
@@ -535,9 +566,24 @@ class PlotterTab(QWidget):
         self.view.clear_plotter_layers("sim_trail", "sim_pen")
         self._run_moves = moves
         kind = PLOT_KINDS[1] if start_only else PLOT_KINDS[0]
+        self.track_status.setStyleSheet("")
         self.window.start_moves(kind, [m.label for m in moves], [m.joints for m in moves],
                                 [m.path for m in moves], self.track_status, self._robot_move_sent,
-                                blends=[m.blend for m in moves])
+                                blends=[m.blend for m in moves], vias=[m.via for m in moves],
+                                prechecked=self.solution.collision_checked, trust_motion_complete=True)
+
+    def run_ended(self, kind, text, problem):
+        """A run ended. A plot that stopped on a problem (not the user's Stop) is shown
+        in red and in a dialog, so it does not look like a freeze."""
+        if kind not in PLOT_KINDS:
+            return
+        self.track_status.setStyleSheet("color: #e45b4a; font-weight: bold" if problem else "")
+        if problem:
+            box = QMessageBox(QMessageBox.Warning, kind, text, QMessageBox.Ok, self)
+            box.setInformativeText("The robot stopped. Check the message, then start again.")
+            box.setModal(False)
+            box.open()
+            self._stop_box = box
 
     def _robot_move_sent(self, index):
         """Draw the lines finished so far while the robot runs the track."""
@@ -591,4 +637,5 @@ class PlotterTab(QWidget):
                 "PLOTTER_SIM_SPEED_MM_S": self.sim_speed.value(),
                 "PLOTTER_CONTINUOUS": self.continuous.isChecked(),
                 "PLOTTER_SIMPLIFY_MM": self.tolerance.value(),
+                "PLOTTER_ARCS": self.arcs.isChecked(),
                 "PLOTTER_BLEND_CORNER_DEG": self.blend_corner.value()}

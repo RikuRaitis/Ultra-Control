@@ -108,14 +108,15 @@ class TestTab(QWidget):
         if isinstance(stored, dict):
             saved.update({k: v for k, v in stored.items() if k in DEFAULTS})
         self._build(saved)
-        worker = window.worker
-        self.run_requested.connect(worker.prepare_move, Qt.DirectConnection)
-        self.run_requested.connect(worker.run_test)
-        worker.test_log.connect(self.log)
-        worker.test_motion_started.connect(self._motion_started)
-        worker.test_finished.connect(self._finished)
-        worker.state.connect(self._state)
-        worker.stale.connect(lambda: self._end("feedback lost"))
+        worker = getattr(window, "worker", None)  # Absent in settings-only preview windows.
+        if worker is not None:
+            self.run_requested.connect(worker.prepare_move, Qt.DirectConnection)
+            self.run_requested.connect(worker.run_test)
+            worker.test_log.connect(self.log)
+            worker.test_motion_started.connect(self._motion_started)
+            worker.test_finished.connect(self._finished)
+            worker.state.connect(self._state)
+            worker.stale.connect(lambda: self._end("feedback lost"))
         self._update_buttons()
 
     # --- UI ---
