@@ -2,20 +2,14 @@ import os
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from pathlib import Path
-import time
 import unittest
 from unittest.mock import Mock, patch
 
 import numpy as np
-from PySide6.QtCore import QSignalBlocker, QThread
-from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
 
 from denso_robot_ui import config
-from denso_robot_ui.robot.mock_client import MockRobotClient
 from denso_robot_ui.ui.robot_model import VP6242Model
 from denso_robot_ui.ui.reachability import WorkspaceKinematics, calculate_surface, surface_from_mask
-from denso_robot_ui.ui.ultra_window import UltraWindow
 
 
 class ReachabilityTests(unittest.TestCase):
@@ -189,147 +183,6 @@ class ReachabilityTests(unittest.TestCase):
         self.assertTrue(unfiltered.reachable[0])
         self.assertFalse(filtered.reachable[0])
         self.assertEqual(len(filtered.faces), 0)
-
-
-class ReachabilityGuiTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.app = QApplication.instance() or QApplication([])
-        cls.app.setQuitOnLastWindowClosed(False)
-
-    def setUp(self):
-        self.client = MockRobotClient()
-        self.window = UltraWindow(self.client, mock=True)
-        self.window.self_collision_guard.setChecked(False)
-
-    def wait_for(self, predicate):
-        deadline = time.monotonic() + 5
-        while not predicate() and time.monotonic() < deadline:
-            QTest.qWait(10)
-        self.assertTrue(predicate(), "Timed out waiting for worker")
-
-    def tearDown(self):
-        self.window.close()
-        self.wait_for(lambda: not self.window.thread.isRunning() and self.window.reach_thread is None)
-        self.app.processEvents()
-
-    def test_button_uses_fixed_z_selected_axis_without_moving_targets(self):
-        window = self.window
-        for index, axis in enumerate((None, 2, 0, 1)):
-            with QSignalBlocker(window.axis_down):
-                window.axis_down.setCurrentIndex(index)
-            self.assertEqual(window.selected_down_axis(), axis)
-        with QSignalBlocker(window.xyz[2]):
-            window.xyz[2].setValue(250)
-        before = dict(window.robot_view.target)
-        commands, calls = [], []
-        window.move_requested.connect(lambda *args: commands.append(args))
-
-        def calculate(model, limits, z, seed, axis, bounds, **kwargs):
-            calls.append((QThread.currentThread(), z, axis, bounds))
-            kwargs["progress"](50)
-            return surface_from_mask(np.array([0, 10]), np.array([0, 10]), z,
-                                     np.ones(4, dtype=bool), 10)
-
-        with patch("denso_robot_ui.ui.reachability.calculate_surface", side_effect=calculate):
-            window.draw_reach.click()
-            self.wait_for(lambda: window.reach_thread is None)
-        self.assertNotEqual(calls[0][0], self.app.thread())
-        self.assertEqual(calls[0][1:], (250, 1, ((-650, 650), (-650, 650))))
-        self.assertEqual(before, window.robot_view.target)
-        self.assertEqual(commands, [])
-        self.assertIsNone(self.client._target)
-        self.assertIsNotNone(window.robot_view.reach_surface_item)
-        self.assertIn("Z = 250.0", window.reach_status.text())
-        window.xyz[0].setValue(10)
-        self.assertIsNotNone(window.robot_view.reach_surface_item)
-        window.xyz[2].setValue(260)
-        self.assertIsNone(window.robot_view.reach_surface_item)
-        self.assertFalse(window.clear_reach.isEnabled())
-
-    def test_cancel_and_close_during_calculation(self):
-        def calculate(*args, cancelled, **kwargs):
-            while not cancelled():
-                time.sleep(0.002)
-            return None
-
-        with patch("denso_robot_ui.ui.reachability.calculate_surface", side_effect=calculate):
-            self.window.draw_reach.click()
-            self.window.draw_reach.click()
-            self.wait_for(lambda: self.window.reach_thread is None)
-            self.assertIn("cancelled", self.window.reach_status.text())
-            self.window.draw_reach.click()
-            self.window.close()
-            self.wait_for(lambda: self.window.reach_thread is None and not self.window.thread.isRunning())
-
-    def test_restriction_change_discards_pending_result(self):
-        def calculate(*args, cancelled, **kwargs):
-            while not cancelled():
-                time.sleep(0.002)
-            # Simulate a result racing with cancellation.
-            return surface_from_mask(np.array([0, 10]), np.array([0, 10]), 0,
-                                     np.ones(4, dtype=bool), 10)
-
-        with patch("denso_robot_ui.ui.reachability.calculate_surface", side_effect=calculate):
-            self.window.draw_reach.click()
-            self.window.axis_down.setCurrentIndex((self.window.axis_down.currentIndex() + 1) % 4)
-            self.wait_for(lambda: self.window.reach_thread is None)
-        self.assertIsNone(self.window.robot_view.reach_surface_item)
-
-    def test_guard_mode_is_passed_to_worker_and_toggle_clears_surface(self):
-        window = self.window
-        calls = []
-
-        def calculate(*args, check_self_collision, collision_checker, **kwargs):
-            calls.append((check_self_collision, collision_checker))
-            return surface_from_mask(np.array([0, 10]), np.array([0, 10]), 200,
-                                     np.ones(4, dtype=bool), 10, check_self_collision)
-
-        with patch("denso_robot_ui.ui.reachability.calculate_surface", side_effect=calculate):
-            for enabled in (True, False):
-                window.self_collision_guard.setChecked(enabled)
-                window.draw_reach.click()
-                self.wait_for(lambda: window.reach_thread is None)
-                self.assertEqual(calls[-1], (enabled, window._collision_checker if enabled else None))
-                self.assertIsNotNone(window.robot_view.reach_surface_item)
-                self.assertIn("guard ON" if enabled else "guard OFF", window.reach_status.text())
-                self.assertIn("pose self-collision checked" if enabled else "collisions not checked",
-                              window.reach_status.text())
-                window.self_collision_guard.setChecked(not enabled)
-                self.assertIsNone(window.robot_view.reach_surface_item)
-                self.assertFalse(window.clear_reach.isEnabled())
-
-    def test_guard_toggle_discards_pending_result_in_both_directions(self):
-        window = self.window
-
-        def calculate(*args, cancelled, **kwargs):
-            while not cancelled():
-                time.sleep(0.002)
-            return surface_from_mask(np.array([0, 10]), np.array([0, 10]), 200,
-                                     np.ones(4, dtype=bool), 10)
-
-        with patch("denso_robot_ui.ui.reachability.calculate_surface", side_effect=calculate):
-            for enabled in (False, True):
-                window.self_collision_guard.setChecked(enabled)
-                window.draw_reach.click()
-                window.self_collision_guard.setChecked(not enabled)
-                self.wait_for(lambda: window.reach_thread is None)
-                self.assertIsNone(window.robot_view.reach_surface_item)
-
-    def test_missing_or_failing_guard_never_displays_a_surface(self):
-        window = self.window
-        window.self_collision_guard.setChecked(True)
-        with patch.object(window, "_collision_checker", None):
-            window.draw_reach.click()
-            self.assertIsNone(window.reach_thread)
-            self.assertIn("guard unavailable", window.reach_status.text())
-        with patch("denso_robot_ui.ui.reachability.calculate_surface",
-                   side_effect=ValueError("geometry failure")):
-            window.draw_reach.click()
-            self.wait_for(lambda: window.reach_thread is None)
-        self.assertIn("failed: geometry failure", window.reach_status.text())
-        self.assertIsNone(window.robot_view.reach_surface_item)
-        self.assertFalse(window.clear_reach.isEnabled())
 
 
 if __name__ == "__main__":

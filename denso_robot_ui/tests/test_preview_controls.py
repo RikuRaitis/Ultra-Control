@@ -22,7 +22,9 @@ class PreviewControlTests(unittest.TestCase):
         cls.app.setQuitOnLastWindowClosed(False)
 
     def setUp(self):
-        self.window = UltraWindow(MockRobotClient(), mock=True)
+        from denso_robot_ui import config
+        with patch.object(config, "TOOL_DOWN_AXIS", 0), patch.object(config, "LAST_ROBOT_JOINTS", None, create=True):
+            self.window = UltraWindow(MockRobotClient(), mock=True)
 
     def tearDown(self):
         self.window.close()
@@ -47,20 +49,24 @@ class PreviewControlTests(unittest.TestCase):
         commands = []
         window.move_requested.connect(lambda *args: commands.append(args))
         # Independent of the saved tool settings: the Z check below is for the flange.
-        window.cartesian_at_tool.setChecked(False)
+        window.set_cartesian_at_tool(False)
         self.assert_cartesian_matches_joints()
         with patch.object(window.robot_view, "solve_target_xyz_mm") as solve:
             for spin, value in zip(window.joint_spins, [10, 120, 120, 15, 5, 25]):
-                with QSignalBlocker(window.axis_down):
-                    window.axis_down.setCurrentIndex(1)
-                spin.setValue(value)
-                self.assertEqual(window.axis_down.currentText(), "None")
+                spin.setValue(value)  # No restriction: only the edited joint changes.
+                self.assertEqual(window.axis_down.currentText(), "Free")
                 self.assert_cartesian_matches_joints()
             self.assertLess(window.xyz[2].value(), 0)
+            for spin, value in zip(window.joint_spins[3:], [15, 5, 25]):
+                with QSignalBlocker(window.axis_down):
+                    window.axis_down.setCurrentIndex(1)
+                spin.setValue(value + 1)  # J4-J6 set the orientation: the restriction goes off.
+                self.assertEqual(window.axis_down.currentText(), "Free")
+                self.assert_cartesian_matches_joints()
             with QSignalBlocker(window.axis_down):
                 window.axis_down.setCurrentIndex(3)
-            window.joint_sliders[0].setValue(200)
-            self.assertEqual(window.joint_spins[0].value(), 20)
+            window.joint_sliders[3].setValue(200)
+            self.assertEqual(window.joint_spins[3].value(), 20)
             self.assertIsNone(window.selected_down_axis())
             self.assert_cartesian_matches_joints()
             solve.assert_not_called()
@@ -87,7 +93,7 @@ class PreviewControlTests(unittest.TestCase):
         with patch.object(window.robot_view, "solve_target_xyz_mm") as solve:
             window.copy_actual_targets()
             solve.assert_not_called()
-        self.assertEqual(window.axis_down.currentText(), "None")
+        self.assertEqual(window.axis_down.currentText(), "Free")
         self.assert_cartesian_matches_joints()
 
     def test_move_request_carries_selected_path_type(self):
@@ -98,7 +104,7 @@ class PreviewControlTests(unittest.TestCase):
         window.execute.setEnabled(True)
         window.execute_target()
         self.assertEqual(commands[-1][2], "linear")
-        self.assertEqual(window.path_type.itemText(0), "Joint (arc)")
+        self.assertEqual(window.path_type.itemText(0), "PTP (joint)")
 
     def test_tool_reference_moves_cartesian_point_not_joints(self):
         window = self.window
@@ -107,24 +113,24 @@ class PreviewControlTests(unittest.TestCase):
             spin.setValue(value)
         window.joint_spins[0].setValue(30)
         joints = [spin.value() for spin in window.joint_spins]
-        window.cartesian_at_tool.setChecked(False)
+        window.set_cartesian_at_tool(False)
         self.assertIsNone(view.cartesian_offset())
         self.assert_cartesian_matches_joints()
         flange_pose = view.model.tcp_pose(view.target)
         flange = [spin.value() for spin in window.xyz]
-        window.cartesian_at_tool.setChecked(True)
+        window.set_cartesian_at_tool(True)
         self.assertEqual([spin.value() for spin in window.joint_spins], joints)
         self.assert_cartesian_matches_joints()
         expected = np.asarray(flange) + flange_pose[:3, :3] @ np.array([10., 100., 50.])
         np.testing.assert_allclose([spin.value() for spin in window.xyz], expected, atol=0.051)
-        self.assertIn("tool head", window.cartesian_label.text())
+        self.assertEqual(window.cartesian_reference.currentText(), "TCP")
         window.tool_offset[2].setValue(80)
         self.assertEqual([spin.value() for spin in window.joint_spins], joints)
         self.assert_cartesian_matches_joints()
 
     def test_cartesian_edit_solves_for_tool_head(self):
         window = self.window
-        window.cartesian_at_tool.setChecked(True)
+        window.set_cartesian_at_tool(True)
         window.joint_spins[1].setValue(20)
         target = [spin.value() for spin in window.xyz]
         target[0] -= 20
@@ -136,14 +142,18 @@ class PreviewControlTests(unittest.TestCase):
     def test_tool_axes_follow_tool_point_and_visibility(self):
         window = self.window
         view = window.robot_view
-        window.cartesian_at_tool.setChecked(False)
+        window.set_cartesian_at_tool(False)
         tcp = view.model.tcp_pose(view.target)
         expected = tcp[:3, 3] + tcp[:3, :3] @ (np.array(window.tool_offset_mm()) / 1000)
         np.testing.assert_allclose(view.tool_axis_items[1].pos[0], expected, atol=1e-9)
         np.testing.assert_allclose(view.tool_link_items[1].pos, [tcp[:3, 3], expected], atol=1e-9)
-        window.show_tool_axes.setChecked(False)
+        window.show_tool_axes.setChecked(True); window.show_tool_axes_target.setChecked(True)  # Not the saved ones.
+        window.show_tool_axes.setChecked(False)  # Live robot only.
+        self.assertFalse(view.tool_axis_items[0].visible() or view.tool_link_items[0].visible())
+        self.assertTrue(view.tool_axis_items[1].visible() and view.tool_link_items[1].visible())
+        window.show_tool_axes_target.setChecked(False)
         self.assertTrue(all(not item.visible() for item in view.tool_axis_items + view.tool_link_items))
-        window.show_tool_axes.setChecked(True)
+        window.show_tool_axes.setChecked(True); window.show_tool_axes_target.setChecked(True)
         self.assertTrue(all(item.visible() for item in view.tool_axis_items + view.tool_link_items))
 
     def test_opacity_is_independent_and_survives_pose_updates(self):

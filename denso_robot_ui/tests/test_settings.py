@@ -51,6 +51,13 @@ class SettingsTests(unittest.TestCase):
                     window.axis_down.setCurrentIndex(2)
                     window.self_collision_guard.setChecked(True)
                     window.show_tool_axes.setChecked(False)
+                    window.show_tool_tip.setChecked(False)
+                    window.show_tool_tip_target.setChecked(False)
+                    window.show_tool_axes_target.setChecked(True)
+                    window.show_tcp_axes_target.setChecked(False)
+                    window.show_scale.setChecked(False)
+                    window.show_world_axes.setChecked(False)
+                    window.show_legend.setChecked(False)
                     window.show_points.setChecked(False)
                     window.plotter.load_file(str(drawing))
                     window.plotter.travel_lift.setValue(7)
@@ -59,7 +66,7 @@ class SettingsTests(unittest.TestCase):
                     window.plotter.travel_speed.setValue(90)
                     window.plotter.plot_acceleration.setValue(40)
                     window.plotter.place_spins["rz"].setValue(30)
-                    window.cartesian_at_tool.setChecked(False)
+                    window.set_cartesian_at_tool(False)
                     window.path_type.setCurrentIndex(window.path_type.findData("linear"))
                     while window.points_table.rowCount():
                         window.points_table.removeRow(0)
@@ -82,6 +89,10 @@ class SettingsTests(unittest.TestCase):
                 self.assertEqual(saved["TARGET_ROBOT_OPACITY"], 0.70)
                 self.assertTrue(saved["SELF_COLLISION_GUARD_ENABLED"])
                 self.assertFalse(saved["SHOW_TOOL_AXES"])
+                self.assertFalse(saved["SHOW_TOOL_TIP"])
+                self.assertFalse(saved["SHOW_TOOL_TIP_TARGET"] or saved["SHOW_TCP_AXES_TARGET"])
+                self.assertFalse(saved["SHOW_SCALE_BAR"] or saved["SHOW_WORLD_AXES"] or saved["SHOW_LEGEND"])
+                self.assertTrue(saved["SHOW_TOOL_AXES_TARGET"])
                 self.assertFalse(saved["SHOW_POINTS"])
                 self.assertEqual(saved["PLOTTER_TRAVEL_LIFT_MM"], 7)
                 self.assertEqual(saved["PLOTTER_CURVES"], "arc")
@@ -130,6 +141,13 @@ assert not hasattr(restored, "motion")
 assert not restored.show_joint_centers.isChecked()
 assert not restored.show_tcp_axes.isChecked()
 assert not restored.show_tool_axes.isChecked()
+assert not restored.show_tool_tip.isChecked()
+assert not restored.show_tcp_axes_target.isChecked() and restored.show_tool_axes_target.isChecked()
+assert not restored.show_scale.isChecked() and not restored.robot_view.view.show_scale
+assert not restored.show_world_axes.isChecked()
+assert not any(item.visible() for item in restored.robot_view.world_axis_items)
+assert not restored.show_legend.isChecked()
+assert not any(item.visible() for item in restored.robot_view.tool_tip_items)
 assert not restored.show_points.isChecked()
 assert restored.plotter.travel_lift.value() == 7
 assert restored.plotter.curve_mode() == "arc"
@@ -138,16 +156,17 @@ assert restored.plotter.travel_speed.value() == 90
 assert restored.plotter.plot_acceleration.value() == 40
 assert restored.plotter.place_spins["rz"].value() == 30
 assert restored.plotter.drawing is not None and len(restored.plotter.drawing.strokes) == 1
-assert restored.plotter.file_label.text().startswith("square.svg: 1 lines, 20.0 × 10.0 mm"), restored.plotter.file_label.text()
-assert not restored.cartesian_at_tool.isChecked()
+assert restored.plotter.file_label.text().startswith("square.svg: 1 lines, "), restored.plotter.file_label.text()
+assert not restored.cartesian_at_tool()
 assert restored.tool_offset_mm() == [5.0, -20.0, 75.0]
 assert restored.path_type.currentData() == 'linear'
 assert restored.points() == [('Home', [250.0, -10.5, 300.0]), ('B', [200.0, 50.0, 150.0])], restored.points()
 assert restored.robot_view.cartesian_offset() is None
-assert all(not item.visible() for item in
-           restored.robot_view.tool_axis_items + restored.robot_view.tool_link_items)
+assert not restored.robot_view.tool_axis_items[0].visible() and not restored.robot_view.tool_link_items[0].visible()
+assert restored.robot_view.tool_axis_items[1].visible()  # The target's tool axes have their own setting.
 assert all(not item.visible() for item in
            restored.robot_view.joint_center_items + restored.robot_view.tcp_axis_items)
+assert not restored.robot_view.legend.isVisible()
 """
                 subprocess.run([sys.executable, '-c', script, str(settings)], check=True)
         config.load_settings()

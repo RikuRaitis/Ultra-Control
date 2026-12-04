@@ -62,25 +62,75 @@ preferences and are not restored.
 - A centimetre scale bar updates with zoom at the view centre; floor-grid squares
   measure 5 × 5 cm. Perspective changes the apparent size of nearer/farther objects.
 - Independent live robot and target preview opacity sliders in the 3D view,
-  from 0% (invisible) to 100% (opaque), restored on startup.
-- Target joint sliders, target numeric values, and read-only live joint feedback.
-- Cartesian target preview with inverse kinematics and a tool-axis-down choice.
-- **Layout**: connection and controller state stay at the top. Below them are three
-  tabs (Tool settings, Angles & target, Points) and a shared **Motion** area with
-  path type, speed limit, Move to target / Stop and the self-collision guard.
+  from 0% (invisible) to 100% (opaque), restored on startup. The more opaque robot
+  is drawn first, so a faint robot in the same pose does not hide the other one.
+- **View settings** (folding panel over the 3D view, all saved): flange axes, TCP axes
+  and the TCP marker, each separately for the actual robot and the target preview; joint
+  centres, points and path, the Plotter's layers (*Plot*), grid arrows, the scale panel
+  and the plot legend; both
+  opacity sliders and Reset 3D camera. The TCP marker is a red ball at the Cartesian
+  point (TCP or flange, as chosen on the Angles & target tab). The
+  legend (plot colours) is shown in the lower right while a plotter track is in view.
+- At shutdown the robot's last known joints are saved (`LAST_ROBOT_JOINTS`) and shown
+  at the next start until the controller reports. They are a preview only: never
+  sent to the robot, and the first feedback replaces them.
+- **Angles & target** rows (J1–J6, then X / Y / Z of the Cartesian target): limits,
+  a slider, the target and the actual (live) value, and a ↺ button that sets the
+  target to the actual value (the ↺ on the *Joint* line copies all actual joints).
+  The actual box shows one decimal; its tooltip has the full value. *Target* (tool
+  head / J6 flange) and *Orientation* line up with the boxes. When the panel gets
+  narrow the sliders shrink first, then the limit labels are hidden. The actual value is also an orange mark on the
+  slider, taller than the handle so it shows when they overlap. The mouse wheel
+  scrolls the panel; with Ctrl it changes the
+  value in small steps (0.1° / 1 mm), with Shift in big steps (5° / 10 mm), on the
+  slider and in the target box. Only the sliders stretch with the panel width.
+  The rows are a reusable component (`ui/axis_row.py`).
+- Cartesian target preview with inverse kinematics. *Target* under Cartesian (Angles &
+  target tab): **TCP** or **Flange**; X/Y/Z are always robot
+  coordinates. *Orientation* (Tool Z / X / Y down) keep that tool axis pointing
+  straight down: X/Y/Z edits solve all joints, and J1–J3 edits turn the wrist (J4–J6)
+  to keep it. Editing J4–J6 turns the restriction off, as does a J1–J3 edit the
+  wrist cannot follow within its limits (shown in the status bar).
+- **Jog** (between Simulate and Execute; only on the Angles & target and Plotter
+  tabs, and only when connected): the target starts from the actual pose, and every
+  target change (joints, X/Y/Z, the plotter's Paper height) is sent to the robot as soon
+  as it is ready and still, with the Motion box's path type and speed. Leaving those
+  two tabs, or losing the connection, switches back to Simulate.
+- **Simulate / Execute / Stop** button (Motion box, fixed width): in Simulate it plays
+  the move to the target on the target preview, from the robot's pose, at the speed
+  setting (an estimated 180°/s joint speed at 100%); in Execute it moves the robot;
+  while anything moves it is Stop. Interpolation, speed and acceleration are greyed out
+  except on Angles & target and Points, where they apply. The self-collision guard is
+  in Connection and status, as it applies to every tab.
+- **Simulate / Execute** (Connection and status, Simulate at every start): in
+  Simulate nothing is sent to the robot. Targets, points and plotter tracks are
+  previewed in the 3D view (the plotter's Simulate plays a track), while Move to
+  target, Go / Run / Cycle points, Go to start, Plot, Motors,
+  RobSlave and the Test tab are off. Connecting and reading the controller state
+  work in both modes. Execute sends commands to the robot. The mode cannot change
+  while anything moves or runs.
+- **Layout**: **Connection and status** (IP / host, port, polling rate, Connect;
+  Motors, RobSlave and Safety; Simulate / Execute) is always visible at the top of the panel and
+  **Execute** (path type, Move to target / Stop, speed limit, acceleration and the
+  self-collision guard) at the bottom. Between them are the tabs (Angles & target,
+  which opens first, Plotter, Tool, Points, Test); each tab scrolls on its
+  own and never sideways: the panel's minimum width follows the widest tab, and
+  rows of buttons wrap when the panel is narrow. Why the
+  controller is not ready, or that the guard blocks the target, shows in the status
+  bar only while it blocks a move.
 - **Points** tab: named tool-head points (A, B, C, ...; names are editable) in robot
   coordinates (mm). Add a point from the current target (set by joint angles or
   Cartesian X/Y/Z), type values in the table, update, reorder or delete points, or
-  show a point as the target without moving. *Go to selected*, *Run all once* and
-  *Cycle all* (repeat until Stop) move through the points with the Motion path type
+  show a point as the target without moving. *Go to selected*, *Run once* and
+  *Repeat* (repeat until Stop) move through the points with the Motion path type
   and speed. Each point is solved with inverse kinematics before the run starts,
-  using the Restrictions setting from the Angles & target tab; an unreachable point
+  using the Orientation setting from the Angles & target tab; an unreachable point
   rejects the whole run. Each move waits until the controller reports completion and
   every joint is within 0.1° of the point; otherwise the run stops. Stop, a rejected
   move or lost feedback ends the run. Points are saved as `POINTS`. The 3D view
   shows the points (orange with name labels; red when unreachable) and the model's
   estimate of the tool-head path between consecutive points for the selected path type:
-  a curve for Joint, and for Linear a straight flange line (the tool head follows it with
+  a curve for Joint, and for Linear a straight flange line (the TCP follows it with
   the tool offset). *Show points and path* toggles them (saved as `SHOW_POINTS`).
 - **Plotter** tab: load an SVG or DXF line drawing (read with the `svgelements` and `ezdxf`
   libraries; DXF may be ASCII or binary). Lines, curves, arcs and DXF blocks are read; text,
@@ -89,19 +139,31 @@ preferences and are not restored.
   back at startup even if the file is moved. The tab has these sections:
   - **Placement**: the drawing centre X/Y, its *Rotation* on the paper and *Scale*, or in
     the 3D view **Shift + drag** (move), **Shift + right-drag** (rotate) and **Shift +
-    wheel** (scale). Lower the pen onto the paper and press *Set Z zero from pen tip*: it
-    sets the paper height from the tool head (live robot when connected, otherwise the
+    wheel** (scale). Lower the pen onto the paper and press *Touch off*: it
+    sets the paper height from the TCP (live robot when connected, otherwise the
     target) and the pen axis to the tool axis that points into the paper. The pen tip is
-    the tool head from Tool settings.
-  - **Pen**: *Lift between lines* and *Lift at start / end* set the pen-up heights.
-  - **Plot**: *Drawing speed* is the top speed with the pen on the paper (lines, arcs and
+    the TCP from Tool. *Paper height* is the paper height as a slider row (the
+    same component as the Angles & target rows): its actual value is the pen tip's
+    height, ↺ sets it to that height, and in Jog mode the pen moves straight up or down
+    to it (X/Y and orientation kept), so the pen can be lowered onto the paper here.
+  - **Top view** opens a separate window looking straight down at the paper: the
+    drawing, the planned moves (coloured by command) and, while plotting, the pen tip's
+    actual track from the robot's feedback (orange; also in the main view). Robot X
+    points up and Y left; dragging pans (the camera always looks straight down), the
+    wheel zooms and *Fit to paper* frames the drawing area. Free curves and arcs are
+    drawn as curves (a smooth curve through the free-curve points, the circle through
+    an arc's points), here, in the main view and in the simulation. The feedback comes
+    from polling (about 20 per second), so at high speed the track shows how far the
+    pen falls behind or cuts corners compared with the plan.
+  - **Pen**: *Pen-up height* and *Safe height* set the pen-up heights.
+  - **Plot**: *Draw speed* is the top speed with the pen on the paper (lines, arcs and
     the pen-down move); curves and corners may be slower. *Travel speed* is for pen-up
     moves between lines and to the start and end. *Acceleration* (0 = Auto) applies only
-    while plotting; the main window's Speed limit and Acceleration are not used for plots.
+    while plotting; the main window's Speed and Acceleration are not used for plots.
     *Accuracy* is how far the robot's lines and arcs may deviate from the drawing (0.2 mm
     by default). Arcs are accurate to under 0.5 mm at 10% drawing speed; faster, tight
     curves come out smaller (2.5–3.6 mm on 10–20 mm radii at 50%).
-  - **Track and robot**: Generate, Simulate, Move to start position and Plot on robot. A
+  - **Toolpath**: Generate, Simulate, Go to start and Plot. A
     finished plot shows how long it took. After Generate the 3D view shows every drawing
     move by command (lines yellow, arcs pink, free curves blue, each alternating between a
     bright and a light shade from move to move), pen-up travel in grey, pen down (green),
@@ -117,7 +179,7 @@ preferences and are not restored.
   - The divider between the 3D view and the right-hand panel can be dragged; its position
     is saved as `MAIN_SPLITTER_SIZES`.
   - **Advanced settings** (folded away): paper Z, pen axis, tilt X/Y of the drawing plane,
-    *Stop at corners sharper than* (default 40°), *Curves* and *Continuous motion* (on by
+    *Corner stop* (default 40°), *Curves* and *Blend moves* (on by
     default; off only for troubleshooting). *Curves*: **Free curves (Move S)** (default)
     follows the drawing's own segments exactly, without simplifying: the file's lines,
     circular arcs and curves (Béziers, ellipses, DXF splines) are kept as such when it is
@@ -130,8 +192,8 @@ preferences and are not restored.
     for 95% of the line and 0.03 mm at most (estimated with a smooth curve through the
     same points; DENSO does not document its free curve). *Accuracy* is greyed out in this
     mode; changing the corner angle regenerates the track. *Arcs (Move C)* fits
-    circular arcs and lines instead; *Straight pieces* uses lines only.
-  - *Generate track* simplifies each drawing line within the Accuracy (with lines and
+    circular arcs and lines instead; *Lines only* uses lines only.
+  - *Generate toolpath* simplifies each drawing line within the Accuracy (with lines and
     circular arcs when *Curves* is Arcs),
     orders the lines to shorten pen-up travel and adds the lifts. It then solves every
     waypoint (2 mm apart when drawing, 10 mm when the pen is up) in the background. The
@@ -145,8 +207,12 @@ preferences and are not restored.
     has the next tool axis along robot X. The move to the start position can turn the wrist
     a lot. Unreachable waypoints, joint limits, arm configuration jumps and pen drift are
     shown in red; if no angle works, the 0° angle's problems are shown (checking stops
-    after 20).
-  - *Plot on robot* (Stop plot while running) runs the track: a joint move to the start
+    after 20). *Show pen-angle search* (next to Generate toolpath, saved) plays the search in the 3D
+    view: the target robot takes each angle's start pose and follows the solved waypoints
+    (turquoise line), the first unreachable one is marked red, and a list under the status
+    shows every quick check (✓ with its wrist travel, ✗ not reachable) and the full solves.
+    It adds about a minute on the Suunto logo.
+  - *Plot* (the Motion box's Execute on the Plotter tab) (Stop plot while running) runs the track: a joint move to the start
     position, then linear moves for pen down, straight sides, pen up and travel, and free
     curves (Move S) or arcs (Move C) for the rest. Pen down, pen up, sharp corners and
     travel stop exactly; consecutive pieces of one smooth stretch flow into each other.
@@ -183,7 +249,7 @@ preferences and are not restored.
   log folder* button on the right. Everything is written to
   `denso_robot_ui/logs/app.log`, rotating at 5 MB with one backup (`app.log.1`), so
   logs never take more than 10 MB. Uncaught exceptions and Qt warnings are logged too.
-- **Path type** (in the Motion area, saved as `PATH_TYPE`): *Joint (arc)* moves
+- **Interpolation** (in the Motion area, saved as `PATH_TYPE`): *PTP (joint)* moves
   all joints together (b-CAP `comp=1`), so the tool follows a curve. *Linear (straight
   line)* sends `comp=2` with the same joint target, so the controller moves its active
   tool point in a straight line (the J6 flange with controller Tool0; this app's tool
@@ -192,16 +258,15 @@ preferences and are not restored.
   move is checked along a straight flange line sampled every 2 mm / 1°, and is
   blocked when the model can't follow the line (joint limits, near a singularity,
   or a different arm configuration at the end).
-- **Tool on J6 flange**: set the tool head position (X/Y/Z in mm, in the J6 flange
-  frame; default X 0, Y +100, Z +50) and choose whether the Cartesian target, IK and
-  reachable area use the tool head or the end of J6. Changing these keeps the joint
-  target and only moves the Cartesian reference point. Tool head axes (X red, Y green,
+- **Tool on J6 flange**: set the TCP position (X/Y/Z in mm, in the J6 flange
+  frame; default X 0, Y +100, Z +50). *Cartesian point* on the Angles & target
+  tab chooses the TCP or the end of J6 for X/Y/Z and IK. Changing these keeps the joint
+  target and only moves the Cartesian reference point. TCP axes (X red, Y green,
   Z blue) and a flange-to-tool line are drawn for the live and target poses. Moves are
   still sent as joint angles, so the controller's own tool setting is not used.
   Saved as `TOOL_OFFSET_MM`, `CARTESIAN_TARGET_AT_TOOL` and `SHOW_TOOL_AXES`.
   The self-collision guard does not include the tool yet.
-- Editing a joint angle updates Cartesian X/Y/Z immediately and selects **None**
-  under Restrictions. Cartesian edits continue to use the selected restriction.
+- Editing a joint angle updates Cartesian X/Y/Z immediately (see Orientation above).
 - Optional **Self-collision guard (approximate)** below the motion controls. When
   enabled, suspected target collisions turn the affected preview links red and
   block Move. Before enabling motors, the worker checks a joint-interpolated path
@@ -214,20 +279,7 @@ preferences and are not restored.
   cables outside the model, and the environment are excluded. The sampled path is
   an estimate of motion, not a validated RC7 trajectory or a safety-rated function.
   It rejects suspect moves and does not plan a detour.
-- **Draw reachable area** scans X/Y at the entered Cartesian Z and selected restriction,
-  displaying a cyan surface in the left 3D view. The background calculation can be
-  cancelled; **Clear area** removes the overlay. Changing Z or the restriction
-  clears the old result. Toggling the self-collision guard also clears the result
-  and cancels a running scan. X/Y edits leave it visible for comparison. When the
-  guard is enabled, each retained point must have an IK pose that passes the same
-  self-collision check used by the preview; colliding configurations are rejected
-  and alternate IK seeds are tried. An unavailable or failing checker prevents
-  drawing a result. With the guard off, only IK and joint limits are checked.
-  The caption identifies the mode. This is a 10 mm sampled endpoint-pose estimate,
-  not an exact boundary or a validated path from the current pose or between grid
-  points. Move separately checks a sampled joint-interpolated path to the
-  requested target. Drawing does not change targets or move the robot.
-- **Acceleration** (Motion box, next to Speed limit): external acceleration and
+- **Acceleration** (Motion box, next to Speed): external acceleration and
   deceleration for every move, sent with the speed as `ExtSpeed [speed, accel, decel]`
   and verified before moving. Default 50%; **Auto** (0) sends the speed alone, and the
   RC7 then uses speed² / 100 (only 1% at 10% speed). Measured on a short plotter curve

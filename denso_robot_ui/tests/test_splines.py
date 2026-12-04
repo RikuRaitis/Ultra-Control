@@ -147,12 +147,44 @@ class SplineClientTests(unittest.TestCase):
             self.client.move_joints(self.points[-1], 10., path="spline")
         self.assertEqual(self.commands(), [])
 
+    def test_queued_move_waits_as_long_as_the_running_move(self):
+        """A long travel move keeps RobSlave busy for longer than QUEUE_WAIT_S: the queued
+        move waits while MotionComp says the arm is still moving (a plot stopped on this)."""
+        import threading
+        self.client.move_joints(self.points[-1], 10., path="spline", via=self.points)
+        self.comp = 0  # Still moving.
+        self.client.QUEUE_WAIT_S = 0.05
+        # A queued move waits in RobSlave's command slot until the running move is done.
+        self.values["T0"] = [1001.0] + [0.0] * 8 + [-1.0]
+        release = threading.Timer(0.4, lambda: self.values.update({"T0": [0.0] * 9 + [-1.0]}))
+        release.start()
+        self.addCleanup(release.cancel)
+        following = [(np.array(p) + [0.8, 0.4, 0, 0, 0, 0]).tolist() for p in self.points]
+        before = len(self.commands())
+        # Defining the next curve and queuing its Move S both wait for RobSlave; no exception.
+        self.client.queue_move(following[-1], self.points[-1], 10., path="spline", via=following, blend=True)
+        self.assertGreater(len(self.commands()), before + len(following))
+        self.assertEqual(self.commands()[-1][0], 1003)
+
     def test_robslave_that_stops_taking_commands_is_uncertain(self):
         self.robslave.hold = True  # Like a controller error: RobSlave no longer takes commands.
         self.client.QUEUE_WAIT_S = 0.05
         with self.assertRaises(MotionUncertain):
             self.client.prepare_spline(self.points)
         self.assertTrue(self.client._motion_uncertain)
+
+
+class PassPointTests(unittest.TestCase):
+    def test_near_duplicate_pass_points_are_dropped(self):
+        from denso_robot_ui.plotter.track import _distinct_joints, MIN_PASS_POINT_STEP_DEG
+        rows = [[0, 0, 0, 0, 0, 0], [1, 0, 0, 0, 0, 0], [1.005, 0, 0, 0, 0, 0], [2, 0, 0, 0, 0, 0],
+                [2.004, 0, 0, 0, 0, 0]]
+        kept = _distinct_joints(rows)
+        self.assertEqual([r[0] for r in kept], [0, 1, 2.004])  # The end stays; the point before it goes.
+        steps = [max(abs(a - b) for a, b in zip(p, q)) for p, q in zip(kept, kept[1:])]
+        self.assertTrue(all(step >= MIN_PASS_POINT_STEP_DEG for step in steps))
+        closed = [[0, 0, 0, 0, 0, 0], [5, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0]]  # Ends where it starts.
+        self.assertEqual(_distinct_joints(closed), [[0.0] * 6, [5.0, 0, 0, 0, 0, 0], [0.0] * 6])
 
 
 if __name__ == "__main__":

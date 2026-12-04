@@ -7,9 +7,11 @@ import numpy as np
 import pyqtgraph as pg
 import pyqtgraph.opengl as gl
 from pyqtgraph.opengl import shaders
+from pyqtgraph.opengl.GLGraphicsItem import GLOptions
+from OpenGL.GL import GL_LEQUAL, GL_LESS, GL_POLYGON_OFFSET_FILL
 from PySide6.QtGui import QVector3D, QColor, QFont, QPainter, QPen
 from PySide6.QtCore import Qt, QPointF, QRectF
-from PySide6.QtWidgets import QWidget, QVBoxLayout, QPushButton
+from PySide6.QtWidgets import QWidget, QVBoxLayout, QPushButton, QLabel
 
 from .robot_model import VP6242Model, tool_pose
 
@@ -27,7 +29,7 @@ DRAWING_COLOR = (0.55, 1.0, 0.45, 0.95)
 DRAWING_OUTLINE_COLOR = (0.55, 1.0, 0.45, 0.35)
 TRACK_DOWN_COLOR = (1.0, 0.85, 0.2, 1.0)
 TRACK_UP_COLOR = (0.6, 0.65, 0.7, 0.7)
-SIM_TRAIL_COLOR = (0.2, 0.6, 1.0, 1.0)
+SIM_TRAIL_COLOR = (0.7, 0.45, 1.0, 1.0)  # Purple: unlike the free-curve blue.
 # Plot moves by command: a bright and a light shade each, alternating, so the change from
 # one move to the next shows even between two moves of the same command.
 MOVE_COLORS = {
@@ -39,6 +41,11 @@ JOIN_COLOR = (0.65, 0.65, 0.7, 1.0)  # Where one move flows into the next withou
 PEN_DOWN_COLOR = (0.3, 1.0, 0.4, 1.0)
 PEN_UP_COLOR = (1.0, 0.45, 0.25, 1.0)
 STOP_COLOR = (1.0, 1.0, 1.0, 0.9)
+TOOL_TIP_COLOR = (1.0, 0.1, 0.1, 1.0)
+TOOL_TIP_RADIUS_M = 0.004
+ACTUAL_TRAIL_COLOR = (1.0, 0.55, 0.1, 1.0)  # The pen tip's actual track while plotting (feedback).
+SEARCH_TRAIL_COLOR = (0.2, 1.0, 0.85, 1.0)  # Track generation: waypoints solved for the angle being tried.
+SEARCH_FAIL_COLOR = (1.0, 0.15, 0.15, 1.0)
 
 
 def _register_robot_lighting():
@@ -73,6 +80,7 @@ class ScaledGLViewWidget(gl.GLViewWidget):
     move, release, wheel) instead of the camera, if a handler is set.
     """
     shift_handler = None
+    show_scale = True  # The scale panel in the lower left corner.
 
     def _shift(self, ev):
         return self.shift_handler is not None and bool(ev.modifiers() & Qt.ShiftModifier)
@@ -127,7 +135,7 @@ class ScaledGLViewWidget(gl.GLViewWidget):
 
     def paintGL(self):
         super().paintGL()
-        if self.width() < 120 or self.height() < 120:
+        if not self.show_scale or self.width() < 120 or self.height() < 120:
             return
         scale = self.scale_bar()
         if scale is None:
@@ -187,6 +195,16 @@ class RobotView(QWidget):
         overlay_position.setContentsMargins(12, 12, 12, 12)
         overlay_position.addWidget(self.overlay, 0, Qt.AlignTop | Qt.AlignRight)
         overlay_position.addStretch()
+        # Plot colours, shown while a plotter track is in the view (and the setting is on).
+        self.legend = QLabel(self.view)
+        self.legend.setObjectName("viewLegend")
+        self.legend.setWordWrap(False)  # One entry per line: the label sizes itself to all of them.
+        self.legend.setTextFormat(Qt.RichText)
+        self.legend.setStyleSheet("#viewLegend { background: rgba(40, 43, 47, 220); border-radius: 8px; "
+                                  "color: white; padding: 6px 8px; }")
+        self.legend.setVisible(False)
+        self._legend_on = True
+        overlay_position.addWidget(self.legend, 0, Qt.AlignBottom | Qt.AlignRight)
         grid = gl.GLGridItem()
         grid.setSize(1.2, 1.2)
         grid.setSpacing(0.05, 0.05)
@@ -195,7 +213,9 @@ class RobotView(QWidget):
         axes.setSize(0.12, 0.12, 0.12)
         self.view.addItem(axes)
         self._add_world_axes()
+        self.world_axis_items.append(axes)
         self.solid_items, self.target_items = [], []
+        self._robot_alpha = [1.0, 0.55]  # Live, target preview.
         for visual in self.model.simplified_visuals:
             mesh = gl.MeshData(vertexes=visual.vertices, faces=visual.faces)
             color = LINK_COLORS.get(visual.link, (0.75, 0.77, 0.79, 1.0))
@@ -214,6 +234,16 @@ class RobotView(QWidget):
         self.tcp_axis_items = []
         self.tool_axis_items = []
         self.tool_link_items = []
+        # Red ball at the tool tip of the live robot and the target preview.
+        self.tool_tip_items = []
+        self._tool_tip_visible = [True, True]  # Live, target preview.
+        ball = gl.MeshData.sphere(rows=10, cols=20, radius=TOOL_TIP_RADIUS_M)
+        for _ in range(2):
+            tip = gl.GLMeshItem(meshdata=ball, smooth=True, color=TOOL_TIP_COLOR, shader="shaded",
+                                glOptions="opaque")
+            tip.setDepthValue(2)
+            self.view.addItem(tip)
+            self.tool_tip_items.append(tip)
         for alpha in (1.0, 0.45):
             # Tool head: longer, brighter axes than the flange TCP axes, plus a grey
             # flange-to-tool connector. A tool mesh can later attach to the same frame.
@@ -265,7 +295,9 @@ class RobotView(QWidget):
                 ("track_up", TRACK_UP_COLOR, 1, "lines"),
                 ("track_down", TRACK_DOWN_COLOR, 2, "lines"),
                 ("sim_trail", SIM_TRAIL_COLOR, 3, "lines"),
-                ("track_moves", TRACK_DOWN_COLOR, 3, "lines")):
+                ("track_moves", TRACK_DOWN_COLOR, 3, "lines"),
+                ("search_trail", SEARCH_TRAIL_COLOR, 3, "line_strip"),
+                ("actual_trail", ACTUAL_TRAIL_COLOR, 2, "line_strip")):
             item = gl.GLLinePlotItem(pos=np.zeros((2, 3)), color=color, width=width, mode=mode,
                                      glOptions="additive")
             self.plotter_items[key] = item
@@ -274,7 +306,8 @@ class RobotView(QWidget):
                                  ("pen_down", PEN_DOWN_COLOR, 9),
                                  ("pen_up", PEN_UP_COLOR, 9),
                                  ("stops", STOP_COLOR, 6),
-                                 ("joins", JOIN_COLOR, 5)):
+                                 ("joins", JOIN_COLOR, 5),
+                                 ("search_fail", SEARCH_FAIL_COLOR, 16)):
             self.plotter_items[key] = gl.GLScatterPlotItem(
                 pos=np.zeros((1, 3)), color=color, size=size, pxMode=True, glOptions="additive")
         for item in self.plotter_items.values():
@@ -325,9 +358,55 @@ class RobotView(QWidget):
         """Tool offset (metres) for Cartesian targets, or None for the J6 flange."""
         return self.tool_offset.copy() if self.cartesian_at_tool else None
 
-    def set_tool_axes_visible(self, visible):
-        for item in self.tool_axis_items + self.tool_link_items:
+    def set_tool_tip_visible(self, visible, index=None):
+        """Tool tip ball of the live robot (index 0), the target preview (1), or both."""
+        for i in (0, 1) if index is None else (index,):
+            self._tool_tip_visible[i] = bool(visible)
+        self._show_tool_tips()
+
+    def _show_tool_tips(self):
+        for item, alpha, shown in zip(self.tool_tip_items, self._robot_alpha, self._tool_tip_visible):
+            item.setVisible(shown and alpha > 0.0)
+
+    def set_world_axes_visible(self, visible):
+        """The coordinate arrows at the grid corner and at the robot base."""
+        for item in self.world_axis_items:
             item.setVisible(visible)
+
+    def set_scale_visible(self, visible):
+        self.view.show_scale = bool(visible)
+        self.view.update()
+
+    def set_legend_text(self, html):
+        self.legend.setText(html)
+
+    def set_legend_visible(self, visible):
+        self._legend_on = bool(visible)
+        self._update_legend()
+
+    def _update_legend(self):
+        self.legend.setVisible(self._legend_on and self.plotter_items["track_moves"].visible())
+
+    def _order_robots(self):
+        """Draw the more opaque robot first and let the fainter one draw where the depth is
+        equal, so a faint robot in the same pose does not hide the other one."""
+        live, target = self._robot_alpha
+        lead_first = live >= target
+        for items, alpha, lead in ((self.solid_items, live, lead_first), (self.target_items, target, not lead_first)):
+            options = dict(GLOptions["opaque" if alpha >= 1.0 else "translucent"])
+            options["glDepthFunc"] = (GL_LESS,) if lead else (GL_LEQUAL,)
+            options[GL_POLYGON_OFFSET_FILL] = not lead
+            if not lead:
+                options["glPolygonOffset"] = (-1.0, -1.0)  # Wins where the surfaces coincide.
+            for _, item in items:
+                item.setGLOptions(options)
+                item.setDepthValue(0 if lead else 1)
+
+    def set_tool_axes_visible(self, visible, index=None):
+        """Tool axes and flange line of the live robot (index 0), the target (1), or both."""
+        for i in (0, 1) if index is None else (index,):
+            self.tool_axis_items[i].setVisible(visible)
+            self.tool_link_items[i].setVisible(visible)
 
     def set_joint_centers_visible(self, visible):
         for item in self.joint_center_items:
@@ -340,8 +419,10 @@ class RobotView(QWidget):
             if overlay_index == 1 and visual.link in self._target_collision_links:
                 color = (1.0, 0.18, 0.12, 1.0)
             item.setColor((*color[:3], alpha))
-            item.setGLOptions("opaque" if alpha == 1.0 else "translucent")
             item.setVisible(alpha > 0.0)
+        self._robot_alpha[overlay_index] = alpha
+        self._order_robots()
+        self._show_tool_tips()
         # Preserve the preview's dimmer markers, and fade them with its meshes.
         marker_alpha = alpha if overlay_index == 0 else alpha * (0.45 / 0.55)
         self.joint_center_items[overlay_index].setData(color=(1.0, 0.8, 0.15, marker_alpha))
@@ -416,9 +497,26 @@ class RobotView(QWidget):
                  for s in strokes_mm if len(s) >= 2]
         return np.vstack(pairs) if pairs else None
 
+    def add_plotter_mirror(self, mirror):
+        """Also show the plotter layers in `mirror` (same methods), starting from the current ones."""
+        mirrors = self.__dict__.setdefault("_plotter_mirrors", [])
+        mirrors.append(mirror)
+        for key, data in self.__dict__.get("_plotter_data", {}).items():
+            mirror.set_plotter_layer(key, data)
+        if self.__dict__.get("_plotter_moves") is not None:
+            mirror.set_plotter_moves(self._plotter_moves)
+
+    def remove_plotter_mirror(self, mirror):
+        mirrors = self.__dict__.get("_plotter_mirrors", [])
+        if mirror in mirrors:
+            mirrors.remove(mirror)
+
     def set_plotter_layer(self, key, data_mm):
         """Show a plotter layer; `data_mm` is a list of polylines (line layers),
         a (5, 3) outline, or an (N, 3) array of points. None or empty hides it."""
+        self.__dict__.setdefault("_plotter_data", {})[key] = data_mm
+        for mirror in self.__dict__.get("_plotter_mirrors", []):
+            mirror.set_plotter_layer(key, data_mm)
         item = self.plotter_items[key]
         if data_mm is None or len(data_mm) == 0:
             item.setVisible(False)
@@ -431,11 +529,28 @@ class RobotView(QWidget):
             item.setVisible(False)
             return
         item.setData(pos=positions)
-        item.setVisible(True)
+        item.setVisible(self.__dict__.get("_plot_shown", True))
+
+    def set_plot_visible(self, visible):
+        """Show or hide everything the Plotter puts in the view (drawing, track, pen marks,
+        simulation and actual track, legend). The data is kept; the top view is unaffected."""
+        self._plot_shown = bool(visible)
+        if not visible:
+            for item in self.plotter_items.values():
+                item.setVisible(False)
+            self._update_legend()
+            return
+        for key, data in list(self.__dict__.get("_plotter_data", {}).items()):
+            self.set_plotter_layer(key, data)
+        if self.__dict__.get("_plotter_moves") is not None:
+            self.set_plotter_moves(self._plotter_moves)
 
     def set_plotter_moves(self, runs_mm):
         """Drawing moves coloured by command: `runs_mm` is a list of (path, polyline mm),
         path "linear", "arc" or "spline"; consecutive moves of one kind alternate shades."""
+        self._plotter_moves = runs_mm
+        for mirror in self.__dict__.get("_plotter_mirrors", []):
+            mirror.set_plotter_moves(runs_mm)
         item = self.plotter_items["track_moves"]
         positions, colors, counts = [], [], {}
         for path, polyline in runs_mm:
@@ -449,13 +564,22 @@ class RobotView(QWidget):
             colors.append(np.tile(shade, (len(pairs), 1)))
         if not positions:
             item.setVisible(False)
+            self._update_legend()
             return
         item.setData(pos=np.vstack(positions), color=np.vstack(colors))
-        item.setVisible(True)
+        item.setVisible(self.__dict__.get("_plot_shown", True))
+        self._update_legend()
 
     def clear_plotter_layers(self, *keys):
+        data = self.__dict__.setdefault("_plotter_data", {})
         for key in keys or self.plotter_items:
             self.plotter_items[key].setVisible(False)
+            data[key] = None
+            if key == "track_moves":
+                self._plotter_moves = None
+        for mirror in self.__dict__.get("_plotter_mirrors", []):
+            mirror.clear_plotter_layers(*keys)
+        self._update_legend()
 
     def set_points_visible(self, visible):
         self._points_visible = bool(visible)
@@ -464,9 +588,10 @@ class RobotView(QWidget):
         for item in self.point_label_items:
             item.setVisible(self._points_visible)
 
-    def set_tcp_axes_visible(self, visible):
-        for item in self.tcp_axis_items:
-            item.setVisible(visible)
+    def set_tcp_axes_visible(self, visible, index=None):
+        """TCP axes of the live robot (index 0), the target preview (1), or both."""
+        for i in (0, 1) if index is None else (index,):
+            self.tcp_axis_items[i].setVisible(visible)
 
     def reset_camera(self):
         self.view.opts.update(distance=0.9, elevation=22, azimuth=42, center=QVector3D(0.0, 0.0, 0.28))
@@ -487,9 +612,9 @@ class RobotView(QWidget):
             item.setTransform(pg.Transform3D(np.asarray(current[visual.link] @ visual.origin, dtype=float)))
         for visual, item in self.target_items:
             item.setTransform(pg.Transform3D(np.asarray(target[visual.link] @ visual.origin, dtype=float)))
-        for poses, centers, axes, tool_axes, tool_link in zip(
+        for poses, centers, axes, tool_axes, tool_link, tip in zip(
                 (current, target), self.joint_center_items, self.tcp_axis_items,
-                self.tool_axis_items, self.tool_link_items):
+                self.tool_axis_items, self.tool_link_items, self.tool_tip_items):
             centers.setData(pos=np.array([
                 (poses[joint.parent] @ joint.origin)[:3, 3]
                 for joint in self.model.arm_joints
@@ -499,6 +624,8 @@ class RobotView(QWidget):
             tool = tool_pose(tcp, self.tool_offset)
             tool_axes.setData(pos=self._axis_segments(tool, 0.08))
             tool_link.setData(pos=np.array([tcp[:3, 3], tool[:3, 3]]))
+            tip.resetTransform()
+            tip.translate(*(tool if self.cartesian_at_tool else tcp)[:3, 3])  # Cartesian target point.
 
     @staticmethod
     def _axis_segments(pose, length):
@@ -506,6 +633,10 @@ class RobotView(QWidget):
         segments[::2] = pose[:3, 3]
         segments[1::2] = pose[:3, 3] + length * pose[:3, :3].T
         return segments
+
+    def current_tcp_mm(self):
+        """The live robot's Cartesian point (tool head or flange, as for targets), mm."""
+        return self.model.tcp_pose(self.current, self.cartesian_offset())[:3, 3] * 1000.0
 
     def target_tcp_mm(self):
         return self.model.tcp_pose(self.target, self.cartesian_offset())[:3, 3] * 1000.0

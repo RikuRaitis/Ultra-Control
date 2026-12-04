@@ -116,5 +116,21 @@ class ExactTrackTests(unittest.TestCase):
         np.testing.assert_allclose(np.linalg.norm(xy - solution[:2], axis=1), 15.0, atol=1e-3)
 
 
+class DisplayCurveTests(unittest.TestCase):
+    def test_arcs_and_free_curves_are_drawn_as_curves(self):
+        from denso_robot_ui.plotter.track import smooth_points
+        centre = np.array([300.0, 0.0, 50.0])
+        on_circle = lambda angles, r: np.array([centre + r * np.array([math.cos(a), math.sin(a), 0]) for a in angles])
+        dense, index = smooth_points("arc", on_circle((0.0, 0.8, 1.6), 10.0))  # Start, via, end.
+        np.testing.assert_allclose(np.linalg.norm(dense - centre, axis=1), 10.0, atol=1e-9)
+        self.assertGreater(len(dense), 20)
+        self.assertEqual((index[0], index[-1]), (0.0, 2.0))
+        dense, index = smooth_points("spline", on_circle(np.linspace(0, 2, 6), 20.0))
+        self.assertLess(np.abs(np.linalg.norm(dense - centre, axis=1) - 20.0).max(), 0.05)
+        self.assertTrue((np.diff(index) >= 0).all())
+        line = np.array([[0.0, 0, 0], [10, 0, 0], [20, 0, 0]])
+        np.testing.assert_allclose(smooth_points("linear", line)[0], line)
+
+
 if __name__ == "__main__":
     unittest.main()

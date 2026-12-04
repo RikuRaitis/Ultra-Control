@@ -27,6 +27,7 @@ class PointsTests(unittest.TestCase):
                 patch.object(config, "SHOW_POINTS", True, create=True):
             self.client = MockRobotClient()
             self.window = UltraWindow(self.client, mock=True)
+            self.window.execute_mode.setChecked(True)  # Tests drive the mock robot.
         self.window.speed.setValue(100)
         # The guard has its own tests; its path checks would make these runs slow.
         self.window.self_collision_guard.setChecked(False)
@@ -112,7 +113,7 @@ class PointsTests(unittest.TestCase):
         self.add_points()
         window.points_table.selectRow(0)
         window.delete_selected_point()  # Two points keep the test quick.
-        self.assertEqual(window.cycle_points.text(), "Cycle all")
+        self.assertEqual(window.cycle_points.text(), "Repeat")
         window.rate.setValue(5)
         rates = []
         window.rate_requested.connect(rates.append)
@@ -123,7 +124,7 @@ class PointsTests(unittest.TestCase):
         self.wait_for(lambda: window.sequence is not None and window.sequence["cycle"] >= 2, timeout=40)
         window.cycle_points.click()  # Stop
         self.assertIsNone(window.sequence)
-        self.assertEqual(window.cycle_points.text(), "Cycle all")
+        self.assertEqual(window.cycle_points.text(), "Repeat")
         self.assertEqual(rates, [20, 5])  # The Polling setting applies again.
         self.wait_for(lambda: self.client._target is None)
         self.assertIn("stopped by user", window.sequence_status.text())
@@ -261,7 +262,8 @@ class PointsTests(unittest.TestCase):
         self.assertFalse(window.go_point.isEnabled())
         self.assertTrue(window.update_point.isEnabled())
         self.assertEqual([window.tabs.tabText(i) for i in range(window.tabs.count())],
-                         ["Tool settings", "Angles && target", "Points", "Plotter", "Test"])
+                         ["Angles && target", "Plotter", "Tool", "Points", "Test"])
+        self.assertIs(window.tabs.currentWidget(), window.joint_page)
 
 
 if __name__ == "__main__":

@@ -5,3 +5,8 @@
 - Wire new UI settings into both loading and saving; do not introduce another preferences file or registry storage.
 - Keep transient robot state (connection, motor state and commanded targets) out of saved preferences.
 - Preserve unrelated settings when saving and use atomic file replacement.
+
+# UI text
+
+- Use the terms in `UiTerms.md` (industrial-robot, CNC and plotter usage) for every UI text.
+- When a requested UI text uses a term that is not the usual one in robotics, CNC or plotting, propose the usual term and say why before using it. Add agreed terms to `UiTerms.md`.

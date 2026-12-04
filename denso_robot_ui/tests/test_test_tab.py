@@ -180,6 +180,7 @@ class TabTests(unittest.TestCase):
         with patch.object(config, "MOVE_S_TEST", dict(DEFAULTS), create=True):
             self.client = MockRobotClient()
             self.window = UltraWindow(self.client, mock=True)
+            self.window.execute_mode.setChecked(True)  # Tests drive the mock robot.
         self.tab = self.window.test_tab
         self.confirm = patch.object(QMessageBox, "question", return_value=QMessageBox.Yes)
         self.confirm.start()

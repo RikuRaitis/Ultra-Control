@@ -338,7 +338,8 @@ class DensoRobotClient:
     # (MotionSkip included) with this HRESULT until the waiting move starts.
     BUSY_HRESULT = 0x80010004
     BUSY_RETRY_S = 0.01
-    QUEUE_WAIT_S = 3.0  # Longest wait for room for a continuous move.
+    QUEUE_WAIT_S = 3.0  # Longest wait for room for a continuous move once the arm has stopped.
+    MOVING_CHECK_S = 0.1  # While waiting, how often to ask whether the running move is still going.
     SKIP_WAIT_S = 2.0   # Longest wait for the controller to take a MotionSkip.
 
     @classmethod
@@ -377,6 +378,20 @@ class DensoRobotClient:
         # stopping. "@0" ends the move at the target.
         return ("@P" if blend else "@0") + " J(" + ",".join(format(v, ".8f") for v in targets) + ")"
 
+    def _still_moving(self, state):
+        """While a queued command waits: True if the running move is still going (MotionComp 0),
+        checked every MOVING_CHECK_S. A long travel move at low speed can take many seconds;
+        the wait limit only counts once the arm has finished."""
+        now = time.monotonic()
+        if now - state.get("checked", 0.0) < self.MOVING_CHECK_S:
+            return state.get("moving", False)
+        state["checked"] = now
+        try:
+            state["moving"] = self._client.robot_execute(self._robot, "MotionComp") == 0
+        except Exception:
+            state["moving"] = False  # Unknown: the wait limit applies.
+        return state["moving"]
+
     def _send_move(self, comp, path, pose, speed, cancelled=None):
         """Send one Robot_Move. With `cancelled` (continuous motion while a move runs),
         a busy reply means the move was refused, not taken: it is resent every 10 ms
@@ -386,6 +401,7 @@ class DensoRobotClient:
         self._motion_started = time.monotonic()
         LOG.info("Sending RC7 %s move (comp=%d): %s; external speed <= %.3f%%", path, comp, pose, speed)
         deadline = time.monotonic() + self.QUEUE_WAIT_S
+        moving = {}
         while True:
             try:
                 # RC7 Guide pp.48-49: PTP=1, BSTR joint pose, NEXT returns without
@@ -402,9 +418,11 @@ class DensoRobotClient:
                                           "use Stop/physical controls.") from exc
                 if cancelled():
                     raise MotionRejected("Move cancelled while the controller was busy; no move sent") from exc
-                if time.monotonic() >= deadline:
-                    raise MotionRejected(f"Controller stayed busy for {self.QUEUE_WAIT_S:g} s; "
-                                         "continuous move not sent") from exc
+                if self._still_moving(moving):
+                    deadline = time.monotonic() + self.QUEUE_WAIT_S  # A long move is still running.
+                elif time.monotonic() >= deadline:
+                    raise MotionRejected(f"Controller stayed busy for {self.QUEUE_WAIT_S:g} s after the arm "
+                                         "stopped; continuous move not sent") from exc
             time.sleep(self.BUSY_RETRY_S)
 
     def _rbs_variable(self, name):
@@ -439,10 +457,13 @@ class DensoRobotClient:
         write it, wait until it is taken and done. A command not taken in QUEUE_WAIT_S
         means RobSlave stopped (for example on a controller error)."""
         deadline = time.monotonic() + self.QUEUE_WAIT_S
+        moving = {}
         while self._rbs_command_pending():
             if cancelled() or self._stop_requested:
                 raise MotionRejected("Stopped while defining a free curve")
-            if time.monotonic() >= deadline:
+            if self._still_moving(moving):
+                deadline = time.monotonic() + self.QUEUE_WAIT_S  # Busy with a long move, not stuck.
+            elif time.monotonic() >= deadline:
                 raise MotionUncertain("RobSlave stayed busy; free curve not defined. Check the controller")
             time.sleep(self.BUSY_RETRY_S)
         self._rbs_put("T0", command)
@@ -505,8 +526,12 @@ class DensoRobotClient:
         if max(abs(a - b) for a, b in zip(first, start[:6])) > 0.5:
             raise MotionRejected("A free curve must start where the arm is; no move sent")
         previous = first
-        for point in points[1:]:
-            previous = validate_move(point, previous, speed)
+        for number, point in enumerate(points[1:], 2):
+            try:
+                previous = validate_move(point, previous, speed)
+            except MotionRejected as exc:
+                raise MotionRejected(f"Free curve point {number} of {len(points)}: {exc} "
+                                     "(points too close together); no move sent") from None
         if max(abs(a - float(b)) for a, b in zip(previous, targets[:6])) > 0.01:
             raise MotionRejected("A free curve must end at the move's target; no move sent")
         return points
@@ -536,15 +561,18 @@ class DensoRobotClient:
         cancelled = cancelled or (lambda: False)
         speed = self._check_share(share)
         deadline = time.monotonic() + self.QUEUE_WAIT_S
+        moving = {}
         try:
             while self._rbs_command_pending():
                 if not self._motion_active:
                     raise MotionRejected("RobSlave is busy with another command; no move sent")
                 if cancelled():
                     raise MotionRejected("Move cancelled while the controller was busy; no move sent")
-                if time.monotonic() >= deadline:
-                    raise MotionRejected(f"Controller stayed busy for {self.QUEUE_WAIT_S:g} s; "
-                                         "continuous move not sent")
+                if self._still_moving(moving):
+                    deadline = time.monotonic() + self.QUEUE_WAIT_S  # A long move is still running.
+                elif time.monotonic() >= deadline:
+                    raise MotionRejected(f"Controller stayed busy for {self.QUEUE_WAIT_S:g} s after the arm "
+                                         "stopped; continuous move not sent")
                 time.sleep(self.BUSY_RETRY_S)
         except MotionRejected:
             raise

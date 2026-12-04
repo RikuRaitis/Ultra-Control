@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QDoubleSpinBox, QGridLay
                                QVBoxLayout, QWidget)
 
 from .. import config
+from .flow_layout import FlowLayout
 
 LOG = logging.getLogger(__name__)
 
@@ -132,13 +133,13 @@ class TestTab(QWidget):
         note.setWordWrap(True)
         layout.addWidget(note)
 
-        curve = QGroupBox("Test curve"); g = QGridLayout(curve)
+        curve = QGroupBox("Test curve"); g = QGridLayout(curve); g.setColumnStretch(2, 1)
         self.use_current = QPushButton("Use current position as start")
         self.use_current.clicked.connect(self.use_current_position)
         self.start_label = QLabel("Start: not set")
         self.start_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.start_label.setWordWrap(True)
-        g.addWidget(self.use_current, 0, 0, 1, 2); g.addWidget(self.start_label, 0, 2, 1, 4)
+        g.addWidget(self.use_current, 0, 0, 1, 2); g.addWidget(self.start_label, 1, 0, 1, 3)
         self.direction = QComboBox(); self.direction.addItems(list(DIRECTIONS))
         self.direction.setCurrentText(str(saved["direction"]))
         self.direction.setToolTip("Robot base axis the curve advances along.")
@@ -148,20 +149,20 @@ class TestTab(QWidget):
         self.count.setToolTip("Points on the curve, including the start.")
         self.speed = self._spin(1, MAX_SPEED_PERCENT, saved["speed_percent"], " %",
                                 "External speed for test runs (max 25%).")
-        for column, (label, widget) in enumerate((("Direction", self.direction), ("Length", self.length),
-                                                  ("Swing", self.amplitude))):
-            g.addWidget(QLabel(label), 1, column * 2); g.addWidget(widget, 1, column * 2 + 1)
-        g.addWidget(QLabel("Points"), 2, 0); g.addWidget(self.count, 2, 1)
-        g.addWidget(QLabel("Speed"), 2, 2); g.addWidget(self.speed, 2, 3)
-        self.curve_info = QLabel()
-        g.addWidget(self.curve_info, 3, 0, 1, 6)
+        for row, (label, widget) in enumerate((("Direction", self.direction), ("Length", self.length),
+                                               ("Swing", self.amplitude), ("Points", self.count),
+                                               ("Speed", self.speed)), 2):
+            g.addWidget(QLabel(label), row, 0); g.addWidget(widget, row, 1)
+        self.curve_info = QLabel(); self.curve_info.setWordWrap(True)
+        g.addWidget(self.curve_info, 7, 0, 1, 3)
         for widget in (self.length, self.amplitude, self.speed):
             widget.valueChanged.connect(self._curve_changed)
         self.count.valueChanged.connect(self._curve_changed)
         self.direction.currentIndexChanged.connect(self._curve_changed)
         layout.addWidget(curve)
 
-        commands = QGroupBox("Move S and arc commands (editable; unverified on the RC7)"); c = QGridLayout(commands)
+        commands = QGroupBox("Move S and arc commands"); c = QGridLayout(commands); c.setColumnStretch(1, 1)
+        commands.setToolTip("Editable templates; unverified on the RC7.")
         self.path = QSpinBox(); self.path.setRange(0, 999); self.path.setValue(int(saved["path"]))
         self.path.setToolTip("Free-curve path number, {path} in the templates.")
         self.clear_command = QLineEdit(saved["clear_command"])
@@ -190,13 +191,14 @@ class TestTab(QWidget):
                 ("Move comp", self.move_comp, "Pose", self.move_pose),
                 ("Move option", self.move_option, None, None),
                 ("Arc comp", self.arc_comp, "Arc pose", self.arc_pose))
-        for row, (label, widget, label2, widget2) in enumerate(rows):
-            c.addWidget(QLabel(label), row, 0); c.addWidget(widget, row, 1)
+        row = 0
+        for label, widget, label2, widget2 in rows:
+            c.addWidget(QLabel(label), row, 0); c.addWidget(widget, row, 1); row += 1
             if widget2 is not None:
-                c.addWidget(QLabel(label2), row, 2); c.addWidget(widget2, row, 3)
+                c.addWidget(QLabel(label2), row, 0); c.addWidget(widget2, row, 1); row += 1
         layout.addWidget(commands)
 
-        buttons = QHBoxLayout()
+        buttons = FlowLayout()
         self.register_button = QPushButton("1. Register points")
         self.register_button.setToolTip("Clear the path, then send the point command once per curve point. No motion.")
         self.move_s_button = QPushButton("2. Run Move S")
@@ -221,7 +223,7 @@ class TestTab(QWidget):
             buttons.addWidget(button)
         layout.addLayout(buttons)
 
-        info = QGroupBox("Controller information"); i = QHBoxLayout(info)
+        info = QGroupBox("Controller information"); i = QVBoxLayout(info)
         self.info_button = QPushButton("Read controller info")
         self.info_button.setToolTip(
             "Read-only: controller, robot and RobSlave names, the variable/task/extension/command name lists "
@@ -230,7 +232,7 @@ class TestTab(QWidget):
         self.info_button.clicked.connect(self.read_info)
         info_note = QLabel("Writes the result to the log below; use Copy log to keep it.")
         info_note.setWordWrap(True)
-        i.addWidget(self.info_button); i.addWidget(info_note, 1)
+        i.addWidget(self.info_button, 0, Qt.AlignLeft); i.addWidget(info_note)
         layout.addWidget(info)
 
         probe = QGroupBox("Single Robot_Execute command"); p = QGridLayout(probe)
@@ -241,11 +243,12 @@ class TestTab(QWidget):
         self.probe_button = QPushButton("Send")
         self.probe_button.setToolTip("Send one Robot_Execute and log the reply. Only while no motion is active.")
         self.probe_button.clicked.connect(self.send_probe)
-        p.addWidget(self.probe_command, 0, 0); p.addWidget(self.probe_argument, 0, 1); p.addWidget(self.probe_button, 0, 2)
+        p.addWidget(self.probe_command, 0, 0, 1, 2); p.addWidget(self.probe_argument, 1, 0); p.addWidget(self.probe_button, 1, 1)
         layout.addWidget(probe)
 
         log_row = QHBoxLayout()
-        log_row.addWidget(QLabel("Log (also in the application log file)"), 1)
+        log_label = QLabel("Log (also in the application log file)"); log_label.setWordWrap(True)
+        log_row.addWidget(log_label, 1)
         copy = QPushButton("Copy log"); clear = QPushButton("Clear log")
         log_row.addWidget(copy); log_row.addWidget(clear)
         layout.addLayout(log_row)
@@ -452,7 +455,7 @@ class TestTab(QWidget):
         busy = window.move_pending or window.start_pending or window.motor_pending or \
             window.sequence is not None or self.running is not None
         moving = bool(motion and motion.moving)
-        idle = connected and not busy and not moving
+        idle = connected and not busy and not moving and window.execute_mode.isChecked()  # Simulate: off.
         ready = idle and bool(motion and motion.ready)
         has_start = self.start is not None
         self.use_current.setEnabled(idle)

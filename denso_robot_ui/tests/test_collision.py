@@ -211,6 +211,7 @@ class CollisionGuiTests(unittest.TestCase):
                 patch("denso_robot_ui.ui.robot_view.VP6242Model", return_value=guard.model), \
                 patch("denso_robot_ui.ui.ultra_window.SelfCollisionChecker", return_value=guard):
             self.window = UltraWindow(self.client, mock=True)
+            self.window.execute_mode.setChecked(True)  # Tests drive the mock robot.
 
     def wait_for(self, predicate):
         deadline = time.monotonic() + 5

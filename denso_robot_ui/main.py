@@ -7,6 +7,7 @@ import sys
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from PySide6.QtCore import QCoreApplication, QLocale, Qt, QTranslator
 from PySide6.QtWidgets import QApplication
 from denso_robot_ui import config
 from denso_robot_ui.logging_setup import setup_logging
@@ -27,8 +28,17 @@ def main():
         client = DensoRobotClient()
     logging.info("Startup: %s; Python %s; settings %s; log %s",
                  "MOCK" if mock else "LIVE", sys.executable, config.SETTINGS_PATH, log_file)
+    # The 3D views share OpenGL resources: pyqtgraph compiles its shaders once, and a second
+    # view (the plot top view) cannot use them unless the contexts are shared.
+    QCoreApplication.setAttribute(Qt.AA_ShareOpenGLContexts)
     app = QApplication(sys.argv[:1])
     app.setStyle("Fusion")
+    # UI translation, if one is compiled for the system language (translations/ultra_control_<lang>.qm,
+    # made from the .ts file with pyside6-lrelease). English is the source text.
+    translator = QTranslator(app)
+    if translator.load(QLocale.system(), "ultra_control", "_", str(Path(__file__).resolve().parent / "translations")):
+        app.installTranslator(translator)
+        logging.info("UI translation loaded: %s", translator.filePath())
     window = UltraWindow(client, mock=mock)
     window.show()
     code = None

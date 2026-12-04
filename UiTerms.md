@@ -1,0 +1,86 @@
+# UI terms
+
+The words the app uses on screen, and the renames applied on 2026-12-04. Terms follow
+industrial-robot (DENSO) and CNC / plotter usage, so the UI matches what manuals and other
+tools call the same thing.
+
+## Rule for future changes
+
+Use the terms in this file. When a new UI text is requested with a term that is not the
+usual one in robotics, CNC or plotting, propose the usual term (and why) before using it.
+
+## Glossary (the meaning each term should have)
+
+| Term | Meaning |
+|---|---|
+| Joint (J1–J6) | One robot axis; its position is an angle in degrees. |
+| Flange | The J6 mounting face where the tool is attached. |
+| TCP (tool centre point) | The working point of the tool: here the pen tip. Set on the Tool tab as an offset from the flange. |
+| Target | The pose the robot is asked to move to. |
+| Actual | The pose the controller reports (feedback). |
+| Jog | Moving the robot interactively, step by step, from the UI. |
+| PTP (joint move) | Every joint moves at once; the tool path between start and end is not a straight line. DENSO: Move P. |
+| Linear move | The TCP moves in a straight line. DENSO: Move L. |
+| Arc move | The TCP moves on a circle through a via point. DENSO: Move C. |
+| Free curve | A smooth curve through points. DENSO: Move S. |
+| Blending | A move flows into the next without stopping. DENSO: pass motion (@P). |
+| Speed (%) | DENSO external speed: a share of the robot's maximum. |
+| Toolpath | The planned path of the pen: drawing moves plus pen-up travel. |
+| Travel move | A pen-up move between lines. |
+| Safe height | The pen height above the paper at the start and end. |
+| Paper height | The Z of the paper surface (pen tip touching). |
+| Touch off | Setting the paper height from where the pen tip touches the paper. |
+| Tolerance | How far a simplified toolpath may deviate from the drawing. |
+
+## Renames (applied 2026-12-04)
+
+| Where | Now | Proposed | Why |
+|---|---|---|---|
+| 3D view settings | TCP axes | Flange axes | They show the J6 flange frame; TCP means the tool tip. |
+| 3D view settings | Tool axes | TCP axes | The tool tip frame is the TCP. |
+| 3D view settings | Tool tip | TCP marker | Same term as above. |
+| 3D view settings | Grid arrows | World axes | Usual name for the base X / Y / Z arrows. |
+| 3D view settings | Scale | Scale bar | Says what it is. |
+| 3D view settings | Plot | Plotter layers | Says it is the Plotter's overlay, not a plot action. |
+| Angles & target | Joint (header) | Joints | Header of six joints. |
+| Angles & target | Cartesian → Target: Tool head / Robot flange (J6) | Cartesian → Point: TCP / Flange | Standard terms; "Target" is already the name of the target values. |
+| 3D view settings | Live / Target (columns) | Actual / Target | "Actual" is the feedback pose, as in the rows. |
+| Angles & target | Restrictions: None / Tool Z down / Tool X down / Tool Y down | Orientation: Free / Tool Z down / Tool X down / Tool Y down | It locks the tool orientation; "restriction" is vague. |
+| Connection and status | Live | Jog | The usual term for moving the robot interactively. |
+| Connection and status | Polling | Feedback rate (tooltip) | Says what is polled. |
+| Execute box (title) | Execute | Motion | "Execute" is also a mode and a button text. |
+| Motion box | Path type: Joint (arc) / Linear (straight line) | Interpolation: PTP (joint) / Linear | A joint move is not an arc; "interpolation" is the robot / CNC term for how the path between points is made. |
+| Execute box | Speed limit | Speed | It is the speed setting (external speed %), not a separate limit. |
+| Plotter | Track and robot (box), Generate track | Toolpath, Generate toolpath | CAM term for the planned pen path. |
+| Plotter | Lift between lines | Pen-up height | Height of travel moves above the paper. |
+| Plotter | Lift at start / end | Safe height | CNC term for the clearance height. |
+| Plotter | Paper Z | Paper height | Plain word for the surface Z. |
+| Plotter | Set Z zero from pen tip | Touch off | CNC term; tooltip explains it. |
+| Plotter | Drawing speed / Travel speed | Draw speed / Travel speed | Shorter, parallel. |
+| Plotter | Accuracy | Tolerance | It is a maximum deviation, not an accuracy. |
+| Plotter | Stop at corners sharper than | Corner stop angle | Shorter. |
+| Plotter | Continuous motion | Blend moves | Says what it does. |
+| Plotter | Curves: Free curves (Move S) / Arcs (Move C) / Straight pieces | Curves: Free curves (S) / Arcs (C) / Lines only | Shorter; "pieces" is vague. |
+| Plotter | Show search in 3D | Show pen-angle search | Says what is searched. |
+| Plotter | Move to start position / Plot on robot / Simulate | Go to start; Plot and Simulate are the Motion box button | Shorter; the mode decides whether the robot moves. |
+| Points | Go to selected / Run all once / Cycle all | Go to selected / Run once / Repeat | Shorter. |
+| Tool settings (tab) | Tool settings | Tool | Tabs are short nouns (Plotter, Points, Test). |
+| Everywhere | centre / center | center | One spelling (US, as in the code). |
+
+The old main window (`ui/main_window.py`: "Motion Control", "Move Targets", "Robot State")
+is only used by `test_gui`. It can be removed rather than renamed.
+
+## Translations
+
+UI texts are English in the code, marked with `self.tr("…")` (or `QT_TRANSLATE_NOOP` for
+lists defined outside a class). To translate:
+
+1. `pyside6-lupdate denso_robot_ui/ui/*.py -ts denso_robot_ui/translations/ultra_control_fi.ts`
+   collects the marked texts (new ones are added, translated ones kept).
+2. Translate the `.ts` file in Qt Linguist (`pyside6-linguist`) or any text editor.
+3. `pyside6-lrelease denso_robot_ui/translations/ultra_control_fi.ts` makes `ultra_control_fi.qm`.
+4. The app loads the `.qm` for the system language at start-up (`main.py`).
+
+`translations/ultra_control_fi.ts` is the reference file: the texts marked so far (Motion,
+Connection and status, Angles & target, View settings and the Plotter tab), not yet
+translated. The other tabs and tooltips still need marking.

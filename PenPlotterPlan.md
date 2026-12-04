@@ -189,6 +189,25 @@ The user's WINCAPS III backup (`Documents\Backup`, made 2026-12-03 09:21) contai
    - Pen changes: lift and travel pass through in the air (`@P`); the pen stops 1 mm above the paper and goes straight down. At the approach, the landing and the end of a line the next move is sent ahead (still `@0`), so the arm does not wait for the app. Sharp corners on the paper still wait, since a queued `@0` free curve rounded its join by 0.33 mm.
    - To check on the robot: whether a queued `@0` Move L stops exactly, and whether MotionComp briefly reports complete between a stop and the queued move.
    - 3D view: drawing moves coloured by command (L yellow, C pink, S blue, each alternating bright and light from move to move), pen down/up, on-paper full stops (white) and moves that change without stopping (grey dots) marked; a draggable splitter between the 3D view and the panel.
+10. **Show search in 3D (2026-12-04, offline-tested):** an option next to Generate track (`PLOTTER_SHOW_SEARCH`) plays the pen-angle search in the 3D view: each angle's start pose on the target robot, the solved waypoints as a turquoise line, the first unreachable waypoint in red, and a list of quick checks (✓ wrist travel / ✗) and full solves under the status. Logo: 28 quick checks (about 9,700 move targets), 10 start postures skipped (first waypoint out of reach, or the same posture as the other wrist seed), 1 full solve of 1,170 waypoints; the pauses add about 1 minute.
+11. **Actual pen track and top view (2026-12-04, mock-tested, not yet on the robot):** during a plot every feedback sample (polling, about 20 Hz) is turned into the pen tip position and drawn as an orange line in the 3D view and in a separate *Top view* window (drawing, planned moves, actual track; camera straight down, robot X up). Next on the robot: plot the logo at 10% and 100% and compare the actual track with the plan, to see corner cutting and lag at speed. The Plotter's *Paper Z* row moves the pen in Live mode, so the paper height can be found by lowering the pen onto it.
+13. **Plot stopped at line 2/8 (2026-12-04 11:38, user, Suunto logo, Free curves):** "Target is already at the current position". The app's own check, not the controller: the 131-point free curve had two pass points 0.039 mm apart (a drawing segment ended just after a chosen point), under 0.01° in every joint, and the check of each pass point against the one before refused the curve. Fixed: curve points are at least 0.05 mm apart, and pass points less than 0.02° (every joint) from the one before are dropped; the message now names the curve point. To check: re-plot the logo.
+14. **Plot stopped at the pen-up after line 6/8 (2026-12-04 11:47, user, logo at 10%):** "Controller stayed busy for 3 s". The travel move from line 6 to line 7 (J1 −18.5° → 36.8°) took longer than 3 s at 10%, and the next move, sent ahead, gave up waiting for RobSlave after 3 s. Earlier travel moves took 2.3–3.0 s, just under the limit. Fixed: while a command waits (queued moves and free-curve definitions), the app asks MotionComp every 0.1 s; while the arm is still moving it keeps waiting, and the 3 s limit counts only after the arm has stopped. Stop still cancels at once. To check: re-plot the logo at 10%.
+12. **Speed at move joins: when the pen slows down or stops (reference, 2026-12-04):**
+
+    | Join | What happens | Source |
+    |---|---|---|
+    | Inside one free curve (Move S) | No slow-down: one smooth move through all its points. | Measured (S-curve test). |
+    | Move S → Move S (queued) | Slows to about half (75 → 37–40 mm/s at 10%), passes 0.33 mm from the joint point; no stop. | Measured. |
+    | Move C → Move C (`@P`) | No slow-down (73–82 mm/s through the joint at 10%). | Measured (circle as two arcs). |
+    | Move L → Move L (`@P`) | Slows at every blend (58–84 mm/s at 10%; very uneven at 25–50%). | Measured (Move L chain). |
+    | Move S ↔ Move L | In Free curves mode they only meet at a sharp corner: full stop. | From how the toolpath is built. |
+    | Sharp corner (over the corner stop angle), pen down, pen up | Full stop to zero, then about 0.14 s before the next move. | Measured (timing calibration). |
+
+    - Acceleration sets how fast the pen gets to zero and back at full stops, and the slow-down and speed-up around the S → S and L → L dips. It has no effect inside a free curve or at C → C joins. How deep the dips are at other acceleration values is not measured.
+    - In Free curves mode S → S joins only appear when a smooth stretch needs more than 200 points and is split; the Suunto logo has none.
+    - The time model (`plotter/timing.py`, `BLEND_SPEED_FACTOR` 0.5) uses half speed at every blended join: right for S → S, pessimistic for C → C.
+    - To measure: the dip depth at S → S and L → L joins at 10%, 50% and 100% acceleration; whether a blended L → S or S → L join (not used today) dips.
 
 ### User's arc plots at 100% (2026-12-03, from `app.log`): the slow run was CPU load, not the wrist pose
 

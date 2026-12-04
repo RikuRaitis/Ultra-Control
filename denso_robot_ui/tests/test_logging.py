@@ -49,6 +49,7 @@ class StatusBarMessageTests(unittest.TestCase):
 
     def setUp(self):
         self.window = UltraWindow(MockRobotClient(), mock=True)
+        self.window.execute_mode.setChecked(True)  # Tests drive the mock robot.
 
     def tearDown(self):
         self.window.close()

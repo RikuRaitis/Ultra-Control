@@ -205,6 +205,7 @@ class PlotterTabTests(unittest.TestCase):
         with patch.object(config, "PLOTTER_FILE", "", create=True), \
                 patch.object(config, "PLOTTER_DRAWING", None, create=True), \
                 patch.object(config, "PLOTTER_CONTINUOUS", False, create=True), \
+                patch.object(config, "PLOTTER_SHOW_SEARCH", False, create=True), \
                 patch.object(config, "PLOTTER_SIMPLIFY_MM", 0.2, create=True), \
                 patch.object(config, "PLOTTER_BLEND_CORNER_DEG", 40.0, create=True), \
                 patch.object(config, "PLOTTER_DRAW_SPEED_PERCENT", 100.0, create=True), \
@@ -213,6 +214,7 @@ class PlotterTabTests(unittest.TestCase):
                 patch.object(config, "PLOTTER_ACCELERATION_PERCENT", 50, create=True), \
                 patch.object(config, "PLOTTER_PLACEMENT", {"x": 300, "y": 0, "z": 50}, create=True):
             self.window = UltraWindow(MockRobotClient(), mock=True)
+            self.window.execute_mode.setChecked(True)  # Tests drive the mock robot.
         self.window.resize(1200, 800)
         self.plotter = self.window.plotter
 
@@ -254,12 +256,12 @@ class PlotterTabTests(unittest.TestCase):
         self.assertIn("1 lines, 20.0 × 10.0 mm", plotter.file_label.text())
         self.assertTrue(view.plotter_items["drawing"].visible())
         np.testing.assert_allclose(view.plotter_items["outline"].pos[0] * 1000, [290, -5, 50], atol=1e-3)
-        self.assertFalse(plotter.simulate_button.isEnabled())
+        self.assertFalse(plotter.can_simulate())
         plotter.generate_button.click()
         self.assertEqual(plotter.generate_button.text(), "Cancel")
         self.wait_for(lambda: plotter.worker is None)
         self.assertTrue(plotter.solution.reachable, plotter.track_status.text())
-        self.assertIn("Track ready", plotter.track_status.text())
+        self.assertIn("Toolpath ready", plotter.track_status.text())
         # Drawing moves are shown by command (the square: four lines), with pen markers.
         self.assertFalse(view.plotter_items["track_down"].visible())
         self.assertTrue(view.plotter_items["track_moves"].visible())
@@ -274,8 +276,12 @@ class PlotterTabTests(unittest.TestCase):
             np.testing.assert_allclose(tip[:3, 3] * 1000, plotter.track.points[index], atol=1.0)
         target = [s.value() for s in self.window.joint_spins]
         plotter.sim_rate = 20  # The simulation runs in real time; the test speeds it up.
-        plotter.simulate_button.click()
-        self.assertEqual(plotter.simulate_button.text(), "Stop simulation")
+        self.window.simulate_mode.click()
+        self.window.tabs.setCurrentWidget(plotter)  # The Motion box button simulates this toolpath.
+        self.assertEqual(self.window.execute.text(), "Simulate")
+        self.window.execute.click()
+        self.assertIsNotNone(plotter.sim)
+        self.assertEqual(self.window.execute.text(), "Stop")
         self.wait_for(lambda: plotter.sim is None, timeout=20)
         self.assertEqual(plotter.track_status.text(),
                          f"Simulation complete in {plotter.timeline.total_s:.1f} s (estimated plot time).")
@@ -285,7 +291,46 @@ class PlotterTabTests(unittest.TestCase):
         plotter.place_spins["x"].setValue(310)
         self.assertIsNone(plotter.solution)
         self.assertFalse(view.plotter_items["track_down"].visible())
-        self.assertFalse(plotter.simulate_button.isEnabled())
+        self.assertFalse(plotter.can_simulate())
+
+    def test_show_search_steps_through_the_pen_angles_in_3d(self):
+        from denso_robot_ui.ui import plotter_tab
+        plotter, view = self.plotter, self.window.robot_view
+        names = [f"joint{i}" for i in range(1, 7)]
+        target = [s.value() for s in self.window.joint_spins]
+        plotter.load_file(str(self.svg))
+        self.assertFalse(plotter.show_search.isChecked())
+        plotter.show_search.setChecked(True)
+        self.assertTrue(plotter.settings()["PLOTTER_SHOW_SEARCH"])
+        seen, show = [], plotter._show_search_step
+
+        def record(worker, info):
+            show(worker, info)
+            seen.append((info["event"], view.plotter_items["search_trail"].visible(),
+                         [view.target[n] for n in names]))
+
+        pauses = {name: 0.0 for name in ("SEARCH_SCREEN_POINT_S", "SEARCH_SOLVE_POINT_S", "SEARCH_START_S",
+                                         "SEARCH_RESULT_S", "SEARCH_FRAME_S")}
+        with patch.multiple(plotter_tab, **pauses), patch.object(plotter, "_show_search_step", record):
+            plotter.generate_track()
+            self.wait_for(lambda: plotter.worker is None, timeout=90)
+        self.assertTrue(plotter.solution.reachable, plotter.track_status.text())
+        events = [event for event, _, _ in seen]
+        self.assertIn("start", events)
+        self.assertEqual(events[-1], "result")  # The full solve of the chosen angle.
+        self.assertTrue(any(event == "point" and trail for event, trail, _ in seen))
+        starts = [joints for event, _, joints in seen if event == "start"]
+        self.assertFalse(np.allclose(starts[0], target))  # The target robot shows each start pose.
+        text = plotter.search_label.text()
+        self.assertIn("Quick checks", text)
+        self.assertIn("Full solves", text)
+        self.assertIn(f"{plotter.solution.pen_angle_deg:.0f}°", text.split("Full solves")[1])
+        # Done: the search layers go and the target robot returns to the user's target.
+        self.assertFalse(view.plotter_items["search_trail"].visible())
+        self.assertFalse(view.plotter_items["search_fail"].visible())
+        np.testing.assert_allclose([view.target[n] for n in names], target, atol=1e-9)
+        plotter.place_spins["x"].setValue(310)
+        self.assertEqual(plotter.search_label.text(), "")
 
     def test_unreachable_track_is_reported(self):
         plotter = self.plotter
@@ -297,7 +342,7 @@ class PlotterTabTests(unittest.TestCase):
         self.assertIn("not reachable", plotter.track_status.text())
         self.assertIn("checking stopped after 20", plotter.track_status.text())
         self.assertTrue(self.window.robot_view.plotter_items["track_bad"].visible())
-        self.assertFalse(plotter.simulate_button.isEnabled())
+        self.assertFalse(plotter.can_simulate())
 
     def test_zero_from_pen_and_settings(self):
         plotter, view = self.plotter, self.window.robot_view
@@ -364,9 +409,10 @@ class PlotterTabTests(unittest.TestCase):
         self.window.close()
         with patch.object(config, "PLOTTER_FILE", str(Path(self.directory.name) / "missing.svg"), create=True),                 patch.object(config, "PLOTTER_DRAWING", stored, create=True):
             window = UltraWindow(MockRobotClient(), mock=True)
+            window.execute_mode.setChecked(True)
         try:
             self.assertIsNotNone(window.plotter.drawing)
-            self.assertIn("square.svg: 1 lines, 20.0 × 10.0 mm", window.plotter.file_label.text())
+            self.assertIn("square.svg: 1 lines,", window.plotter.file_label.text())  # Size as placed follows.
         finally:
             window.close()
             self.wait_for(lambda: not window.thread.isRunning(), timeout=10)
@@ -394,20 +440,34 @@ class PlotterTabTests(unittest.TestCase):
         plotter.load_file(str(self.svg))
         window.connection_button.click()
         self.wait_for(lambda: window.have_state, timeout=10)
-        self.assertFalse(plotter.plot_button.isEnabled())  # No track yet.
+        self.assertFalse(plotter.can_plot())  # No track yet.
         plotter.generate_track()
         self.wait_for(lambda: plotter.worker is None)
         self.assertTrue(plotter.solution.reachable, plotter.track_status.text())
         self.assertTrue(plotter.start_button.isEnabled())
         plotter.start_button.click()
         self.assertTrue(plotter.plotting)
-        self.assertFalse(plotter.plot_button.isEnabled() and plotter.plot_button.text() == "Plot on robot")
+        self.assertFalse(plotter.can_plot())
         self.wait_for(lambda: window.sequence is None, timeout=60)
         self.assertEqual(plotter.track_status.text(), "Move to plot start complete")
         self.assertEqual(paths, ["joint"])
         np.testing.assert_allclose(window.snapshot.joints, plotter.solution.joints[0], atol=0.1)
-        plotter.plot_button.click()
-        self.assertEqual(plotter.plot_button.text(), "Stop plot")
+        plotter.open_top_view()  # Mirrors the plotter layers; the robot is not drawn there.
+        top = plotter.top_view
+        self.assertTrue(top.isVisible())
+        self.assertTrue(top.items["drawing"].visible() and top.items["track_moves"].visible())
+        self.assertAlmostEqual(top.view.opts["elevation"], 90.0)
+        from PySide6.QtCore import QPointF
+        from PySide6.QtGui import QMouseEvent
+        centre = top.view.opts["center"]; before = (centre.x(), centre.y())
+        for kind, x in ((QMouseEvent.MouseButtonPress, 100), (QMouseEvent.MouseMove, 150)):
+            event = QMouseEvent(kind, QPointF(x, 100), QPointF(x, 100), Qt.LeftButton, Qt.LeftButton, Qt.NoModifier)
+            (top.view.mousePressEvent if x == 100 else top.view.mouseMoveEvent)(event)
+        centre = top.view.opts["center"]
+        self.assertGreater(centre.y() - before[1], 0)  # Dragging right pans: the paper follows the mouse.
+        self.assertAlmostEqual(top.view.opts["elevation"], 90.0)  # Still straight down.
+        plotter.plot_or_stop()
+        self.assertTrue(plotter.plotting)
         self.assertFalse(plotter.setup_boxes[1].isEnabled())
         self.wait_for(lambda: window.sequence is None, timeout=120)
         self.assertRegex(plotter.track_status.text(), r"^Plot complete in \d+\.\d s$")
@@ -417,6 +477,13 @@ class PlotterTabTests(unittest.TestCase):
         np.testing.assert_allclose(window.snapshot.joints, plotter.solution.joints[-1], atol=0.1)
         self.assertTrue(plotter.setup_boxes[1].isEnabled())
         self.assertTrue(self.window.robot_view.plotter_items["sim_trail"].visible())
+        # The pen tip's actual track from feedback, in both views, along the drawn square.
+        self.assertGreater(len(plotter.actual_trail), 5)
+        self.assertTrue(self.window.robot_view.plotter_items["actual_trail"].visible())
+        self.assertTrue(top.items["actual_trail"].visible())
+        drawn = np.array(plotter.actual_trail)
+        self.assertLess(np.abs(drawn[:, 2] - plotter.place_spins["z"].value()).min(), 0.5)
+        top.close()
 
     def test_continuous_plot_queues_moves_along_a_curve(self):
         window, plotter = self.window, self.plotter
@@ -443,7 +510,7 @@ class PlotterTabTests(unittest.TestCase):
         moves = robot_moves(plotter.track, plotter.solution, continuous=True)
         # The 3D view marks where one line flows into the next without stopping.
         self.assertTrue(window.robot_view.plotter_items["joins"].visible())
-        plotter.plot_button.click()
+        plotter.plot_or_stop()
         self.assertIn("continuous", window.recent_messages[-1])
         self.wait_for(lambda: window.sequence is None, timeout=120)
         self.assertRegex(plotter.track_status.text(), r"^Plot complete in \d+\.\d s$")
@@ -457,9 +524,9 @@ class PlotterTabTests(unittest.TestCase):
         plotter.draw_speed.setValue(5)
         plotter.travel_speed.setValue(5)
         count = len(queued)
-        plotter.plot_button.click()
+        plotter.plot_or_stop()
         self.wait_for(lambda: len(queued) > count + 2, timeout=120)
-        plotter.plot_button.click()
+        plotter.plot_or_stop()
         self.assertFalse(plotter.plotting)
         self.wait_for(lambda: client._target is None and not client._queue, timeout=5)
 
@@ -487,7 +554,7 @@ class PlotterTabTests(unittest.TestCase):
         self.wait_for(lambda: plotter.worker is None)
         self.assertTrue(plotter.solution.reachable, plotter.track_status.text())
         moves = robot_moves(plotter.track, plotter.solution, continuous=True)
-        plotter.plot_button.click()
+        plotter.plot_or_stop()
         self.wait_for(lambda: window.sequence is None, timeout=120)
         self.assertRegex(plotter.track_status.text(), r"^Plot complete in ")
         self.assertEqual(set(speeds), {80.0})
@@ -509,7 +576,7 @@ class PlotterTabTests(unittest.TestCase):
         self.assertTrue(plotter.advanced.isVisibleTo(plotter))
         self.assertTrue(plotter.curves.isVisibleTo(plotter) and plotter.continuous.isVisibleTo(plotter))
         plotter.place_spins["z"].setValue(109.2)
-        self.assertEqual(plotter.paper_label.text(), "Paper at Z 109.2 mm")
+        self.assertAlmostEqual(plotter.place_spins["z"].value(), 109.2)
 
     def test_plot_draws_curves_as_free_curves(self):
         window, plotter = self.window, self.plotter
@@ -532,7 +599,7 @@ class PlotterTabTests(unittest.TestCase):
         self.assertTrue(plotter.solution.reachable, plotter.track_status.text())
         self.assertIn("1 free curves", plotter.track_status.text())
         moves = plotter.robot_moves(plotter.solution)
-        plotter.plot_button.click()
+        plotter.plot_or_stop()
         self.wait_for(lambda: window.sequence is None, timeout=120)
         self.assertRegex(plotter.track_status.text(), r"^Plot complete in ")
         curves = [via for path, via in sent if path == "spline"]
@@ -566,7 +633,7 @@ class PlotterTabTests(unittest.TestCase):
         self.assertTrue(plotter.solution.reachable, plotter.track_status.text())
         self.assertIn("2 arcs", plotter.track_status.text())
         moves = robot_moves(plotter.track, plotter.solution, continuous=True)
-        plotter.plot_button.click()
+        plotter.plot_or_stop()
         self.wait_for(lambda: window.sequence is None, timeout=120)
         self.assertRegex(plotter.track_status.text(), r"^Plot complete in \d+\.\d s$")
         arcs = [via for path, via in sent if path == "arc"]
@@ -583,9 +650,9 @@ class PlotterTabTests(unittest.TestCase):
         self.wait_for(lambda: window.have_state, timeout=10)
         plotter.generate_track()
         self.wait_for(lambda: plotter.worker is None)
-        plotter.plot_button.click()
+        plotter.plot_or_stop()
         self.assertTrue(plotter.plotting)
-        plotter.plot_button.click()
+        plotter.plot_or_stop()
         self.assertFalse(plotter.plotting)
         self.assertEqual(plotter.track_status.text(), "Plot stopped by user")
         self.wait_for(lambda: window.client._target is None, timeout=5)

@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import sys
 import threading
+import time
 
 LOG_DIR = Path(__file__).resolve().parent / "logs"
 # Tests set ULTRA_CONTROL_LOG_FILE (denso_robot_ui/tests/__init__.py) so that their
@@ -42,6 +43,7 @@ def setup_logging(log_file=LOG_FILE, level=logging.INFO):
         root.addHandler(console)
     _install_exception_hooks()
     _install_qt_message_handler()
+    _capture_console()
     return log_file
 
 
@@ -66,6 +68,63 @@ def _install_exception_hooks():
 
     sys.excepthook = log_exception
     threading.excepthook = lambda args: log_exception(args.exc_type, args.exc_value, args.exc_traceback)
+
+
+class _ConsoleToLog:
+    """Console stream that also writes each line to the log. Libraries such as pyqtgraph
+    report drawing errors with print() and warnings instead of logging. A line repeated
+    within REPEAT_WINDOW_S is not logged again (some errors repeat on every frame)."""
+    REPEAT_WINDOW_S = 30.0
+
+    def __init__(self, stream, logger, level):
+        self.stream, self.logger, self.level = stream, logger, level
+        self._partial, self._recent = "", {}
+        self._busy = threading.local()
+
+    def write(self, text):
+        if self.stream is not None:
+            try:
+                self.stream.write(text)
+            except (OSError, ValueError):
+                pass
+        if getattr(self._busy, "on", False):
+            return len(text)
+        self._busy.on = True
+        try:
+            self._partial += text
+            *lines, self._partial = self._partial.split(chr(10))
+            now = time.monotonic()
+            for line in lines:
+                line = line.rstrip()
+                if not line.strip() or now - self._recent.get(line, -1e9) < self.REPEAT_WINDOW_S:
+                    continue
+                self._recent[line] = now
+                if len(self._recent) > 500:
+                    self._recent = {k: t for k, t in self._recent.items() if now - t < self.REPEAT_WINDOW_S}
+                self.logger.log(self.level, line)
+        finally:
+            self._busy.on = False
+        return len(text)
+
+    def flush(self):
+        if self.stream is not None:
+            try:
+                self.stream.flush()
+            except (OSError, ValueError):
+                pass
+
+    def __getattr__(self, name):
+        return getattr(self.stream, name)
+
+
+def _capture_console():
+    """Python warnings and anything printed to the console also go to the log file. The
+    console log handler keeps the original stream, so log lines are not logged twice."""
+    logging.captureWarnings(True)
+    if not isinstance(sys.stderr, _ConsoleToLog):
+        sys.stderr = _ConsoleToLog(sys.stderr, logging.getLogger("stderr"), logging.WARNING)
+    if not isinstance(sys.stdout, _ConsoleToLog):
+        sys.stdout = _ConsoleToLog(sys.stdout, logging.getLogger("stdout"), logging.INFO)
 
 
 def _install_qt_message_handler():
