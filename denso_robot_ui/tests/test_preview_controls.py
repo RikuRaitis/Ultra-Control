@@ -147,31 +147,31 @@ class PreviewControlTests(unittest.TestCase):
         expected = tcp[:3, 3] + tcp[:3, :3] @ (np.array(window.tool_offset_mm()) / 1000)
         np.testing.assert_allclose(view.tool_axis_items[1].pos[0], expected, atol=1e-9)
         np.testing.assert_allclose(view.tool_link_items[1].pos, [tcp[:3, 3], expected], atol=1e-9)
-        window.show_tool_axes.setChecked(True); window.show_tool_axes_target.setChecked(True)  # Not the saved ones.
-        window.show_tool_axes.setChecked(False)  # Live robot only.
+        view.set_tool_axes_visible(True)  # Not the saved ones.
+        view.set_tool_axes_visible(False, 0)  # Live robot only.
         self.assertFalse(view.tool_axis_items[0].visible() or view.tool_link_items[0].visible())
         self.assertTrue(view.tool_axis_items[1].visible() and view.tool_link_items[1].visible())
-        window.show_tool_axes_target.setChecked(False)
+        view.set_tool_axes_visible(False, 1)
         self.assertTrue(all(not item.visible() for item in view.tool_axis_items + view.tool_link_items))
-        window.show_tool_axes.setChecked(True); window.show_tool_axes_target.setChecked(True)
+        view.set_tool_axes_visible(True)
         self.assertTrue(all(item.visible() for item in view.tool_axis_items + view.tool_link_items))
 
     def test_opacity_is_independent_and_survives_pose_updates(self):
         window = self.window
         view = window.robot_view
-        window.target_opacity.setValue(70)
-        window.live_opacity.setValue(0)
+        view.set_target_opacity(0.7)
+        view.set_live_opacity(0.0)
         self.assertTrue(all(not item.visible() for _, item in view.solid_items))
         self.assertTrue(all(item.visible() and item.opts["color"][3] == 0.7
                             for _, item in view.target_items))
-        window.live_opacity.setValue(100)
+        view.set_live_opacity(1.0)
         self.assertTrue(all(item.visible() and item.opts["color"][3] == 1.
                             for _, item in view.solid_items))
-        window.live_opacity.setValue(35)
+        view.set_live_opacity(0.35)
         window.joint_spins[0].setValue(30)
         self.assertTrue(all(item.opts["color"][3] == 0.35 for _, item in view.solid_items))
         self.assertTrue(all(item.opts["color"][3] == 0.7 for _, item in view.target_items))
-        window.target_opacity.setValue(0)
+        view.set_target_opacity(0.0)
         self.assertTrue(all(not item.visible() for _, item in view.target_items))
         self.assertTrue(all(item.visible() for _, item in view.solid_items))
 

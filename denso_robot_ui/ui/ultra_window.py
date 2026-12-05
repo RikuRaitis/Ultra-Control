@@ -20,6 +20,7 @@ from .axis_row import AxisHeader, AxisRow
 from .flow_layout import FlowLayout, labelled
 from .scroll_tabs import ScrollTabs
 from .robot_view import RobotView
+from .view_panel import load_panel, load_styles
 from .point_paths import tool_path_mm
 from .plotter_tab import PlotterTab
 from .test_tab import TestTab
@@ -950,119 +951,13 @@ class UltraWindow(QMainWindow):
     def selected_down_axis(self):
         return (None, 2, 0, 1)[self.axis_down.currentIndex()]
 
-    def _view_check(self, text, key, default, apply, tooltip):
-        box = QCheckBox(text)
-        box.setChecked(bool(getattr(config, key, default)))
-        box.setToolTip(tooltip)
-        apply(box.isChecked())
-        box.toggled.connect(apply)
-        return box
-
     def _view_settings(self):
-        """3D view settings, in a panel over the view that can be folded away."""
+        """The View panel over the 3D view: item styles and panel state from settings.json
+        (the older separate SHOW_* / LEGEND_HIDDEN / opacity keys on first start)."""
         view = self.robot_view
-        overlay = view.overlay_layout
-        self.view_settings_button = QToolButton(); self.view_settings_button.setText(self.tr("View settings"))
-        self.view_settings_button.setCheckable(True)
-        self.view_settings_button.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
-        self.view_settings_button.setStyleSheet("QToolButton { color: white; border: none; }")
-        settings = QWidget(); settings_layout = QVBoxLayout(settings); settings_layout.setContentsMargins(0, 0, 0, 0)
-        self.view_settings_button.toggled.connect(settings.setVisible)
-        self.view_settings_button.toggled.connect(
-            lambda shown: self.view_settings_button.setArrowType(Qt.DownArrow if shown else Qt.RightArrow))
-        self.view_settings_button.setChecked(bool(getattr(config, "SHOW_VIEW_SETTINGS", True)))
-        settings.setVisible(self.view_settings_button.isChecked())
-        self.view_settings_button.setArrowType(Qt.DownArrow if settings.isVisible() else Qt.RightArrow)
-        overlay.insertWidget(0, self.view_settings_button)
-        overlay.insertWidget(1, settings)
-        # Live and target preview separately: TCP axes, tool axes, tool tip.
-        pairs = QGridLayout(); pairs.setContentsMargins(0, 0, 0, 0)
-        pairs.addWidget(QLabel(self.tr("Actual")), 0, 1); pairs.addWidget(QLabel(self.tr("Target")), 0, 2)
-        legacy_tcp = getattr(config, "SHOW_TCP_AXES", True)
-        legacy_tool = getattr(config, "SHOW_TOOL_AXES", True)
-        legacy_tip = getattr(config, "SHOW_TOOL_TIP", True)
-        rows = ((self.tr("Flange axes"), "show_tcp_axes", "SHOW_TCP_AXES", legacy_tcp, view.set_tcp_axes_visible,
-                 "J6 flange axes: X red, Y green, Z blue."),
-                (self.tr("TCP axes"), "show_tool_axes", "SHOW_TOOL_AXES", legacy_tool, view.set_tool_axes_visible,
-                 "TCP (tool tip) axes: X red, Y green, Z blue, and a line from the J6 flange."),
-                (self.tr("TCP marker"), "show_tool_tip", "SHOW_TOOL_TIP", legacy_tip, view.set_tool_tip_visible,
-                 "Red ball at the Cartesian point (TCP or flange, Angles & target tab)."))
-        for row, (label, name, key, default, setter, tooltip) in enumerate(rows, 1):
-            pairs.addWidget(QLabel(label), row, 0)
-            for column, (suffix, index) in enumerate((("", 0), ("_target", 1)), 1):
-                box = self._view_check("", key + suffix.upper(), default if suffix else default,
-                                       lambda shown, set_=setter, i=index: set_(shown, i),
-                                       tooltip + (" Target preview." if index else " Live robot."))
-                setattr(self, name + suffix, box)
-                pairs.addWidget(box, row, column, Qt.AlignHCenter)
-        settings_layout.addLayout(pairs)
-        self.show_joint_centers = self._view_check(self.tr("Joint centers"), "SHOW_JOINT_CENTERS", True,
-                                                   view.set_joint_centers_visible,
-                                                   "Joint centers for the live robot and the dimmer target preview.")
-        self.show_points = self._view_check(self.tr("Points and path"), "SHOW_POINTS", True, view.set_points_visible,
-                                            "Points from the Points tab (orange; red if unreachable) and the model's "
-                                            "estimate of the tool-head path between them for the selected path type.")
-        self.show_world_axes = self._view_check(self.tr("World axes"), "SHOW_WORLD_AXES", True, view.set_world_axes_visible,
-                                                "Robot X / Y / Z arrows at the grid corner and the robot base.")
-        self.show_scale = self._view_check(self.tr("Scale bar"), "SHOW_SCALE_BAR", True, view.set_scale_visible,
-                                           "Centimetre scale at the view centre (lower left).")
-        self.show_legend = self._view_check(self.tr("Legend"), "SHOW_LEGEND", True, view.set_legend_visible,
-                                            "Plot colours (lower right) while a plotter track is shown.")
-        self.show_plot = self._view_check(self.tr("Plotter layers"), "SHOW_PLOT", True, view.set_plot_visible,
-                                          "The Plotter's drawing, paper outline, pen track, pen-up and "
-                                          "pen-down marks, simulation and actual pen track in this view.")
-        checks = QGridLayout(); checks.setContentsMargins(0, 0, 0, 0)
-        for index, box in enumerate((self.show_joint_centers, self.show_points, self.show_plot,
-                                     self.show_world_axes, self.show_scale, self.show_legend)):
-            checks.addWidget(box, index // 2, index % 2)
-        settings_layout.addLayout(checks)
-        opacity_controls = QWidget()
-        opacity_layout = QGridLayout(opacity_controls)
-        opacity_layout.setContentsMargins(0, 0, 0, 0)
-        self.live_opacity = QSlider(Qt.Horizontal)
-        self.target_opacity = QSlider(Qt.Horizontal)
-        for row, (name, slider, initial, setter) in enumerate((
-                (self.tr("Actual robot opacity"), self.live_opacity, config.LIVE_ROBOT_OPACITY,
-                 self.robot_view.set_live_opacity),
-                (self.tr("Target preview opacity"), self.target_opacity, config.TARGET_ROBOT_OPACITY,
-                 self.robot_view.set_target_opacity))):
-            slider.setRange(0, 100)
-            slider.setValue(round(initial * 100))
-            slider.setAccessibleName(name)
-            slider.setToolTip("0% = invisible; 100% = opaque.")
-            value_label = QLabel()
-            value_label.setMinimumWidth(38)
-            value_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-
-            def update_opacity(value, apply=setter, label=value_label):
-                label.setText(f"{value}%")
-                apply(value / 100.0)
-
-            slider.valueChanged.connect(update_opacity)
-            update_opacity(slider.value())
-            opacity_layout.addWidget(QLabel(name), row * 2, 0)
-            opacity_layout.addWidget(value_label, row * 2, 1)
-            opacity_layout.addWidget(slider, row * 2 + 1, 0, 1, 2)
-        settings_layout.addWidget(opacity_controls)
-        # Each camera mode keeps its own robot opacities; the sliders show the current mode's.
-        live_3d, target_3d = config.LIVE_ROBOT_OPACITY, config.TARGET_ROBOT_OPACITY
-        self._opacity_by_mode = {
-            "3d": (live_3d, target_3d),
-            "2d": (getattr(config, "LIVE_ROBOT_OPACITY_2D", live_3d), getattr(config, "TARGET_ROBOT_OPACITY_2D", target_3d)),
-        }
-        view.view_mode_changed.connect(self._view_mode_changed)
-        hidden = getattr(config, "LEGEND_HIDDEN", [])  # Plot types hidden from the legend.
-        view.set_hidden_legend(hidden if isinstance(hidden, list) else [])
-
-    def _current_opacities(self):
-        return self.live_opacity.value() / 100.0, self.target_opacity.value() / 100.0
-
-    def _view_mode_changed(self, previous, mode):
-        """Remember the opacities of the mode left and show the new mode's."""
-        self._opacity_by_mode[previous] = self._current_opacities()
-        live, target = self._opacity_by_mode[mode]
-        self.live_opacity.setValue(round(live * 100))
-        self.target_opacity.setValue(round(target * 100))
+        view.panel.load(load_styles(getattr(config, "VIEW_ITEMS", None), legacy=config),
+                        load_panel(getattr(config, "VIEW_PANEL", None), legacy=config))
+        view.apply_all_styles()
 
     def _acceleration_changed(self, value):
         # Applied when the next move or run sets the external speed.
@@ -1470,13 +1365,6 @@ class UltraWindow(QMainWindow):
             event.ignore();return
         event.accept()
 
-    def _opacity_settings(self):
-        """Robot opacities per camera mode (3D under the original keys)."""
-        self._opacity_by_mode[self.robot_view.view_mode] = self._current_opacities()
-        (live_3d, target_3d), (live_2d, target_2d) = self._opacity_by_mode["3d"], self._opacity_by_mode["2d"]
-        return dict(LIVE_ROBOT_OPACITY=live_3d, TARGET_ROBOT_OPACITY=target_3d,
-                    LIVE_ROBOT_OPACITY_2D=live_2d, TARGET_ROBOT_OPACITY_2D=target_2d)
-
     def save_settings(self):
         config.save_settings(
             CONTROLLER_IP=self.ip.text().strip(),
@@ -1484,24 +1372,11 @@ class UltraWindow(QMainWindow):
             POLL_HZ=self.rate.value(),
             DEFAULT_SPEED_PERCENT=self.speed.value(),
             ACCELERATION_PERCENT=self.acceleration.value(),
-            SHOW_JOINT_CENTERS=self.show_joint_centers.isChecked(),
-            SHOW_TCP_AXES=self.show_tcp_axes.isChecked(),
-            SHOW_TCP_AXES_TARGET=self.show_tcp_axes_target.isChecked(),
-            SHOW_TOOL_AXES_TARGET=self.show_tool_axes_target.isChecked(),
-            SHOW_TOOL_TIP_TARGET=self.show_tool_tip_target.isChecked(),
-            SHOW_WORLD_AXES=self.show_world_axes.isChecked(),
-            SHOW_SCALE_BAR=self.show_scale.isChecked(),
-            SHOW_LEGEND=self.show_legend.isChecked(),
-            LEGEND_HIDDEN=sorted(self.robot_view.hidden_legend),
-            SHOW_PLOT=self.show_plot.isChecked(),
-            SHOW_VIEW_SETTINGS=self.view_settings_button.isChecked(),
+            VIEW_ITEMS=self.robot_view.panel.style_settings(),
+            VIEW_PANEL=self.robot_view.panel.panel_settings(),
             VIEW_MODE=self.robot_view.view_mode,
-            **self._opacity_settings(),
             SELF_COLLISION_GUARD_ENABLED=self.self_collision_guard.isChecked(),
             TOOL_DOWN_AXIS=self.axis_down.currentIndex(),
-            SHOW_TOOL_AXES=self.show_tool_axes.isChecked(),
-            SHOW_TOOL_TIP=self.show_tool_tip.isChecked(),
-            SHOW_POINTS=self.show_points.isChecked(),
             CARTESIAN_TARGET_AT_TOOL=self.cartesian_at_tool(),
             TOOL_OFFSET_MM=self.tool_offset_mm(),
             PATH_TYPE=self.path_type.currentData(),

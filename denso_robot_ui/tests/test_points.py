@@ -12,6 +12,7 @@ from PySide6.QtWidgets import QApplication
 from denso_robot_ui import config
 from denso_robot_ui.robot.mock_client import MockRobotClient
 from denso_robot_ui.ui.ultra_window import UltraWindow
+from denso_robot_ui.ui.view_panel import default_styles
 
 POSES = ([0., 30., 100., 0., 50., 0.], [25., 45., 85., 10., 40., 15.], [-20., 40., 90., 0., 50., 0.])
 
@@ -24,7 +25,7 @@ class PointsTests(unittest.TestCase):
 
     def setUp(self):
         with patch.object(config, "POINTS", [], create=True), \
-                patch.object(config, "SHOW_POINTS", True, create=True):
+                patch.object(config, "VIEW_ITEMS", default_styles(), create=True):
             self.client = MockRobotClient()
             self.window = UltraWindow(self.client, mock=True)
             self.window.execute_mode.setChecked(True)  # Tests drive the mock robot.
@@ -240,7 +241,7 @@ class PointsTests(unittest.TestCase):
         self.assertEqual(view.point_label_items[1].text, "B (unreachable)")
         np.testing.assert_allclose(view.points_item.color[1], (1.0, 0.25, 0.25, 1.0))
         self.assertFalse(view.points_path_item.visible())
-        window.show_points.setChecked(False)
+        view.toggle_item("points")
         self.assertFalse(view.points_item.visible())
 
     def test_linear_path_keeps_flange_on_a_straight_line(self):

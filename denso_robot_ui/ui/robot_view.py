@@ -11,9 +11,10 @@ from pyqtgraph.opengl.GLGraphicsItem import GLOptions
 from OpenGL.GL import GL_LEQUAL, GL_LESS, GL_POLYGON_OFFSET_FILL
 from PySide6.QtGui import QVector3D, QColor, QFont, QPainter, QPen
 from PySide6.QtCore import Qt, QPointF, QRectF, Signal
-from PySide6.QtWidgets import QButtonGroup, QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QButtonGroup, QHBoxLayout, QPushButton, QVBoxLayout, QWidget
 
 from .robot_model import VP6242Model, tool_pose
+from .view_panel import ViewPanel, light_shade, marker_path, rgba, _draw_marker_path
 
 LINK_COLORS = {
     "base_link": (0.28, 0.30, 0.32, 1.0), "link1": (0.82, 0.84, 0.86, 1.0),
@@ -48,6 +49,7 @@ JOIN_COLOR = (0.65, 0.65, 0.7, 1.0)  # Where one move flows into the next withou
 PEN_DOWN_COLOR = (0.3, 1.0, 0.4, 1.0)
 PEN_UP_COLOR = (1.0, 0.45, 0.25, 1.0)
 STOP_COLOR = (1.0, 1.0, 1.0, 0.9)
+WAYPOINT_COLOR = (1.0, 0.3, 0.3, 1.0)  # Points sent with the drawing moves (Move S pass points, ...).
 TOOL_TIP_COLOR = (1.0, 0.1, 0.1, 1.0)
 TOOL_TIP_RADIUS_M = 0.004
 ACTUAL_TRAIL_COLOR = (1.0, 0.55, 0.1, 1.0)  # The pen tip's actual track while plotting (feedback).
@@ -63,28 +65,18 @@ TOP_ROTATE_DEG_PER_PX = 0.4   # 2D right-drag: turn per pixel of horizontal move
 TOP_SNAP_DEG = 15.0           # 2D right-drag with Ctrl: turn in steps from the fitted angle.
 COMPASS_RECT = QRectF(12, 62, 44, 44)  # 2D: robot X arrow under the 3D / 2D switch (click: refit).
 VIEW_MODES = ("3d", "2d")
-# Plot legend rows: key, colours (bright and light for alternating types), mark, text.
-# Clicking a row hides or shows what it stands for.
-LEGEND_ENTRIES = (
-    ("move_linear", MOVE_COLORS["linear"], "square", "Line (Move L)"),
-    ("move_arc", MOVE_COLORS["arc"], "square", "Arc (Move C)"),
-    ("move_spline", MOVE_COLORS["spline"], "square", "Free curve (Move S)"),
-    ("drawing_line", DRAWING_COLORS["line"], "square", "Drawing: line"),
-    ("drawing_arc", DRAWING_COLORS["arc"], "square", "Drawing: arc"),
-    ("drawing_curve", DRAWING_COLORS["curve"], "square", "Drawing: curve"),
-    ("travel", (TRACK_UP_COLOR,), "bar", "Travel move (pen up)"),
-    ("pen_down", (PEN_DOWN_COLOR,), "dot", "Pen down"),
-    ("pen_up", (PEN_UP_COLOR,), "dot", "Pen up"),
-    ("stops", (STOP_COLOR,), "dot", "Full stop"),
-    ("joins", (JOIN_COLOR,), "dot", "Move change without stopping"),
-    ("sim", (SIM_TRAIL_COLOR,), "bar", "Simulated pen"),
-    ("actual", (ACTUAL_TRAIL_COLOR,), "bar", "Actual pen track (feedback)"),
-)
-LEGEND_KEYS = tuple(entry[0] for entry in LEGEND_ENTRIES)
-# Plotter layer -> the legend row that hides it (the moves and the drawing go by type instead).
-LAYER_LEGEND = {"track_up": "travel", "pen_down": "pen_down", "pen_up": "pen_up", "stops": "stops",
-                "joins": "joins", "sim_trail": "sim", "sim_pen": "sim", "actual_trail": "actual"}
-
+# Plotter layer -> the View panel item whose style it takes. Layers not listed keep their own
+# fixed look (the track before its moves are known and the pen-angle search).
+LAYER_STYLE = {"outline": "outline", "track_up": "travel", "sim_trail": "sim", "actual_trail": "actual",
+               "pen_down": "pen_down", "pen_up": "pen_up", "stops": "stops", "joins": "joins",
+               "waypoints": "waypoints", "track_bad": "unreachable", "sim_pen": "sim_pen"}
+# Layers coloured by type, one line item per type (each type has its own style): prefix, types.
+TYPED_LAYERS = {"drawing": ("drawing_", ("line", "arc", "curve")),
+                "track_moves": ("move_", ("linear", "arc", "spline"))}
+MARKER_LAYERS = {"track_bad": (POINT_UNREACHABLE_COLOR, 7), "sim_pen": ((1.0, 1.0, 1.0, 1.0), 12),
+                 "pen_down": (PEN_DOWN_COLOR, 9), "pen_up": (PEN_UP_COLOR, 9), "stops": (STOP_COLOR, 6),
+                 "joins": (JOIN_COLOR, 5), "waypoints": (WAYPOINT_COLOR, 5), "search_fail": (SEARCH_FAIL_COLOR, 16)}
+OVERLAY_SUFFIXES = ("", "_target")  # Live robot, target preview.
 
 def _register_robot_lighting():
     # Reuse the library's vertex shader so both legacy and modern PyQtGraph
@@ -126,6 +118,7 @@ class ScaledGLViewWidget(gl.GLViewWidget):
     """
     shift_handler = None
     show_scale = True  # The scale panel in the lower left corner.
+    marker_layers = ()  # MarkerLayer objects painted over the scene.
     top_down = False
     top_base_azimuth = 180.0
     compass_clicked = None
@@ -283,8 +276,48 @@ class ScaledGLViewWidget(gl.GLViewWidget):
                         if step * magnitude <= maximum_cm)
         return length_cm, length_cm / cm_per_pixel
 
+    def add_marker_layer(self, layer):
+        self.marker_layers = (*self.marker_layers, layer)
+        layer.widget = self
+
+    def _paint_markers(self, painter):
+        """Markers as flat shapes over the scene (any shape; always on top, as points were)."""
+        layers = [layer for layer in self.marker_layers if layer.visible() and len(layer.pos)]
+        if not layers:
+            return
+        w, h = max(1, self.width()), max(1, self.height())
+        viewport = (0, 0, w, h)
+        matrix = np.array((self.projectionMatrix(viewport, viewport) * self.viewMatrix()).data(),
+                          dtype=float).reshape(4, 4).T
+        for layer in layers:
+            pos = np.asarray(layer.pos, dtype=float).reshape(-1, 3)
+            clip = np.c_[pos, np.ones(len(pos))] @ matrix.T
+            ahead = clip[:, 3] > 1e-9
+            ndc = clip[:, :2] / np.where(ahead, clip[:, 3], 1.0)[:, None]
+            x, y = (ndc[:, 0] + 1.0) / 2.0 * w, (1.0 - ndc[:, 1]) / 2.0 * h
+            margin = layer.size
+            shown = ahead & (x > -margin) & (x < w + margin) & (y > -margin) & (y < h + margin)
+            colors = np.asarray(layer.color, dtype=float)
+            if colors.ndim == 1:
+                groups = [(tuple(colors), shown)]
+            else:
+                groups = [(tuple(c), shown & np.all(colors == c, axis=1)) for c in np.unique(colors, axis=0)]
+            for color, mask in groups:
+                if not mask.any():
+                    continue
+                centres = [QPointF(px, py) for px, py in zip(x[mask], y[mask])]
+                path, stroke = marker_path(layer.marker, centres, layer.size)
+                _draw_marker_path(painter, path, stroke, QColor.fromRgbF(*color))
+
     def paintGL(self):
         super().paintGL()
+        if any(layer.visible() for layer in self.marker_layers):
+            painter = QPainter(self)
+            try:
+                painter.setRenderHints(QPainter.Antialiasing)
+                self._paint_markers(painter)
+            finally:
+                painter.end()
         if self.top_down:
             painter = QPainter(self)
             try:
@@ -322,89 +355,63 @@ class ScaledGLViewWidget(gl.GLViewWidget):
             painter.end()
 
 
-class LegendSwatch(QWidget):
-    """The colour marks of one legend row; a hidden row gets an X over them."""
-    SIZE = 12
+class MarkerLayer:
+    """Points drawn as flat markers over the scene (see ScaledGLViewWidget._paint_markers).
+    Works like a GL scatter item for the view's code: setData, setVisible, visible, pos."""
 
-    def __init__(self, colors, mark, parent=None):
-        super().__init__(parent)
-        self.colors, self.mark, self.hidden = colors, mark, False
-        self.setFixedSize(2 * (self.SIZE + 2), self.SIZE + 4)
+    def __init__(self, color=(1.0, 1.0, 1.0, 1.0), size=8.0, marker="dot"):
+        self.pos = np.zeros((0, 3))
+        self.color, self.size, self.marker = color, float(size), marker
+        self._visible = True
+        self.widget = None
 
-    def paintEvent(self, _event):
-        painter = QPainter(self)
-        try:
-            painter.setRenderHint(QPainter.Antialiasing)
-            painter.setPen(Qt.NoPen)
-            s, top = self.SIZE, 2
-            for index, color in enumerate(self.colors):
-                painter.setBrush(QColor.fromRgbF(*color[:3], 1.0))
-                left = 1 + index * (s + 2)
-                if self.mark == "dot":
-                    painter.drawEllipse(QRectF(left + 2, top + 2, s - 4, s - 4))
-                elif self.mark == "bar":
-                    painter.drawRect(QRectF(left, top + s / 2 - 2, 2 * s + 2, 4))
-                else:
-                    painter.drawRect(QRectF(left, top, s, s))
-            if self.hidden:
-                painter.setPen(QPen(QColor(255, 255, 255), 2))
-                width = self.width() - 2 if self.mark == "bar" or len(self.colors) > 1 else s + 1
-                painter.drawLine(QPointF(1, top), QPointF(width, top + s))
-                painter.drawLine(QPointF(1, top + s), QPointF(width, top))
-        finally:
-            painter.end()
+    def setData(self, pos=None, color=None, size=None, marker=None):
+        if pos is not None:
+            self.pos = np.asarray(pos, dtype=float).reshape(-1, 3)
+        if color is not None:
+            self.color = color
+        if size is not None:
+            self.size = float(size)
+        if marker is not None:
+            self.marker = marker
+        self._update()
 
+    def setVisible(self, visible):
+        self._visible = bool(visible)
+        self._update()
 
-class LegendRow(QWidget):
-    """One legend entry; a click toggles it."""
+    def visible(self):
+        return self._visible
 
-    def __init__(self, key, colors, mark, text, on_click, parent=None):
-        super().__init__(parent)
-        self.key, self._on_click = key, on_click
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0); layout.setSpacing(6)
-        self.swatch = LegendSwatch(colors, mark)
-        self.label = QLabel(text)
-        layout.addWidget(self.swatch); layout.addWidget(self.label, 1)
-        self.setCursor(Qt.PointingHandCursor)
-        self.setToolTip("Click to hide or show.")
-        self.setAccessibleName(text)
+    def setDepthValue(self, _value):
+        pass
 
-    def set_hidden(self, hidden):
-        self.swatch.hidden = hidden
-        self.swatch.update()
-        self.label.setStyleSheet("color: rgb(140, 145, 150);" if hidden else "")
-
-    def mousePressEvent(self, event):
-        if event.button() == Qt.LeftButton:
-            self._on_click(self.key)
-            event.accept()
-            return
-        super().mousePressEvent(event)
+    def _update(self):
+        if self.widget is not None:
+            self.widget.update()
 
 
-class PlotLegend(QFrame):
-    """Plot colours over the view; clicking a row hides or shows that type."""
+class TypedLayer:
+    """The line items of a layer coloured by type, seen as one item (visible, pos, hide)."""
 
-    def __init__(self, on_click, parent=None):
-        super().__init__(parent)
-        self.setObjectName("viewLegend")
-        self.setStyleSheet("#viewLegend { background: rgba(40, 43, 47, 220); border-radius: 8px; }"
-                           "#viewLegend QLabel { color: white; }")
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(8, 6, 8, 6); layout.setSpacing(1)
-        self.rows = {}
-        for key, colors, mark, text in LEGEND_ENTRIES:
-            row = LegendRow(key, colors, mark, text, on_click)
-            layout.addWidget(row)
-            self.rows[key] = row
-        note = QLabel("Types alternate bright and light.\nClick a row to hide or show it.")
-        note.setStyleSheet("color: rgb(170, 170, 187);")
-        layout.addWidget(note)
+    def __init__(self, items):
+        self.items = items  # Type -> GLLinePlotItem.
 
-    def set_hidden(self, keys):
-        for key, row in self.rows.items():
-            row.set_hidden(key in keys)
+    def visible(self):
+        return any(item.visible() for item in self.items.values())
+
+    def setVisible(self, visible):
+        if not visible:
+            for item in self.items.values():
+                item.setVisible(False)
+
+    @property
+    def pos(self):
+        shown = [item.pos for item in self.items.values() if item.visible() and item.pos is not None]
+        return np.vstack(shown) if shown else np.zeros((0, 3))
+
+    def setDepthValue(self, _value):
+        pass
 
 
 class RobotView(QWidget):
@@ -427,12 +434,6 @@ class RobotView(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self.view, 1)
-        self.overlay = QWidget(self.view)
-        self.overlay.setObjectName("viewSettings")
-        self.overlay.setStyleSheet(
-            "#viewSettings { background: rgba(40, 43, 47, 220); border-radius: 8px; }"
-            "#viewSettings QCheckBox, #viewSettings QLabel { color: white; }")
-        self.overlay_layout = QVBoxLayout(self.overlay)
         # 3D / 2D camera mode, top left. Clicking a mode again resets (3D) or refits (2D) the camera.
         self.mode_switch = QWidget(self.view)
         self.mode_switch.setObjectName("viewMode")
@@ -458,21 +459,12 @@ class RobotView(QWidget):
             switch_layout.addWidget(button)
             self.mode_buttons[mode] = button
         self.mode_buttons["3d"].setChecked(True)
-        overlay_position = QVBoxLayout(self.view)
-        overlay_position.setContentsMargins(12, 12, 12, 12)
-        top_row = QHBoxLayout()
-        top_row.addWidget(self.mode_switch, 0, Qt.AlignTop | Qt.AlignLeft)
-        top_row.addStretch()
-        top_row.addWidget(self.overlay, 0, Qt.AlignTop | Qt.AlignRight)
-        overlay_position.addLayout(top_row)
-        overlay_position.addStretch()
-        # Plot colours, shown while a drawing or plotter track is in the view (and the setting is on).
-        self.hidden_legend = set()  # Legend keys whose layers are hidden.
-        self.legend = PlotLegend(self.toggle_legend_entry, self.view)
-        self.legend.setVisible(False)
-        self._legend_on = True
-        overlay_position.addWidget(self.legend, 0, Qt.AlignBottom | Qt.AlignRight)
-        grid = gl.GLGridItem()
+        self.mode_switch.adjustSize()
+        self.mode_switch.move(12, 12)  # Top left; the 2D compass sits under it.
+        # The View panel: every item's visibility and style (see view_panel).
+        self.panel = ViewPanel(self.view, top_left_offset=int(COMPASS_RECT.bottom()) - 12 + 8)
+        self.panel.style_changed.connect(self.apply_style)
+        self.grid_item = grid = gl.GLGridItem()
         grid.setSize(1.2, 1.2)
         grid.setSpacing(0.05, 0.05)
         self.view.addItem(grid)
@@ -504,6 +496,7 @@ class RobotView(QWidget):
         # Red ball at the tool tip of the live robot and the target preview.
         self.tool_tip_items = []
         self._tool_tip_visible = [True, True]  # Live, target preview.
+        self._tool_tip_scale = [1.0, 1.0]
         ball = gl.MeshData.sphere(rows=10, cols=20, radius=TOOL_TIP_RADIUS_M)
         for _ in range(2):
             tip = gl.GLMeshItem(meshdata=ball, smooth=True, color=TOOL_TIP_COLOR, shader="shaded",
@@ -527,30 +520,27 @@ class RobotView(QWidget):
             self.tool_axis_items.append(tool_axes)
             self.tool_link_items.append(tool_link)
         for alpha in (1.0, 0.45):
-            centers = gl.GLScatterPlotItem(
-                pos=np.zeros((6, 3)), color=(1.0, 0.8, 0.15, alpha),
-                size=9, pxMode=True, glOptions="additive")
+            centers = MarkerLayer((1.0, 0.8, 0.15, alpha), 9)
+            self.view.add_marker_layer(centers)
             axes = gl.GLLinePlotItem(
                 pos=np.zeros((6, 3)),
                 color=np.repeat(np.array([(*color, alpha) for color in AXIS_COLORS]), 2, axis=0),
                 width=3, mode="lines", glOptions="additive")
             # Draw overlays after the meshes so centers remain visible.
-            centers.setDepthValue(2)
             axes.setDepthValue(2)
-            self.view.addItem(centers)
             self.view.addItem(axes)
             self.joint_center_items.append(centers)
             self.tcp_axis_items.append(axes)
         # Saved points (tool-head positions) and the estimated path between them.
         self.points_path_item = gl.GLLinePlotItem(
             pos=np.zeros((2, 3)), color=POINT_PATH_COLOR, width=2, mode="lines", glOptions="additive")
-        self.points_item = gl.GLScatterPlotItem(
-            pos=np.zeros((1, 3)), color=POINT_COLOR, size=11, pxMode=True, glOptions="additive")
+        self.points_item = MarkerLayer(POINT_COLOR, 11)
         self.points_path_item.setVisible(False)
         self.points_item.setVisible(False)
-        for item in (self.points_path_item, self.points_item):
-            item.setDepthValue(3)
-            self.view.addItem(item)
+        self.points_path_item.setDepthValue(3)
+        self.view.addItem(self.points_path_item)
+        self.view.add_marker_layer(self.points_item)
+        self._points_reachable = []
         self.point_label_items = []
         self._points_visible = True
         self._has_points = self._has_path = False
@@ -558,30 +548,33 @@ class RobotView(QWidget):
         self.plotter_items = {}
         for key, color, width, mode in (
                 ("outline", DRAWING_OUTLINE_COLOR, 1, "line_strip"),
-                ("drawing", DRAWING_COLOR, 2, "lines"),
                 ("track_up", TRACK_UP_COLOR, 1, "lines"),
                 ("track_down", TRACK_DOWN_COLOR, 2, "lines"),
                 ("sim_trail", SIM_TRAIL_COLOR, 3, "lines"),
-                ("track_moves", TRACK_DOWN_COLOR, 3, "lines"),
                 ("search_trail", SEARCH_TRAIL_COLOR, 3, "line_strip"),
                 ("actual_trail", ACTUAL_TRAIL_COLOR, 2, "line_strip")):
             item = gl.GLLinePlotItem(pos=np.zeros((2, 3)), color=color, width=width, mode=mode,
                                      glOptions="additive")
-            self.plotter_items[key] = item
-        for key, color, size in (("track_bad", POINT_UNREACHABLE_COLOR, 7),
-                                 ("sim_pen", (1.0, 1.0, 1.0, 1.0), 12),
-                                 ("pen_down", PEN_DOWN_COLOR, 9),
-                                 ("pen_up", PEN_UP_COLOR, 9),
-                                 ("stops", STOP_COLOR, 6),
-                                 ("joins", JOIN_COLOR, 5),
-                                 ("search_fail", SEARCH_FAIL_COLOR, 16)):
-            self.plotter_items[key] = gl.GLScatterPlotItem(
-                pos=np.zeros((1, 3)), color=color, size=size, pxMode=True, glOptions="additive")
-        for item in self.plotter_items.values():
             item.setDepthValue(3)
             item.setVisible(False)
             self.view.addItem(item)
+            self.plotter_items[key] = item
+        for layer, (_, kinds) in TYPED_LAYERS.items():
+            items = {}
+            for kind in kinds:
+                item = gl.GLLinePlotItem(pos=np.zeros((2, 3)), width=2, mode="lines", glOptions="additive")
+                item.setDepthValue(3)
+                item.setVisible(False)
+                self.view.addItem(item)
+                items[kind] = item
+            self.plotter_items[layer] = TypedLayer(items)
+        for key, (color, size) in MARKER_LAYERS.items():
+            layer = MarkerLayer(color, size)
+            layer.setVisible(False)
+            self.view.add_marker_layer(layer)
+            self.plotter_items[key] = layer
         self.update_poses()
+        self.apply_all_styles()
 
     def _add_world_axes(self):
         """Fixed positive world directions at the ground grid's (-X, -Y) corner."""
@@ -620,39 +613,152 @@ class RobotView(QWidget):
         self.tool_offset = np.asarray(offset_mm, dtype=float) / 1000.0
         self.cartesian_at_tool = bool(cartesian_at_tool)
         self.update_poses()
+        self._show_tool_tips()  # The simulated pen dot depends on where the marker is.
 
     def cartesian_offset(self):
         """Tool offset (metres) for Cartesian targets, or None for the J6 flange."""
         return self.tool_offset.copy() if self.cartesian_at_tool else None
 
+    # ----- Styles (View panel) -----
+    def style(self, key):
+        return self.panel.styles[key]
+
+    def apply_all_styles(self):
+        for index in (0, 1):
+            self._apply_robot(index)
+        self._apply_scene()
+        self._apply_points()
+        self._redraw_plot()
+
+    def apply_style(self, key):
+        """Show an item's changed style (View panel)."""
+        target = 1 if key.endswith("_target") else 0
+        if key.startswith("robot"):
+            self._apply_robot(target)
+        elif key.startswith(("flange_axes", "tcp_axes", "tcp_marker", "joint_centers")):
+            self._apply_robot_overlays(target)
+        elif key in ("grid", "world_axes", "scale_bar"):
+            self._apply_scene()
+        elif key in ("points", "points_path"):
+            self._apply_points()
+        else:
+            self._redraw_plot()
+
+    def set_item_visible(self, key, visible):
+        self.panel.set_style(key, visible=bool(visible))
+
+    def toggle_item(self, key):
+        self.panel.toggle(key)
+
+    def _robot_opacity_field(self):
+        return "opacity_2d" if self.view_mode == "2d" else "opacity"
+
+    def _apply_robot(self, index):
+        suffix = OVERLAY_SUFFIXES[index]
+        alpha = self.style("robot" + suffix)[self._robot_opacity_field()]
+        items = self.solid_items if index == 0 else self.target_items
+        for visual, item in items:
+            color = LINK_COLORS.get(visual.link, (0.75, 0.77, 0.79, 1.0))
+            if index == 1 and visual.link in self._target_collision_links:
+                color = (1.0, 0.18, 0.12, 1.0)
+            item.setColor((*color[:3], alpha))
+            item.setVisible(alpha > 0.0)
+        self._robot_alpha[index] = alpha
+        self._order_robots()
+        self._apply_robot_overlays(index)
+
+    def _apply_robot_overlays(self, index):
+        """Axes, TCP marker and joint centres of one robot; they fade with its body."""
+        suffix, alpha = OVERLAY_SUFFIXES[index], self._robot_alpha[index]
+        flange = self.style("flange_axes" + suffix)
+        self.tcp_axis_items[index].setData(color=self._tool_axis_colors(alpha * flange["opacity"]),
+                                           width=flange["width"])
+        self.tcp_axis_items[index].setVisible(flange["visible"])
+        tcp = self.style("tcp_axes" + suffix)
+        self.tool_axis_items[index].setData(color=self._tool_axis_colors(alpha * tcp["opacity"]), width=tcp["width"])
+        self.tool_link_items[index].setData(color=(0.75, 0.75, 0.78, alpha * tcp["opacity"]))
+        for item in (self.tool_axis_items[index], self.tool_link_items[index]):
+            item.setVisible(tcp["visible"])
+        marker = self.style("tcp_marker" + suffix)
+        self.tool_tip_items[index].setColor(rgba(marker["color"]))
+        self._tool_tip_scale[index] = marker["size"] / (TOOL_TIP_RADIUS_M * 1000.0)
+        self._tool_tip_visible[index] = marker["visible"]
+        centres = self.style("joint_centers" + suffix)
+        self.joint_center_items[index].setData(color=rgba(centres["color"], alpha * centres["opacity"]),
+                                               size=centres["size"], marker=centres["marker"])
+        self.joint_center_items[index].setVisible(centres["visible"] and alpha > 0.0)
+        self.update_poses()
+        self._show_tool_tips()
+
+    def _apply_scene(self):
+        grid = self.style("grid")
+        self.grid_item.setColor(QColor.fromRgbF(*rgba(grid["color"], grid["opacity"])))
+        self.grid_item.setVisible(grid["visible"])
+        for item in self.world_axis_items:
+            item.setVisible(self.style("world_axes")["visible"])
+        self.view.show_scale = self.style("scale_bar")["visible"]
+        self.view.update()
+
+    def _apply_points(self):
+        points, path = self.style("points"), self.style("points_path")
+        if self._has_points:
+            colors = np.array([rgba(points["color"], points["opacity"]) if ok else
+                               (*POINT_UNREACHABLE_COLOR[:3], points["opacity"]) for ok in self._points_reachable])
+            self.points_item.setData(color=colors, size=points["size"], marker=points["marker"])
+        self.points_item.setVisible(points["visible"] and self._has_points)
+        for item in self.point_label_items:
+            item.setVisible(points["visible"])
+        self.points_path_item.setData(color=rgba(path["color"], path["opacity"]), width=path["width"])
+        self.points_path_item.setVisible(path["visible"] and self._has_path)
+
+    # Older calls, kept: they change the View panel's styles.
     def set_tool_tip_visible(self, visible, index=None):
         """Tool tip ball of the live robot (index 0), the target preview (1), or both."""
         for i in (0, 1) if index is None else (index,):
-            self._tool_tip_visible[i] = bool(visible)
-        self._show_tool_tips()
+            self.set_item_visible("tcp_marker" + OVERLAY_SUFFIXES[i], visible)
+
+    def set_tool_axes_visible(self, visible, index=None):
+        """Tool axes and flange line of the live robot (index 0), the target (1), or both."""
+        for i in (0, 1) if index is None else (index,):
+            self.set_item_visible("tcp_axes" + OVERLAY_SUFFIXES[i], visible)
+
+    def set_tcp_axes_visible(self, visible, index=None):
+        """Flange axes of the live robot (index 0), the target preview (1), or both."""
+        for i in (0, 1) if index is None else (index,):
+            self.set_item_visible("flange_axes" + OVERLAY_SUFFIXES[i], visible)
+
+    def set_joint_centers_visible(self, visible):
+        for suffix in OVERLAY_SUFFIXES:
+            self.set_item_visible("joint_centers" + suffix, visible)
+
+    def set_points_visible(self, visible):
+        self.set_item_visible("points", visible)
+        self.set_item_visible("points_path", visible)
+
+    def set_world_axes_visible(self, visible):
+        self.set_item_visible("world_axes", visible)
+
+    def set_scale_visible(self, visible):
+        self.set_item_visible("scale_bar", visible)
+
+    def set_live_opacity(self, alpha):
+        """The live robot's opacity in the current camera mode."""
+        self.panel.set_style("robot", **{self._robot_opacity_field(): alpha})
+
+    def set_target_opacity(self, alpha):
+        self.panel.set_style("robot_target", **{self._robot_opacity_field(): alpha})
 
     def _show_tool_tips(self):
         for item, alpha, shown in zip(self.tool_tip_items, self._robot_alpha, self._tool_tip_visible):
             item.setVisible(shown and alpha > 0.0)
+        pen = self.__dict__.get("_plotter_data", {}).get("sim_pen")
+        if pen is not None and hasattr(self, "plotter_items"):
+            self.set_plotter_layer("sim_pen", pen)  # Shown only while the target's TCP marker is not.
 
-    def set_world_axes_visible(self, visible):
-        """The coordinate arrows at the grid corner and at the robot base."""
-        for item in self.world_axis_items:
-            item.setVisible(visible)
-
-    def set_scale_visible(self, visible):
-        self.view.show_scale = bool(visible)
-        self.view.update()
-
-    def set_legend_visible(self, visible):
-        self._legend_on = bool(visible)
-        self._update_legend()
-
-    def _update_legend(self):
-        """Shown while there is a drawing or plotter track, even with all its types hidden."""
-        data = self.__dict__.get("_plotter_data", {})
-        has_plot = self.__dict__.get("_plotter_moves") is not None or data.get("drawing") is not None
-        self.legend.setVisible(self._legend_on and self.__dict__.get("_plot_shown", True) and has_plot)
+    def _covers_tcp_marker(self, key):
+        """The simulated pen dot sits on the target's TCP marker (when that marks the tool tip,
+        not the flange): leave the red ball visible."""
+        return key == "sim_pen" and self.cartesian_at_tool and self.tool_tip_items[1].visible()
 
     def _order_robots(self):
         """Draw the more opaque robot first and let the fainter one draw where the depth is
@@ -668,41 +774,6 @@ class RobotView(QWidget):
             for _, item in items:
                 item.setGLOptions(options)
                 item.setDepthValue(0 if lead else 1)
-
-    def set_tool_axes_visible(self, visible, index=None):
-        """Tool axes and flange line of the live robot (index 0), the target (1), or both."""
-        for i in (0, 1) if index is None else (index,):
-            self.tool_axis_items[i].setVisible(visible)
-            self.tool_link_items[i].setVisible(visible)
-
-    def set_joint_centers_visible(self, visible):
-        for item in self.joint_center_items:
-            item.setVisible(visible)
-
-    def _set_robot_opacity(self, items, overlay_index, alpha):
-        alpha = max(0.0, min(1.0, float(alpha)))
-        for visual, item in items:
-            color = LINK_COLORS.get(visual.link, (0.75, 0.77, 0.79, 1.0))
-            if overlay_index == 1 and visual.link in self._target_collision_links:
-                color = (1.0, 0.18, 0.12, 1.0)
-            item.setColor((*color[:3], alpha))
-            item.setVisible(alpha > 0.0)
-        self._robot_alpha[overlay_index] = alpha
-        self._order_robots()
-        self._show_tool_tips()
-        # Preserve the preview's dimmer markers, and fade them with its meshes.
-        marker_alpha = alpha if overlay_index == 0 else alpha * (0.45 / 0.55)
-        self.joint_center_items[overlay_index].setData(color=(1.0, 0.8, 0.15, marker_alpha))
-        self.tcp_axis_items[overlay_index].setData(
-            color=np.repeat(np.array([(*color, marker_alpha) for color in AXIS_COLORS]), 2, axis=0))
-        self.tool_axis_items[overlay_index].setData(color=self._tool_axis_colors(marker_alpha))
-        self.tool_link_items[overlay_index].setData(color=(0.75, 0.75, 0.78, marker_alpha))
-
-    def set_live_opacity(self, alpha):
-        self._set_robot_opacity(self.solid_items, 0, alpha)
-
-    def set_target_opacity(self, alpha):
-        self._set_robot_opacity(self.target_items, 1, alpha)
 
     def set_target_collisions(self, links):
         self._target_collision_links = set(links)
@@ -737,16 +808,15 @@ class RobotView(QWidget):
         self.point_label_items = []
         points = np.asarray(points_mm, dtype=float).reshape(-1, 3) / 1000.0
         self._has_points = len(points) > 0
+        self._points_reachable = list(reachable)
         if self._has_points:
-            colors = np.array([POINT_COLOR if ok else POINT_UNREACHABLE_COLOR for ok in reachable])
-            self.points_item.setData(pos=points, color=colors)
+            self.points_item.setData(pos=points)
             for name, position, ok in zip(names, points, reachable):
                 label = gl.GLTextItem(
                     pos=position + np.array([0.0, 0.0, 0.015]), text=name if ok else f"{name} (unreachable)",
                     color=QColor.fromRgbF(*(POINT_COLOR if ok else POINT_UNREACHABLE_COLOR)),
                     font=QFont("Segoe UI", 10, QFont.Bold))
                 label.setDepthValue(3)
-                label.setVisible(self._points_visible)
                 self.view.addItem(label)
                 self.point_label_items.append(label)
         # Each polyline becomes line pairs so separate segments are not joined.
@@ -755,7 +825,7 @@ class RobotView(QWidget):
         self._has_path = bool(pairs)
         if pairs:
             self.points_path_item.setData(pos=np.vstack(pairs))
-        self.set_points_visible(self._points_visible)
+        self._apply_points()
 
     @staticmethod
     def _line_pairs(strokes_mm):
@@ -774,15 +844,14 @@ class RobotView(QWidget):
         layers[key] = data_mm
         if first_outline and self.view_mode == "2d":
             self.fit_2d()  # A new drawing in 2D mode: show all of it.
-        item = self.plotter_items[key]
         if key == "drawing":
             runs = [run if isinstance(run, tuple) and isinstance(run[0], str) else ("line", run)
                     for run in (data_mm if data_mm is not None else [])]
-            self._show_typed_runs(item, runs, DRAWING_COLORS, "drawing_", DRAWING_DISPLAY_STRIDE)
+            self._show_typed_runs("drawing", runs, DRAWING_DISPLAY_STRIDE)
             return
+        item = self.plotter_items[key]
         if data_mm is None or len(data_mm) == 0:
             item.setVisible(False)
-            self._update_legend()
             return
         if key in ("track_up", "track_down", "sim_trail"):
             positions = self._line_pairs(data_mm)
@@ -792,54 +861,54 @@ class RobotView(QWidget):
             item.setVisible(False)
             return
         item.setData(pos=positions)
-        item.setVisible(self.__dict__.get("_plot_shown", True) and LAYER_LEGEND.get(key) not in self.hidden_legend)
+        shown = True
+        style_key = LAYER_STYLE.get(key)
+        if style_key is not None:
+            style = self.style(style_key)
+            if key in MARKER_LAYERS:
+                item.setData(color=rgba(style["color"], style["opacity"]), size=style["size"], marker=style["marker"])
+            else:
+                item.setData(color=rgba(style["color"], style["opacity"]), width=style["width"])
+            shown = style["visible"]
+        item.setVisible(shown and not self._covers_tcp_marker(key))
 
-    def _show_typed_runs(self, item, runs, palette, prefix, stride=1):
-        """Polylines coloured by type, (type, polyline mm) each: every type alternates its
-        bright and light shade; types hidden in the legend are left out."""
-        positions, colors, counts = [], [], {}
+    def _show_typed_runs(self, layer, runs, stride=1):
+        """Polylines coloured by type, (type, polyline mm) each, one line item per type: every
+        type alternates its style's base colour and light shade; hidden types are left out."""
+        prefix, kinds = TYPED_LAYERS[layer]
+        grouped = {kind: ([], []) for kind in kinds}
+        counts = {}
         for kind, polyline in runs:
-            shades = palette.get(kind, next(iter(palette.values())))
-            shade = shades[counts.get(kind, 0) % 2]
+            kind = kind if kind in grouped else kinds[0]
+            style = self.style(prefix + kind)
+            base = rgba(style["color"], style["opacity"])
+            shade = base if counts.get(kind, 0) % 2 == 0 else (*light_shade(base), style["opacity"])
             counts[kind] = counts.get(kind, 0) + 1  # Also for hidden types: shades stay put when toggling.
-            if prefix + kind in self.hidden_legend:
-                continue
             polyline = np.asarray(polyline, dtype=float)
             if stride > 1 and len(polyline) > stride + 1:
                 polyline = np.vstack([polyline[:-1:stride], polyline[-1:]])
             pairs = self._line_pairs([polyline])
             if pairs is None:
                 continue
-            positions.append(pairs)
-            colors.append(np.tile(shade, (len(pairs), 1)))
-        if positions:
-            item.setData(pos=np.vstack(positions), color=np.vstack(colors))
-        item.setVisible(bool(positions) and self.__dict__.get("_plot_shown", True))
-        self._update_legend()
-
-    def set_plot_visible(self, visible):
-        """Show or hide everything the Plotter puts in the view (drawing, track, pen marks,
-        simulation and actual track, legend). The data is kept."""
-        self._plot_shown = bool(visible)
-        if not visible:
-            for item in self.plotter_items.values():
-                item.setVisible(False)
-            self._update_legend()
-            return
-        self._redraw_plot()
+            grouped[kind][0].append(pairs)
+            grouped[kind][1].append(np.tile(shade, (len(pairs), 1)))
+        for kind, (positions, colors) in grouped.items():
+            item, style = self.plotter_items[layer].items[kind], self.style(prefix + kind)
+            if positions:
+                item.setData(pos=np.vstack(positions), color=np.vstack(colors), width=style["width"])
+            item.setVisible(bool(positions) and style["visible"])
 
     def _redraw_plot(self):
         for key, data in list(self.__dict__.get("_plotter_data", {}).items()):
             self.set_plotter_layer(key, data)
         if self.__dict__.get("_plotter_moves") is not None:
             self.set_plotter_moves(self._plotter_moves)
-        self._update_legend()
 
     def set_plotter_moves(self, runs_mm):
         """Drawing moves coloured by command: `runs_mm` is a list of (path, polyline mm),
         path "linear", "arc" or "spline"; consecutive moves of one kind alternate shades."""
         self._plotter_moves = runs_mm
-        self._show_typed_runs(self.plotter_items["track_moves"], runs_mm, MOVE_COLORS, "move_")
+        self._show_typed_runs("track_moves", runs_mm)
 
     def clear_plotter_layers(self, *keys):
         data = self.__dict__.setdefault("_plotter_data", {})
@@ -848,29 +917,6 @@ class RobotView(QWidget):
             data[key] = None
             if key == "track_moves":
                 self._plotter_moves = None
-        self._update_legend()
-
-    def set_hidden_legend(self, keys):
-        """Hide the plot layers of these legend keys (see LEGEND_ENTRIES); unknown keys are ignored."""
-        self.hidden_legend = {key for key in keys if key in LEGEND_KEYS}
-        self.legend.set_hidden(self.hidden_legend)
-        if self.__dict__.get("_plot_shown", True):
-            self._redraw_plot()
-
-    def toggle_legend_entry(self, key):
-        self.set_hidden_legend(self.hidden_legend ^ {key})
-
-    def set_points_visible(self, visible):
-        self._points_visible = bool(visible)
-        self.points_item.setVisible(self._points_visible and self._has_points)
-        self.points_path_item.setVisible(self._points_visible and self._has_path)
-        for item in self.point_label_items:
-            item.setVisible(self._points_visible)
-
-    def set_tcp_axes_visible(self, visible, index=None):
-        """TCP axes of the live robot (index 0), the target preview (1), or both."""
-        for i in (0, 1) if index is None else (index,):
-            self.tcp_axis_items[i].setVisible(visible)
 
     def set_view_mode(self, mode):
         """3D: orbit freely, from the default camera. 2D: straight down, fitted to the drawing."""
@@ -878,6 +924,9 @@ class RobotView(QWidget):
             mode = "3d"
         previous, self.view_mode = self.view_mode, mode
         self.view.top_down = mode == "2d"
+        self.panel.set_mode(mode)  # Each mode keeps its own robot opacities.
+        for index in (0, 1):
+            self._apply_robot(index)
         self.mode_buttons[mode].setChecked(True)
         if mode == "2d":
             self.fit_2d()
@@ -947,6 +996,8 @@ class RobotView(QWidget):
             tool_link.setData(pos=np.array([tcp[:3, 3], tool[:3, 3]]))
             tip.resetTransform()
             tip.translate(*(tool if self.cartesian_at_tool else tcp)[:3, 3])  # Cartesian target point.
+            scale = self._tool_tip_scale[0 if tip is self.tool_tip_items[0] else 1]
+            tip.scale(scale, scale, scale)
 
     @staticmethod
     def _axis_segments(pose, length):

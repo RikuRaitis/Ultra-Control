@@ -82,10 +82,9 @@ class AnglesTabTests(unittest.TestCase):
 
     def setUp(self):
         from denso_robot_ui import config
-        # Independent of the saved camera mode, legend choices and opacities in settings.json.
-        settings = patch.multiple(config, create=True, VIEW_MODE="3d", LEGEND_HIDDEN=[],
-                                  LIVE_ROBOT_OPACITY=1.0, TARGET_ROBOT_OPACITY=0.55,
-                                  LIVE_ROBOT_OPACITY_2D=1.0, TARGET_ROBOT_OPACITY_2D=0.55)
+        from denso_robot_ui.ui.view_panel import default_styles
+        # Independent of the saved camera mode and view styles in settings.json.
+        settings = patch.multiple(config, create=True, VIEW_MODE="3d", VIEW_ITEMS=default_styles(), VIEW_PANEL=None)
         settings.start()
         self.addCleanup(settings.stop)
         self.window = UltraWindow(MockRobotClient(), mock=True)
@@ -264,77 +263,197 @@ class AnglesTabTests(unittest.TestCase):
         finally:
             window.close()
 
-    def test_plot_setting_hides_and_restores_the_plotter_layers(self):
-        window, view = self.window, self.window.robot_view
-        outline = np.array([[250, -50, 100], [350, -50, 100], [350, 50, 100], [250, 50, 100], [250, -50, 100]], float)
-        view.set_plotter_layer("outline", outline)
-        view.set_plotter_moves([("spline", outline[:3])])
-        window.show_plot.setChecked(False)
-        self.assertFalse(any(item.visible() for item in view.plotter_items.values()))
-        view.set_plotter_layer("drawing", [outline[:2]])  # New data stays hidden too.
-        self.assertFalse(view.plotter_items["drawing"].visible())
-        window.show_plot.setChecked(True)
-        self.assertTrue(all(view.plotter_items[key].visible() for key in ("outline", "drawing", "track_moves")))
+    def click(self, row, button=Qt.LeftButton):
+        from PySide6.QtGui import QMouseEvent
+        row.mousePressEvent(QMouseEvent(QMouseEvent.MouseButtonPress, QPointF(2, 2), QPointF(2, 2), button, button,
+                                        Qt.NoModifier))
 
-    def test_legend_lists_every_plot_colour_and_fits(self):
-        from denso_robot_ui.ui.robot_view import LEGEND_ENTRIES
-        view = self.window.robot_view
-        view.set_plotter_moves([("spline", np.array([[300.0, 0, 50], [310, 5, 50], [320, 0, 50]]))])
-        self.assertTrue(view.legend.isVisibleTo(view))
-        texts = [row.label.text() for row in view.legend.rows.values()]
-        self.assertEqual(texts, [text for _, _, _, text in LEGEND_ENTRIES])
-        self.assertGreaterEqual(view.legend.sizeHint().height(),
-                                len(LEGEND_ENTRIES) * view.legend.fontMetrics().height())
+    def test_view_panel_lists_every_item_in_groups(self):
+        from denso_robot_ui.ui.view_panel import GROUPS, ITEMS
+        panel = self.window.robot_view.panel
+        self.assertTrue(panel.isVisibleTo(self.window.robot_view))  # Always there, even without a plot.
+        self.assertEqual(set(panel.rows), set(ITEMS))
+        self.assertEqual(list(panel.group_buttons), [key for key, _, _ in GROUPS])
+        panel.group_buttons["toolpath"].click()  # Collapse a group...
+        self.assertFalse(panel.group_bodies["toolpath"].isVisibleTo(panel))
+        self.assertIn("toolpath", panel.panel_settings()["collapsed_groups"])
+        panel.group_buttons["toolpath"].click()  # ...and expand it.
+        self.assertTrue(panel.group_bodies["toolpath"].isVisibleTo(panel))
+        panel.collapse_button.click()
+        self.assertFalse(panel.scroll.isVisibleTo(panel))
+        self.assertTrue(panel.panel_settings()["collapsed"])
 
     def test_drawing_is_coloured_by_segment_type(self):
-        from denso_robot_ui.ui.robot_view import DRAWING_COLORS
+        from denso_robot_ui.ui.view_panel import light_shade, rgba
         view = self.window.robot_view
         line = np.array([[300.0, 0, 50], [310, 0, 50]])
         view.set_plotter_layer("drawing", [("line", line), ("arc", line + 1), ("line", line + 2)])
-        colors = view.plotter_items["drawing"].color
-        np.testing.assert_allclose(colors[0], DRAWING_COLORS["line"][0])   # First line: bright.
-        np.testing.assert_allclose(colors[2], DRAWING_COLORS["arc"][0])
-        np.testing.assert_allclose(colors[4], DRAWING_COLORS["line"][1])   # Second line: light.
-        self.assertTrue(view.legend.isVisibleTo(view))  # A drawing alone shows the legend.
+        lines, arcs = view.plotter_items["drawing"].items["line"], view.plotter_items["drawing"].items["arc"]
+        base = rgba(view.style("drawing_line")["color"], view.style("drawing_line")["opacity"])
+        np.testing.assert_allclose(lines.color[0], base)                               # First line: bright.
+        np.testing.assert_allclose(lines.color[2], (*light_shade(base), base[3]))     # Second line: light.
+        np.testing.assert_allclose(arcs.color[0], rgba(view.style("drawing_arc")["color"], 0.95))
+        view.panel.set_style("drawing_arc", width=5.0, color="#ff0000")  # Each type has its own style.
+        self.assertEqual(arcs.width, 5.0)
+        self.assertEqual(lines.width, 2.0)
+        np.testing.assert_allclose(arcs.color[0], (1.0, 0.0, 0.0, 0.95))
 
-    def test_legend_click_hides_a_type(self):
-        from PySide6.QtGui import QMouseEvent
+    def test_clicking_an_item_hides_it(self):
         view = self.window.robot_view
         move = np.array([[300.0, 0, 50], [310, 5, 50]])
         view.set_plotter_moves([("linear", move), ("spline", move + 1)])
         view.set_plotter_layer("pen_down", move)
-        row = view.legend.rows["move_spline"]
-        click = QMouseEvent(QMouseEvent.MouseButtonPress, QPointF(2, 2), QPointF(2, 2), Qt.LeftButton,
-                            Qt.LeftButton, Qt.NoModifier)
-        row.mousePressEvent(click)
-        self.assertEqual(view.hidden_legend, {"move_spline"})
-        self.assertTrue(row.swatch.hidden)  # The X over the colour boxes.
+        row = view.panel.rows["move_spline"]
+        self.click(row)
+        self.assertFalse(view.style("move_spline")["visible"])
+        self.assertFalse(row.swatch.style["visible"])  # The X over the colour boxes.
         self.assertEqual(len(view.plotter_items["track_moves"].pos), 2)  # Only the line move is left.
-        view.toggle_legend_entry("move_linear")
+        view.toggle_item("move_linear")
         self.assertFalse(view.plotter_items["track_moves"].visible())
-        self.assertTrue(view.legend.isVisibleTo(view))  # Still there to show them again.
-        view.toggle_legend_entry("pen_down")
+        view.toggle_item("pen_down")
         self.assertFalse(view.plotter_items["pen_down"].visible())
-        view.set_hidden_legend([])
+        for key in ("move_spline", "move_linear", "pen_down"):
+            view.toggle_item(key)
         self.assertTrue(view.plotter_items["pen_down"].visible() and view.plotter_items["track_moves"].visible())
-        self.assertFalse(row.swatch.hidden)
+        view.toggle_item("grid")
+        self.assertFalse(view.grid_item.visible())
+
+    def test_right_click_menu_changes_the_style(self):
+        view = self.window.robot_view
+        view.set_plotter_layer("waypoints", np.array([[300.0, 0, 50], [310, 0, 50]]))
+        menu = view.panel.open_menu("waypoints")
+        controls = menu.editor.controls
+        self.assertEqual(set(controls), {"opacity", "color", "marker", "size", "reset"})
+        controls["opacity"].setValue(40)
+        controls["marker"].setCurrentIndex(controls["marker"].findData("cross"))
+        controls["size"].setValue(14)
+        layer = view.plotter_items["waypoints"]
+        self.assertEqual((layer.marker, layer.size), ("cross", 14.0))
+        self.assertAlmostEqual(layer.color[3], 0.4)
+        controls["reset"].click()
+        self.assertEqual((layer.marker, layer.size), ("dot", 5.0))
+        line_menu = view.panel.open_menu("travel")
+        self.assertEqual(set(line_menu.editor.controls), {"opacity", "color", "width", "reset"})
+        line_menu.editor.controls["width"].setValue(4.0)
+        self.assertEqual(view.style("travel")["width"], 4.0)
+        self.assertEqual(set(view.panel.open_menu("scale_bar").editor.controls), {"reset"})
+
+    def test_panel_snaps_to_the_nearest_corner(self):
+        view = self.window.robot_view
+        self.window.resize(1400, 900)
+        self.window.show()
+        self.app.processEvents()
+        panel, gl = view.panel, view.view
+        self.assertEqual(panel.state["corner"], "top_right")
+        panel.move(20, gl.height() - panel.height() - 40)  # Dropped near the lower left.
+        panel.snap()
+        self.assertEqual(panel.state["corner"], "bottom_left")
+        self.assertEqual(panel.x(), 12)
+        self.assertEqual(panel.y() + panel.height(), gl.height() - 12)
+        panel.move(10, 30)
+        panel.snap()
+        self.assertGreater(panel.y(), 100)  # Top left: under the 3D / 2D switch and the compass.
 
     def test_each_view_mode_keeps_its_robot_opacity(self):
-        window, view = self.window, self.window.robot_view
+        view = self.window.robot_view
         self.app.processEvents()  # The saved view mode is applied after start-up.
         view.set_view_mode("3d")
-        window.live_opacity.setValue(80); window.target_opacity.setValue(40)
+        view.set_live_opacity(0.8)
+        view.set_target_opacity(0.4)
         view.mode_buttons["2d"].click()
-        window.live_opacity.setValue(10); window.target_opacity.setValue(0)
+        view.set_live_opacity(0.1)
+        view.set_target_opacity(0.0)
         view.mode_buttons["3d"].click()
-        self.assertEqual((window.live_opacity.value(), window.target_opacity.value()), (80, 40))
-        self.assertAlmostEqual(view._robot_alpha[0], 0.8)
+        self.assertEqual(view._robot_alpha, [0.8, 0.4])
+        self.assertIn("80%", view.panel.rows["robot"].label.text())
         view.mode_buttons["2d"].click()
-        self.assertEqual((window.live_opacity.value(), window.target_opacity.value()), (10, 0))
+        self.assertEqual(view._robot_alpha, [0.1, 0.0])
         view.mode_buttons["2d"].click()  # Refit only: the opacities stay.
-        self.assertEqual(window.live_opacity.value(), 10)
-        self.assertEqual(window._opacity_settings(), dict(LIVE_ROBOT_OPACITY=0.8, TARGET_ROBOT_OPACITY=0.4,
-                                                          LIVE_ROBOT_OPACITY_2D=0.1, TARGET_ROBOT_OPACITY_2D=0.0))
+        self.assertEqual(view._robot_alpha, [0.1, 0.0])
+        saved = view.panel.style_settings()
+        self.assertEqual((saved["robot"]["opacity"], saved["robot"]["opacity_2d"]), (0.8, 0.1))
+        self.assertEqual((saved["robot_target"]["opacity"], saved["robot_target"]["opacity_2d"]), (0.4, 0.0))
+
+    def test_panel_width_stays_the_same(self):
+        view = self.window.robot_view
+        self.window.resize(1400, 900)
+        self.window.show()
+        self.app.processEvents()
+        panel = view.panel
+        width = panel.width()
+        for group in ("actual", "target", "scene", "points", "drawing", "toolpath", "run"):
+            panel.set_group_collapsed(group, True)
+            self.assertEqual(panel.width(), width, group)
+        panel.set_collapsed(True)
+        self.assertEqual(panel.width(), width)
+        panel.set_collapsed(False)
+        view.set_live_opacity(0.05)  # "5%" is narrower than "100%".
+        self.assertEqual(panel.width(), width)
+
+    def test_points_have_their_own_group(self):
+        from denso_robot_ui.ui.view_panel import GROUP_ITEMS
+        self.assertEqual(GROUP_ITEMS["points"], ("points", "points_path"))
+        self.assertNotIn("points", GROUP_ITEMS["scene"])
+
+    def test_robot_body_click_hides_and_restores_per_mode(self):
+        view = self.window.robot_view
+        self.app.processEvents()
+        view.set_view_mode("3d")
+        view.set_live_opacity(0.7)
+        row = view.panel.rows["robot"]
+        self.click(row)
+        self.assertEqual(view._robot_alpha[0], 0.0)
+        self.assertFalse(row.swatch._opacity())  # X over the icon.
+        view.mode_buttons["2d"].click()
+        view.set_live_opacity(0.3)
+        self.click(row)
+        self.click(row)
+        self.assertEqual(view._robot_alpha[0], 0.3)  # 2D brings back its own opacity...
+        view.mode_buttons["3d"].click()
+        self.click(row)
+        self.assertEqual(view._robot_alpha[0], 0.7)  # ...and 3D its own.
+        menu = view.panel.open_menu("robot")  # Right click still opens the menu.
+        self.assertIn("opacity", menu.editor.controls)
+        saved = view.panel.style_settings()["robot"]
+        self.assertEqual((saved["previous_opacity"], saved["previous_opacity_2d"]), (0.7, 0.3))
+
+    def test_group_eye_hides_the_group_and_brings_back_what_was_shown(self):
+        view = self.window.robot_view
+        panel = view.panel
+        view.toggle_item("world_axes")  # Hidden before: stays hidden after the eye.
+        eye = panel.group_eyes["scene"]
+        eye.click()
+        self.assertFalse(any(panel.is_shown(k) for k in ("grid", "world_axes", "scale_bar")))
+        self.assertFalse(view.grid_item.visible())
+        self.assertEqual(panel.panel_settings()["group_restore"]["scene"], ["grid", "scale_bar"])
+        eye.click()
+        self.assertTrue(panel.is_shown("grid") and panel.is_shown("scale_bar"))
+        self.assertFalse(panel.is_shown("world_axes"))
+        view.set_live_opacity(0.6)
+        panel.group_eyes["actual"].click()  # The robot body goes to 0 % with its group.
+        self.assertEqual(view._robot_alpha[0], 0.0)
+        self.assertFalse(view.tool_tip_items[0].visible())
+        panel.group_eyes["actual"].click()
+        self.assertEqual(view._robot_alpha[0], 0.6)
+        self.assertTrue(panel.is_shown("tcp_marker"))
+
+    def test_simulated_pen_does_not_cover_the_tcp_marker(self):
+        window, view = self.window, self.window.robot_view
+        window.set_cartesian_at_tool(True)
+        view.set_plotter_layer("sim_pen", np.array([[300.0, 0, 50]]))
+        self.assertTrue(view.tool_tip_items[1].visible())
+        self.assertFalse(view.plotter_items["sim_pen"].visible())  # The red ball stays red.
+        view.set_tool_tip_visible(False, 1)
+        self.assertTrue(view.plotter_items["sim_pen"].visible())  # No marker: the dot shows the pen.
+        view.set_tool_tip_visible(True, 1)
+        self.assertFalse(view.plotter_items["sim_pen"].visible())
+        view.set_target_opacity(0.0)  # The marker hides with its robot.
+        self.assertTrue(view.plotter_items["sim_pen"].visible())
+        view.set_target_opacity(0.55)
+        self.assertFalse(view.plotter_items["sim_pen"].visible())
+        # The marker at the flange, not at the pen (on the view: the window also clears the toolpath).
+        view.set_tool(view.tool_offset * 1000.0, False)
+        self.assertTrue(view.plotter_items["sim_pen"].visible())
 
     def test_jog_button_is_stop_while_moving(self):
         window = self.window
@@ -348,15 +467,15 @@ class AnglesTabTests(unittest.TestCase):
         self.assertFalse(window.execute.isEnabled())
 
     def test_faint_robot_does_not_hide_the_other(self):
-        window, view = self.window, self.window.robot_view
-        window.live_opacity.setValue(2)
-        window.target_opacity.setValue(95)
+        view = self.window.robot_view
+        view.set_live_opacity(0.02)
+        view.set_target_opacity(0.95)
         live, target = view.solid_items[0][1], view.target_items[0][1]
         self.assertEqual(target.depthValue(), 0)  # The more opaque robot is drawn first...
         self.assertEqual(live.depthValue(), 1)    # ...and the faint one where the depth is equal.
         self.assertEqual(target._GLGraphicsItem__glOpts["glDepthFunc"], (GL_LESS,))
         self.assertEqual(live._GLGraphicsItem__glOpts["glDepthFunc"], (GL_LEQUAL,))
-        window.live_opacity.setValue(100)
+        view.set_live_opacity(1.0)
         self.assertEqual(live.depthValue(), 0)
         self.assertEqual(target.depthValue(), 1)
 
@@ -367,15 +486,19 @@ class AnglesTabTests(unittest.TestCase):
         tip = view.tool_tip_items[1].transform().column(3)
         np.testing.assert_allclose([tip.x(), tip.y(), tip.z()], view.target_tcp_mm() / 1000, atol=1e-6)
         self.assertTrue(view.tool_tip_items[1].visible())
-        window.show_tool_tip.setChecked(False)  # Live robot only.
+        self.click(view.panel.rows["tcp_marker"])  # Live robot only.
         self.assertFalse(view.tool_tip_items[0].visible())
         self.assertTrue(view.tool_tip_items[1].visible())
-        window.show_tool_tip_target.setChecked(False)
+        self.click(view.panel.rows["tcp_marker_target"])
         self.assertFalse(any(item.visible() for item in view.tool_tip_items))
-        window.show_tool_tip.setChecked(True); window.show_tool_tip_target.setChecked(True)
-        window.target_opacity.setValue(0)
+        view.set_tool_tip_visible(True)
+        view.set_target_opacity(0.0)
         self.assertFalse(view.tool_tip_items[1].visible())  # Hidden with its robot.
-
+        view.set_target_opacity(0.55)
+        view.panel.set_style("tcp_marker_target", size=8.0, color="#00ff00")  # Radius in mm, colour.
+        scale = view.tool_tip_items[1].transform()
+        self.assertAlmostEqual(scale.column(0).length(), 2.0, places=5)
+        np.testing.assert_allclose(view.tool_tip_items[1].opts["color"][:3], (0.0, 1.0, 0.0))
 
 if __name__ == "__main__":
     unittest.main()

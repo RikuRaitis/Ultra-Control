@@ -21,6 +21,7 @@ from denso_robot_ui.plotter.track import (Placement, TrackSolution, build_track,
                                           robot_moves, simplify)
 from denso_robot_ui.robot.mock_client import MockRobotClient
 from denso_robot_ui.ui.ultra_window import UltraWindow
+from denso_robot_ui.ui.view_panel import default_styles
 
 SQUARE_SVG = b"""<svg xmlns="http://www.w3.org/2000/svg" width="40mm" height="20mm" viewBox="0 0 80 40">
   <g transform="translate(20,10)"><rect x="0" y="0" width="40" height="20"/></g>
@@ -203,9 +204,10 @@ class PlotterTabTests(unittest.TestCase):
         self.svg = Path(self.directory.name) / "square.svg"
         self.svg.write_bytes(SQUARE_SVG)
         with patch.object(config, "PLOTTER_FILE", "", create=True), \
-                patch.object(config, "LEGEND_HIDDEN", [], create=True), \
+                patch.object(config, "VIEW_ITEMS", default_styles(), create=True), \
                 patch.object(config, "PLOTTER_DRAWING", None, create=True), \
                 patch.object(config, "PLOTTER_CONTINUOUS", False, create=True), \
+                patch.object(config, "PLOTTER_RETURN_TO_START", True, create=True), \
                 patch.object(config, "PLOTTER_SHOW_SEARCH", False, create=True), \
                 patch.object(config, "PLOTTER_SIMPLIFY_MM", 0.2, create=True), \
                 patch.object(config, "PLOTTER_BLEND_CORNER_DEG", 40.0, create=True), \
@@ -268,6 +270,9 @@ class PlotterTabTests(unittest.TestCase):
         self.assertTrue(view.plotter_items["track_moves"].visible())
         self.assertTrue(view.plotter_items["pen_down"].visible() and view.plotter_items["pen_up"].visible())
         self.assertTrue(view.plotter_items["stops"].visible())  # The square's corners.
+        # Waypoints sent with the drawing moves: the end of each of the four Move L sides.
+        self.assertTrue(view.plotter_items["waypoints"].visible())
+        self.assertEqual(len(view.plotter_items["waypoints"].pos), 4)
         self.assertRegex(plotter.estimate_label.text(), r"^Estimated plot time \d+\.\d s")
         self.assertFalse(view.plotter_items["track_bad"].visible())
         # The solved joints put the pen tip on every waypoint.
@@ -477,9 +482,10 @@ class PlotterTabTests(unittest.TestCase):
         self.wait_for(lambda: window.sequence is None, timeout=120)
         self.assertRegex(plotter.track_status.text(), r"^Plot complete in \d+\.\d s$")
         # Already at the start, so the plot is only linear moves: approach, pen down, the
-        # rectangle's four sides and the final lift.
+        # rectangle's four sides and the final lift. The square ends above its start, so
+        # there is no move back to the start.
         self.assertEqual(paths, ["joint"] + ["linear"] * 7)
-        np.testing.assert_allclose(window.snapshot.joints, plotter.solution.joints[-1], atol=0.1)
+        np.testing.assert_allclose(window.snapshot.joints, plotter.solution.joints[0], atol=0.1)
         self.assertTrue(plotter.setup_boxes[1].isEnabled())
         self.assertTrue(self.window.robot_view.plotter_items["sim_trail"].visible())
         # The pen tip's actual track from feedback, along the drawn square.
@@ -488,6 +494,56 @@ class PlotterTabTests(unittest.TestCase):
         drawn = np.array(plotter.actual_trail)
         self.assertLess(np.abs(drawn[:, 2] - plotter.place_spins["z"].value()).min(), 0.5)
         view.set_view_mode("3d")
+
+    def test_go_to_start_in_simulate_mode_sets_the_target(self):
+        window, plotter = self.window, self.plotter
+        window.simulate_mode.setChecked(True)
+        plotter.load_file(str(self.svg))
+        self.assertFalse(plotter.start_button.isEnabled())  # No toolpath yet.
+        plotter.generate_track()
+        self.wait_for(lambda: plotter.worker is None)
+        self.assertTrue(plotter.start_button.isEnabled())  # No robot needed in Simulate.
+        sent = []
+        window.move_requested.connect(lambda *args: sent.append(args))
+        plotter.start_button.click()
+        start = plotter.robot_moves(plotter.solution)[0].joints
+        np.testing.assert_allclose([s.value() for s in window.joint_spins], start, atol=0.01)
+        names = [f"joint{i}" for i in range(1, 7)]
+        np.testing.assert_allclose([window.robot_view.target[n] for n in names], start, atol=0.01)
+        self.assertEqual(sent, [])
+        self.assertIsNone(window.sequence)
+
+    def test_return_to_start_can_be_turned_off(self):
+        window, plotter = self.window, self.plotter
+        self.assertTrue(plotter.return_to_start.isChecked())  # Default on.
+        plotter.return_to_start.setChecked(False)
+        self.assertFalse(plotter.settings()["PLOTTER_RETURN_TO_START"])
+        line = Path(self.directory.name) / "line.svg"  # Open: it ends away from its start.
+        line.write_bytes(b'<svg xmlns="http://www.w3.org/2000/svg" width="40mm" height="20mm" '
+                         b'viewBox="0 0 40 20"><path d="M 0,0 L 40,20"/></svg>')
+        plotter.load_file(str(line))
+        window.connection_button.click()
+        self.wait_for(lambda: window.have_state, timeout=10)
+        plotter.generate_track()
+        self.wait_for(lambda: plotter.worker is None)
+        names = []
+        original = window.start_moves
+
+        def record(kind, labels, *args, **kwargs):
+            names[:] = labels
+            return original(kind, labels, *args, **kwargs)
+
+        window.start_moves = record
+        plotter.plot_or_stop()
+        self.assertTrue(names)
+        self.assertNotIn("return to start", names)
+        window.stop()
+        self.wait_for(lambda: window.sequence is None, timeout=30)
+        plotter.return_to_start.setChecked(True)
+        plotter.plot_or_stop()
+        self.assertEqual(names[-1], "return to start")
+        window.stop()
+        self.wait_for(lambda: window.sequence is None, timeout=30)
 
     def test_continuous_plot_queues_moves_along_a_curve(self):
         window, plotter = self.window, self.plotter

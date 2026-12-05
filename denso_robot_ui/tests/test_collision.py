@@ -233,7 +233,7 @@ class CollisionGuiTests(unittest.TestCase):
         window._copy_joint_targets(COLLIDING)
         self.assertFalse(window.execute.isEnabled())
         self.assertIn("possible self-collision", window.collision_status.text())
-        window.target_opacity.setValue(30)
+        window.robot_view.set_target_opacity(0.3)
         red_links = [item for visual, item in window.robot_view.target_items if visual.link == "link4"]
         self.assertTrue(all(item.opts["color"] == (1., .18, .12, .3) for item in red_links))
         window.move_pending = True

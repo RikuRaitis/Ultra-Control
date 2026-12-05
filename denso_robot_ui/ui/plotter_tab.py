@@ -20,7 +20,7 @@ from ..plotter.drawing import DrawingError, parse_drawing
 from ..plotter.timing import plot_timeline
 from ..plotter.track import (place_paths, MAX_BLEND_CORNER_DEG, SIMPLIFY_MM, Placement, build_track, outline, place,
                              robot_moves, solve_track_best, check_track_collisions, display_path, smooth_points,
-                             CURVE_MODES)
+                             CURVE_MODES, MIN_MOVE_DEG, RobotMove)
 
 LOG = logging.getLogger(__name__)
 PEN_AXES = (("Tool Z", 2), ("Tool X", 0), ("Tool Y", 1))
@@ -264,7 +264,9 @@ class PlotterTab(QWidget):
             "Order the lines, add travel moves and solve every waypoint, choosing the pen angle with the "
             "least wrist travel. Nothing moves. Then Simulate or Execute (Motion box) plays or plots it."))
         self.start_button = QPushButton(self.tr("Go to start"))
-        self.start_button.setToolTip(self.tr("Joint move to the toolpath start, at the safe height above the first line."))
+        self.start_button.setToolTip(self.tr(
+            "Joint move to the toolpath start, at the safe height above the first line. Simulate mode: "
+            "sets the target to the start; nothing is sent to the robot."))
         self.show_search = QCheckBox(self.tr("Show pen-angle search"))
         self.show_search.setChecked(bool(getattr(config, "PLOTTER_SHOW_SEARCH", False)))
         self.show_search.setToolTip(self.tr(
@@ -317,9 +319,15 @@ class PlotterTab(QWidget):
         self.continuous.setChecked(bool(getattr(config, "PLOTTER_CONTINUOUS", True)))
         self.continuous.setToolTip(self.tr("On (normal): moves along a line blend into each other (pass motion). "
                                            "Off stops after every move, only for troubleshooting."))
+        self.return_to_start = QCheckBox(self.tr("Return to start after plot"))
+        self.return_to_start.setChecked(bool(getattr(config, "PLOTTER_RETURN_TO_START", True)))
+        self.return_to_start.setToolTip(self.tr(
+            "On (normal): after the last line the arm makes a joint move back to the start position, at the "
+            "safe height above the first line. Not in the estimated plot time or the simulation."))
         self._pairs(a, ((self.tr("Pen axis"), self.pen_axis), (self.tr("Curves"), self.curves),
                         (self.tr("Tilt X"), self.place_spins["rx"]), (self.tr("Tilt Y"), self.place_spins["ry"]),
-                        (self.tr("Corner stop"), self.blend_corner), (None, self.continuous)))
+                        (self.tr("Corner stop"), self.blend_corner), (None, self.continuous),
+                        (None, self.return_to_start)))
         self.advanced.setVisible(False)
         layout.addWidget(self.advanced)
         self.advanced_button.toggled.connect(self._show_advanced)
@@ -348,7 +356,7 @@ class PlotterTab(QWidget):
         self.curves.currentIndexChanged.connect(lambda *_: self._update_buttons())
         self._accuracy_state()
         self.generate_button.clicked.connect(self.generate_or_cancel)
-        self.start_button.clicked.connect(lambda: self.run_on_robot(start_only=True))
+        self.start_button.clicked.connect(self.go_to_start)
         # Simulate and Plot are the Motion box's Simulate / Execute button on this tab.
 
     def curve_mode(self):
@@ -561,7 +569,7 @@ class PlotterTab(QWidget):
         had_track = self.track is not None
         self.track = self.solution = None
         self.view.clear_plotter_layers("track_up", "track_down", "track_bad", "sim_trail", "sim_pen",
-                                       "track_moves", "pen_down", "pen_up", "stops", "joins", "actual_trail")
+                                       "track_moves", "pen_down", "pen_up", "stops", "joins", "waypoints", "actual_trail")
         self._clear_search_view()
         self._search_results = []
         self.search_label.setText("")
@@ -725,12 +733,12 @@ class PlotterTab(QWidget):
         stops, and estimate the plot time with the same timeline the simulation plays."""
         track, solution = self.track, self.solution
         if track is None or solution is None or not solution.reachable:
-            self.view.clear_plotter_layers("track_moves", "pen_down", "pen_up", "stops", "joins")
+            self.view.clear_plotter_layers("track_moves", "pen_down", "pen_up", "stops", "joins", "waypoints")
             self.timeline = None
             self.estimate_label.setText("")
             return
         moves = self.robot_moves(solution)
-        runs, downs, ups = [], [], []
+        runs, downs, ups, waypoints = [], [], [], []
         for previous, move in zip(moves, moves[1:]):
             a, b = previous.point_index, move.point_index
             if move.label.startswith("pen down"):
@@ -739,11 +747,20 @@ class PlotterTab(QWidget):
                 ups.append(track.points[a])  # Leaving the paper (pen up or the final lift).
             elif move.drawing and track.down[b]:
                 runs.append((move.path, smooth_points(move.path, track.points[a:b + 1])[0]))  # Curves as drawn.
+                # Points sent with the move: Move S every pass point (its start is the previous
+                # target), Move C its via and end, Move L its end.
+                if move.path == "spline":
+                    waypoints.extend(range(max(move.spline_start, a) + 1, b + 1))
+                elif move.via_index >= 0:
+                    waypoints.extend((move.via_index, b))
+                else:
+                    waypoints.append(b)
         self.display, self.display_index = display_path(track, moves)
         self.view.set_plotter_layer("track_down", None)
         self.view.set_plotter_moves(runs)
         self.view.set_plotter_layer("pen_down", np.array(downs) if downs else None)
         self.view.set_plotter_layer("pen_up", np.array(ups) if ups else None)
+        self.view.set_plotter_layer("waypoints", track.points[waypoints] if waypoints else None)
         self.timeline = plot_timeline(track, moves, self.draw_speed.value(), self.travel_speed.value(),
                                       self.plot_acceleration.value())
         on_paper = [i for i in self.timeline.stops if track.down[i] or (i + 1 < len(track.down) and track.down[i + 1])]
@@ -821,6 +838,20 @@ class PlotterTab(QWidget):
         else:
             self.run_on_robot()
 
+    def go_to_start(self):
+        """Execute mode: move the robot to the toolpath start. Simulate mode: set the target
+        (and so the target preview) to the start; nothing is sent."""
+        if not self.window.simulate_mode.isChecked():
+            self.run_on_robot(start_only=True)
+            return
+        if not self.can_simulate():
+            self.window.message("Generate a reachable toolpath first")
+            return
+        self.stop_simulation()
+        self.window._copy_joint_targets(self.robot_moves(self.solution)[0].joints)
+        self.track_status.setStyleSheet("")
+        self.track_status.setText(self.tr("Target set to the plot start (Simulate: nothing sent to the robot)."))
+
     def run_on_robot(self, start_only=False):
         if self.solution is None or not self.solution.reachable:
             self.window.message("Generate a reachable toolpath first")
@@ -829,6 +860,11 @@ class PlotterTab(QWidget):
         if start_only:
             moves = moves[:1]
             moves[0].blend = False
+        elif self.return_to_start.isChecked() and                 np.abs(np.subtract(moves[0].joints, moves[-1].joints)).max() >= MIN_MOVE_DEG:
+            # Back to the start pose (safe height above the first line) after the final lift.
+            # Its path is not in the precheck, so the worker checks it for self-collision.
+            moves[-1].blend = moves[-1].ahead = False
+            moves.append(RobotMove(list(moves[0].joints), "joint", "return to start", moves[-1].point_index))
         draw, travel = self.draw_speed.value(), self.travel_speed.value()
         speed = max(draw, travel)
         # The external speed is set once per run; each move gets its share of it.
@@ -899,7 +935,8 @@ class PlotterTab(QWidget):
         busy = self.worker is not None
         self.generate_button.setText(self.tr("Cancel") if busy else self.tr("Generate toolpath"))
         plotting = self.plotting
-        self.start_button.setEnabled(self.can_plot())
+        simulating = getattr(self.window, "simulate_mode", None) is not None and self.window.simulate_mode.isChecked()
+        self.start_button.setEnabled(self.can_simulate() and self.sim is None if simulating else self.can_plot())
         for box in self.setup_boxes:
             box.setEnabled(not plotting)
         # Free curves always split at sharp corners; lines and arcs use it for continuous motion.
@@ -943,6 +980,7 @@ class PlotterTab(QWidget):
                 "PLOTTER_TRAVEL_SPEED_PERCENT": self.travel_speed.value(),
                 "PLOTTER_ACCELERATION_PERCENT": self.plot_acceleration.value(),
                 "PLOTTER_CONTINUOUS": self.continuous.isChecked(),
+                "PLOTTER_RETURN_TO_START": self.return_to_start.isChecked(),
                 "PLOTTER_SHOW_SEARCH": self.show_search.isChecked(),
                 "PLOTTER_SIMPLIFY_MM": self.tolerance.value(),
                 "PLOTTER_CURVES": self.curve_mode(),

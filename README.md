@@ -46,9 +46,9 @@ the connection stays available and the status bar and log file report the reason
 
 All application settings are stored in the repository-root `settings.json`.
 They load at startup, regardless of the working directory. On normal exit,
-the app saves the IP address, port, polling rate, speed, joint-center and TCP-axis
-visibility, live/target robot opacity, self-collision guard, tool down-axis
-selection, tool offset, tool-axes visibility and the Cartesian reference point. Other configuration values in the file
+the app saves the IP address, port, polling rate, speed, the View panel's styles,
+self-collision guard, tool down-axis selection, tool offset and the Cartesian
+reference point. Other configuration values in the file
 are preserved. The `--mock` flag is a temporary override.
 
 Edit `settings.json` while the app is closed to change controller timeouts,
@@ -61,20 +61,30 @@ preferences and are not restored.
 - 3D VP-6242 model with live (solid) and target (translucent) poses.
 - A centimetre scale bar updates with zoom at the view centre; floor-grid squares
   measure 5 × 5 cm. Perspective changes the apparent size of nearer/farther objects.
-- Independent live robot and target preview opacity sliders in the 3D view,
-  from 0% (invisible) to 100% (opaque), restored on startup. The more opaque robot
-  is drawn first, so a faint robot in the same pose does not hide the other one.
-- **View settings** (folding panel over the 3D view, all saved): flange axes, TCP axes
-  and the TCP marker, each separately for the actual robot and the target preview; joint
-  centres, points and path, the Plotter's layers (*Plot*), grid arrows, the scale panel
-  and the plot legend; both
-  opacity sliders. The TCP marker is a red ball at the Cartesian
-  point (TCP or flange, as chosen on the Angles & target tab). The
-  legend (plot colours) is shown in the lower right while a drawing or plotter track is
-  in view. The drawing is coloured by segment type (line green, arc teal, other curve
-  periwinkle) and the moves by command (Move L yellow, Move C pink, Move S blue); each
-  type alternates a bright and a light shade. Clicking a legend row hides or shows that
-  type (an X marks hidden types); the hidden types are saved (`LEGEND_HIDDEN`).
+- **View panel** (semi-transparent box over the 3D / 2D view; all of it is saved in
+  `VIEW_ITEMS` and `VIEW_PANEL`). It lists every view item in collapsible groups:
+  Actual robot, Target preview, Scene, Points, Drawing, Toolpath and Run. Each item shows
+  its colour, marker or icon (bright and light boxes for types drawn in alternating
+  shades); an X marks a hidden item.
+  - Left click shows or hides an item. On a robot body it switches between 0% and the
+    previous opacity, kept separately for 3D and 2D.
+  - Right click opens the item's style: opacity, colour (base colour for two-shade
+    types), line width, marker (dot, circle, square, diamond, triangle, cross, plus) and
+    size, as far as they apply, and *Reset to default*. The TCP marker size is its
+    radius in mm.
+  - The eye in front of a group hides everything in it; the next click brings back the
+    items that were shown.
+  - Drag the header to move the panel: it snaps to the nearest corner. Its width stays
+    the same whatever is folded.
+  - The more opaque robot is drawn first, so a faint robot in the same pose does not
+    hide the other one. The TCP marker is a ball at the Cartesian point (TCP or flange,
+    as chosen on the Angles & target tab).
+  - The drawing is coloured by segment type (line green, arc teal, other curve
+    periwinkle) and the moves by command (Move L yellow, Move C pink, Move S blue). Red
+    dots mark the waypoints sent to the robot with the drawing moves (every Move S pass
+    point, Move C via and end, Move L end).
+  - Older settings (`SHOW_*`, `LEGEND_HIDDEN`, `*_ROBOT_OPACITY*`) are read once when
+    `VIEW_ITEMS` does not have the item yet.
 - At shutdown the robot's last known joints are saved (`LAST_ROBOT_JOINTS`) and shown
   at the next start until the controller reports. They are a preview only: never
   sent to the robot, and the first feedback replaces them.
@@ -174,7 +184,9 @@ preferences and are not restored.
     by default). Arcs are accurate to under 0.5 mm at 10% drawing speed; faster, tight
     curves come out smaller (2.5–3.6 mm on 10–20 mm radii at 50%).
   - **Toolpath**: Generate, Simulate, Go to start and Plot. A
-    finished plot shows how long it took. After Generate the 3D view shows every drawing
+    finished plot shows how long it took. *Go to start* moves the robot to the start
+    position in Execute mode; in Simulate mode it sets the target (the target preview) to
+    the start and sends nothing. After Generate the 3D view shows every drawing
     move by command (lines yellow, arcs pink, free curves blue, each alternating between a
     bright and a light shade from move to move), pen-up travel in grey, pen down (green),
     pen up (orange), full stops with the pen on the paper (white) and places where one move
@@ -189,8 +201,11 @@ preferences and are not restored.
   - The divider between the 3D view and the right-hand panel can be dragged; its position
     is saved as `MAIN_SPLITTER_SIZES`.
   - **Advanced settings** (folded away): paper Z, pen axis, tilt X/Y of the drawing plane,
-    *Corner stop* (default 40°), *Curves* and *Blend moves* (on by
-    default; off only for troubleshooting). *Curves*: **Free curves (Move S)** (default)
+    *Corner stop* (default 40°), *Curves*, *Blend moves* (on by
+    default; off only for troubleshooting) and *Return to start after plot* (on by default,
+    `PLOTTER_RETURN_TO_START`): after the final lift the arm makes a joint move back to the
+    start position. It is left out when the drawing already ends there, it is not in the
+    estimated plot time or the simulation, and the self-collision guard (when on) checks it before it is sent. *Curves*: **Free curves (Move S)** (default)
     follows the drawing's own segments exactly, without simplifying: the file's lines,
     circular arcs and curves (Béziers, ellipses, DXF splines) are kept as such when it is
     read. Sharp corners are where two segments meet at more than the corner angle; between
