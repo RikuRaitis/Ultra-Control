@@ -1044,8 +1044,25 @@ class UltraWindow(QMainWindow):
             opacity_layout.addWidget(value_label, row * 2, 1)
             opacity_layout.addWidget(slider, row * 2 + 1, 0, 1, 2)
         settings_layout.addWidget(opacity_controls)
+        # Each camera mode keeps its own robot opacities; the sliders show the current mode's.
+        live_3d, target_3d = config.LIVE_ROBOT_OPACITY, config.TARGET_ROBOT_OPACITY
+        self._opacity_by_mode = {
+            "3d": (live_3d, target_3d),
+            "2d": (getattr(config, "LIVE_ROBOT_OPACITY_2D", live_3d), getattr(config, "TARGET_ROBOT_OPACITY_2D", target_3d)),
+        }
+        view.view_mode_changed.connect(self._view_mode_changed)
         hidden = getattr(config, "LEGEND_HIDDEN", [])  # Plot types hidden from the legend.
         view.set_hidden_legend(hidden if isinstance(hidden, list) else [])
+
+    def _current_opacities(self):
+        return self.live_opacity.value() / 100.0, self.target_opacity.value() / 100.0
+
+    def _view_mode_changed(self, previous, mode):
+        """Remember the opacities of the mode left and show the new mode's."""
+        self._opacity_by_mode[previous] = self._current_opacities()
+        live, target = self._opacity_by_mode[mode]
+        self.live_opacity.setValue(round(live * 100))
+        self.target_opacity.setValue(round(target * 100))
 
     def _acceleration_changed(self, value):
         # Applied when the next move or run sets the external speed.
@@ -1453,6 +1470,13 @@ class UltraWindow(QMainWindow):
             event.ignore();return
         event.accept()
 
+    def _opacity_settings(self):
+        """Robot opacities per camera mode (3D under the original keys)."""
+        self._opacity_by_mode[self.robot_view.view_mode] = self._current_opacities()
+        (live_3d, target_3d), (live_2d, target_2d) = self._opacity_by_mode["3d"], self._opacity_by_mode["2d"]
+        return dict(LIVE_ROBOT_OPACITY=live_3d, TARGET_ROBOT_OPACITY=target_3d,
+                    LIVE_ROBOT_OPACITY_2D=live_2d, TARGET_ROBOT_OPACITY_2D=target_2d)
+
     def save_settings(self):
         config.save_settings(
             CONTROLLER_IP=self.ip.text().strip(),
@@ -1472,8 +1496,7 @@ class UltraWindow(QMainWindow):
             SHOW_PLOT=self.show_plot.isChecked(),
             SHOW_VIEW_SETTINGS=self.view_settings_button.isChecked(),
             VIEW_MODE=self.robot_view.view_mode,
-            LIVE_ROBOT_OPACITY=self.live_opacity.value() / 100.0,
-            TARGET_ROBOT_OPACITY=self.target_opacity.value() / 100.0,
+            **self._opacity_settings(),
             SELF_COLLISION_GUARD_ENABLED=self.self_collision_guard.isChecked(),
             TOOL_DOWN_AXIS=self.axis_down.currentIndex(),
             SHOW_TOOL_AXES=self.show_tool_axes.isChecked(),

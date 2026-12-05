@@ -5,6 +5,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import time
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 from OpenGL.GL import GL_LEQUAL, GL_LESS
@@ -80,6 +81,13 @@ class AnglesTabTests(unittest.TestCase):
         cls.app.setQuitOnLastWindowClosed(False)
 
     def setUp(self):
+        from denso_robot_ui import config
+        # Independent of the saved camera mode, legend choices and opacities in settings.json.
+        settings = patch.multiple(config, create=True, VIEW_MODE="3d", LEGEND_HIDDEN=[],
+                                  LIVE_ROBOT_OPACITY=1.0, TARGET_ROBOT_OPACITY=0.55,
+                                  LIVE_ROBOT_OPACITY_2D=1.0, TARGET_ROBOT_OPACITY_2D=0.55)
+        settings.start()
+        self.addCleanup(settings.stop)
         self.window = UltraWindow(MockRobotClient(), mock=True)
 
     def tearDown(self):
@@ -310,6 +318,23 @@ class AnglesTabTests(unittest.TestCase):
         view.set_hidden_legend([])
         self.assertTrue(view.plotter_items["pen_down"].visible() and view.plotter_items["track_moves"].visible())
         self.assertFalse(row.swatch.hidden)
+
+    def test_each_view_mode_keeps_its_robot_opacity(self):
+        window, view = self.window, self.window.robot_view
+        self.app.processEvents()  # The saved view mode is applied after start-up.
+        view.set_view_mode("3d")
+        window.live_opacity.setValue(80); window.target_opacity.setValue(40)
+        view.mode_buttons["2d"].click()
+        window.live_opacity.setValue(10); window.target_opacity.setValue(0)
+        view.mode_buttons["3d"].click()
+        self.assertEqual((window.live_opacity.value(), window.target_opacity.value()), (80, 40))
+        self.assertAlmostEqual(view._robot_alpha[0], 0.8)
+        view.mode_buttons["2d"].click()
+        self.assertEqual((window.live_opacity.value(), window.target_opacity.value()), (10, 0))
+        view.mode_buttons["2d"].click()  # Refit only: the opacities stay.
+        self.assertEqual(window.live_opacity.value(), 10)
+        self.assertEqual(window._opacity_settings(), dict(LIVE_ROBOT_OPACITY=0.8, TARGET_ROBOT_OPACITY=0.4,
+                                                          LIVE_ROBOT_OPACITY_2D=0.1, TARGET_ROBOT_OPACITY_2D=0.0))
 
     def test_jog_button_is_stop_while_moving(self):
         window = self.window

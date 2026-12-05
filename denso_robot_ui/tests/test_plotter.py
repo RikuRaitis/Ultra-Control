@@ -203,6 +203,7 @@ class PlotterTabTests(unittest.TestCase):
         self.svg = Path(self.directory.name) / "square.svg"
         self.svg.write_bytes(SQUARE_SVG)
         with patch.object(config, "PLOTTER_FILE", "", create=True), \
+                patch.object(config, "LEGEND_HIDDEN", [], create=True), \
                 patch.object(config, "PLOTTER_DRAWING", None, create=True), \
                 patch.object(config, "PLOTTER_CONTINUOUS", False, create=True), \
                 patch.object(config, "PLOTTER_SHOW_SEARCH", False, create=True), \
@@ -461,14 +462,14 @@ class PlotterTabTests(unittest.TestCase):
         np.testing.assert_allclose([centre.x(), centre.y()], (outline.min(axis=0) + outline.max(axis=0))[:2] / 2,
                                    atol=1e-6)
         from PySide6.QtGui import QMouseEvent
-        before = (centre.x(), centre.y())
+        grabbed = view.view.plane_hit(100, 100)
         for kind, x in ((QMouseEvent.MouseButtonPress, 100), (QMouseEvent.MouseMove, 150)):
             event = QMouseEvent(kind, QPointF(x, 100), QPointF(x, 100), Qt.LeftButton, Qt.LeftButton, Qt.NoModifier)
             (view.view.mousePressEvent if x == 100 else view.view.mouseMoveEvent)(event)
         view.view.mouseReleaseEvent(QMouseEvent(QMouseEvent.MouseButtonRelease, QPointF(150, 100), QPointF(150, 100),
                                                 Qt.LeftButton, Qt.NoButton, Qt.NoModifier))
-        centre = view.view.opts["center"]
-        self.assertGreater(centre.y() - before[1], 0)  # Dragging right pans: the paper follows the mouse.
+        # The paper follows the mouse: the point grabbed is now under the cursor.
+        np.testing.assert_allclose(view.view.plane_hit(150, 100), grabbed, atol=1e-4)
         self.assertAlmostEqual(view.view.opts["elevation"], 90.0)  # Still straight down.
         plotter.plot_or_stop()
         self.assertTrue(plotter.plotting)

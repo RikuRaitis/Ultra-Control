@@ -10,7 +10,7 @@ from pyqtgraph.opengl import shaders
 from pyqtgraph.opengl.GLGraphicsItem import GLOptions
 from OpenGL.GL import GL_LEQUAL, GL_LESS, GL_POLYGON_OFFSET_FILL
 from PySide6.QtGui import QVector3D, QColor, QFont, QPainter, QPen
-from PySide6.QtCore import Qt, QPointF, QRectF
+from PySide6.QtCore import Qt, QPointF, QRectF, Signal
 from PySide6.QtWidgets import QButtonGroup, QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
 from .robot_model import VP6242Model, tool_pose
@@ -59,6 +59,9 @@ TOP_FIT_MARGIN = 1.15                     # The paper outline plus this much aro
 TOP_MIN_DISTANCE = 0.01 / (2 * math.tan(math.radians(TOP_FOV_DEG) / 2))  # About a 1 cm wide view.
 TOP_MAX_DISTANCE = 3.0 / (2 * math.tan(math.radians(TOP_FOV_DEG) / 2))   # About a 3 m wide view.
 DEFAULT_FOV_DEG = 60.0
+TOP_ROTATE_DEG_PER_PX = 0.4   # 2D right-drag: turn per pixel of horizontal movement.
+TOP_SNAP_DEG = 15.0           # 2D right-drag with Ctrl: turn in steps from the fitted angle.
+COMPASS_RECT = QRectF(12, 62, 44, 44)  # 2D: robot X arrow under the 3D / 2D switch (click: refit).
 VIEW_MODES = ("3d", "2d")
 # Plot legend rows: key, colours (bright and light for alternating types), mark, text.
 # Clicking a row hides or shows what it stands for.
@@ -115,12 +118,17 @@ class ScaledGLViewWidget(gl.GLViewWidget):
     move, release, wheel) instead of the camera, if a handler is set.
 
     With `top_down` set (2D mode), the camera keeps looking straight down: dragging
-    with any button pans so the plane at the view centre follows the mouse, and the
-    wheel zooms towards the cursor.
+    with the left or middle button pans so the plane at the view centre follows the
+    mouse, dragging with the right button turns the view around the pressed point
+    (Ctrl: in TOP_SNAP_DEG steps from `top_base_azimuth`), and the wheel zooms towards
+    the cursor. A compass shows which way robot X points; clicking it calls
+    `compass_clicked`.
     """
     shift_handler = None
     show_scale = True  # The scale panel in the lower left corner.
     top_down = False
+    top_base_azimuth = 180.0
+    compass_clicked = None
 
     def _shift(self, ev):
         return self.shift_handler is not None and bool(ev.modifiers() & Qt.ShiftModifier)
@@ -132,6 +140,14 @@ class ScaledGLViewWidget(gl.GLViewWidget):
         self._handling = False
         if self.top_down:
             self._pan_from = ev.position()
+            self._rotating = None
+            if COMPASS_RECT.contains(ev.position()) and self.compass_clicked is not None:
+                self._pan_from = None
+                self.compass_clicked()
+            elif ev.button() == Qt.RightButton:
+                pivot = self.plane_hit(ev.position().x(), ev.position().y())
+                if pivot is not None:
+                    self._rotating = {"pivot": pivot, "pixel": ev.position(), "azimuth": self.opts["azimuth"]}
             ev.accept()
             return
         super().mousePressEvent(ev)
@@ -142,7 +158,12 @@ class ScaledGLViewWidget(gl.GLViewWidget):
             return
         if self.top_down:
             last, self._pan_from = getattr(self, "_pan_from", None), ev.position()
-            if last is not None and ev.buttons():
+            rotating = getattr(self, "_rotating", None)
+            if rotating is not None and last is not None:
+                turn = (ev.position().x() - rotating["pixel"].x()) * TOP_ROTATE_DEG_PER_PX
+                self.turn_to(rotating["azimuth"] + turn, rotating["pivot"], rotating["pixel"],
+                             snap=bool(ev.modifiers() & Qt.ControlModifier))
+            elif last is not None and ev.buttons():
                 start, now = self.plane_hit(last.x(), last.y()), self.plane_hit(ev.position().x(), ev.position().y())
                 if start is not None and now is not None:
                     self.opts["center"] += QVector3D(*(start - now))
@@ -157,7 +178,7 @@ class ScaledGLViewWidget(gl.GLViewWidget):
             self.shift_handler("release", ev)
             return
         if self.top_down:
-            self._pan_from = None
+            self._pan_from = self._rotating = None
             ev.accept()
             return
         super().mouseReleaseEvent(ev)
@@ -196,6 +217,49 @@ class ScaledGLViewWidget(gl.GLViewWidget):
             self.opts["center"] = QVector3D(*(hit + (centre - hit) * factor))
         self.update()
 
+    def turn_to(self, azimuth, pivot, pixel, snap=False):
+        """Turn the top-down view to `azimuth` (degrees), keeping world point `pivot` at widget `pixel`."""
+        if snap:
+            base = self.top_base_azimuth
+            azimuth = base + round((azimuth - base) / TOP_SNAP_DEG) * TOP_SNAP_DEG
+        self.opts["azimuth"] = azimuth
+        now = self.plane_hit(pixel.x(), pixel.y())
+        if now is not None:
+            self.opts["center"] += QVector3D(*(np.asarray(pivot) - now))
+        self.update()
+
+    def screen_point(self, world):
+        """Widget pixel (x, y) of world point `world` (m)."""
+        w, h = max(1, self.width()), max(1, self.height())
+        viewport = (0, 0, w, h)
+        ndc = (self.projectionMatrix(viewport, viewport) * self.viewMatrix()).map(QVector3D(*world))
+        return QPointF((ndc.x() + 1.0) / 2.0 * w, (1.0 - ndc.y()) / 2.0 * h)
+
+    def x_arrow_angle(self):
+        """Screen angle (degrees, counter-clockwise from right) in which robot +X points."""
+        c = self.opts["center"]
+        centre = np.array([c.x(), c.y(), c.z()])
+        a, b = self.screen_point(centre), self.screen_point(centre + [self.opts["distance"] * 0.01, 0.0, 0.0])
+        return math.degrees(math.atan2(-(b.y() - a.y()), b.x() - a.x()))
+
+    def _paint_compass(self, painter):
+        rect = COMPASS_RECT
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(40, 43, 47, 220))
+        painter.drawRoundedRect(rect, 8, 8)
+        painter.save()
+        painter.translate(rect.center())
+        painter.rotate(-self.x_arrow_angle())  # Qt turns clockwise; the arrow is drawn pointing right.
+        painter.setPen(QPen(QColor(255, 80, 80), 2.5))
+        painter.drawLine(QPointF(-12, 0), QPointF(10, 0))
+        painter.setBrush(QColor(255, 80, 80))
+        painter.setPen(Qt.NoPen)
+        painter.drawPolygon([QPointF(15, 0), QPointF(7, -5), QPointF(7, 5)])
+        painter.restore()
+        painter.setPen(QColor(235, 240, 245))
+        painter.setFont(QFont("Segoe UI", 8, QFont.Bold))
+        painter.drawText(QRectF(rect.left() + 2, rect.top() + 1, 14, 14), Qt.AlignCenter, "X")
+
     def ray(self, x, y):
         """World-space (origin, unit direction) in metres through widget pixel (x, y)."""
         w, h = max(1, self.width()), max(1, self.height())
@@ -221,6 +285,13 @@ class ScaledGLViewWidget(gl.GLViewWidget):
 
     def paintGL(self):
         super().paintGL()
+        if self.top_down:
+            painter = QPainter(self)
+            try:
+                painter.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
+                self._paint_compass(painter)
+            finally:
+                painter.end()
         if not self.show_scale or self.width() < 120 or self.height() < 120:
             return
         scale = self.scale_bar()
@@ -338,6 +409,7 @@ class PlotLegend(QFrame):
 
 class RobotView(QWidget):
     """Live feedback and target poses with independent opacity controls."""
+    view_mode_changed = Signal(str, str)  # Previous mode, new mode ("3d" / "2d").
     def __init__(self, parent=None):
         super().__init__(parent)
         model_file = Path(__file__).resolve().parents[1] / "model" / "vp6242.urdf"
@@ -350,6 +422,7 @@ class RobotView(QWidget):
         self.reach_points_item = None
         self._target_collision_links = set()
         self.view_mode = "3d"
+        self.view.compass_clicked = self.fit_2d
         self.reset_camera()
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -803,13 +876,15 @@ class RobotView(QWidget):
         """3D: orbit freely, from the default camera. 2D: straight down, fitted to the drawing."""
         if mode not in VIEW_MODES:
             mode = "3d"
-        self.view_mode = mode
+        previous, self.view_mode = self.view_mode, mode
         self.view.top_down = mode == "2d"
         self.mode_buttons[mode].setChecked(True)
         if mode == "2d":
             self.fit_2d()
         else:
             self.reset_camera()
+        if mode != previous:
+            self.view_mode_changed.emit(previous, mode)
 
     def reset_camera(self):
         self.view.opts.update(distance=0.9, elevation=22, azimuth=42, center=QVector3D(0.0, 0.0, 0.28),
@@ -819,19 +894,27 @@ class RobotView(QWidget):
     def fit_2d(self):
         """Look straight down at the paper outline (or the work area without a drawing) and fill the view."""
         outline = self.__dict__.get("_plotter_data", {}).get("outline")
-        if outline is not None and len(outline):
+        azimuth = 180.0  # No drawing: robot X up.
+        if outline is not None and len(outline) >= 4:
             points = np.asarray(outline, dtype=float).reshape(-1, 3) / 1000.0
-            low, high = points.min(axis=0), points.max(axis=0)
+            # The drawing's own X (the outline's first side) runs to the right, as in the file.
+            side = points[1, :2] - points[0, :2]
+            if np.linalg.norm(side) > 1e-9:
+                azimuth = math.degrees(math.atan2(side[1], side[0])) - 90.0
         else:
-            low, high = np.array([0.0, -0.4, 0.0]), np.array([0.6, 0.4, 0.0])
-        centre = (low + high) / 2
+            points = np.array([[0.0, -0.4, 0.0], [0.6, 0.4, 0.0]])
+        # Screen right and up in the world for this azimuth (pyqtgraph: right = azimuth + 90 deg).
+        turn = math.radians(azimuth + 90.0)
+        right, up = np.array([math.cos(turn), math.sin(turn)]), np.array([-math.sin(turn), math.cos(turn)])
+        across, along = points[:, :2] @ right, points[:, :2] @ up
+        centre_xy = right * (across.min() + across.max()) / 2 + up * (along.min() + along.max()) / 2
+        centre = np.array([*centre_xy, (points[:, 2].min() + points[:, 2].max()) / 2])
         aspect = max(self.view.width(), 1) / max(self.view.height(), 1)
-        # Robot X runs up the screen and Y across; the lens angle is horizontal.
-        across, up = high[1] - low[1], high[0] - low[0]
-        width = max(across, up * aspect) * TOP_FIT_MARGIN
+        width = max(np.ptp(across), np.ptp(along) * aspect) * TOP_FIT_MARGIN  # The lens angle is horizontal.
         distance = max(width, 0.01) / (2 * math.tan(math.radians(TOP_FOV_DEG) / 2))
         distance = min(max(distance, TOP_MIN_DISTANCE), TOP_MAX_DISTANCE)
-        self.view.opts.update(center=QVector3D(*centre), distance=distance, elevation=90.0, azimuth=180.0,
+        self.view.top_base_azimuth = azimuth
+        self.view.opts.update(center=QVector3D(*centre), distance=distance, elevation=90.0, azimuth=azimuth,
                               fov=TOP_FOV_DEG)
         self.view.update()
 

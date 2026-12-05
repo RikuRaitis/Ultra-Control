@@ -56,8 +56,10 @@
   "SHOW_JOINT_CENTERS": false,
   "SHOW_TCP_AXES": false,
   "SELF_COLLISION_GUARD_ENABLED": true,
-  "LIVE_ROBOT_OPACITY": 0.0,
-  "TARGET_ROBOT_OPACITY": 0.0,
+  "LIVE_ROBOT_OPACITY": 0.72,
+  "TARGET_ROBOT_OPACITY": 0.31,
+  "LIVE_ROBOT_OPACITY_2D": 0.0,
+  "TARGET_ROBOT_OPACITY_2D": 0.0,
   "TOOL_DOWN_AXIS": 0,
   "ROBSLAVE_STOP_TIMEOUT_SECONDS": 5.0,
   "SHOW_TOOL_AXES": false,
@@ -151,12 +153,13 @@
   "SHOW_SCALE_BAR": false,
   "SHOW_LEGEND": true,
   "LEGEND_HIDDEN": [
-    "drawing_line",
+    "drawing_arc",
+    "drawing_curve",
     "move_arc",
     "move_linear",
     "move_spline"
   ],
   "SHOW_VIEW_SETTINGS": true,
-  "VIEW_MODE": "2d",
+  "VIEW_MODE": "3d",
   "SHOW_PLOT": true
 }

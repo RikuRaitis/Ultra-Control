@@ -96,6 +96,58 @@ class ViewModeTests(unittest.TestCase):
         self.assertAlmostEqual(self.gl.opts["fov"], 60.0)
         self.assertAlmostEqual(self.gl.opts["distance"], 0.9)
 
+    def drag(self, button, start, end, modifiers=Qt.NoModifier):
+        from PySide6.QtGui import QMouseEvent
+        for kind, at, buttons in ((QMouseEvent.MouseButtonPress, start, button), (QMouseEvent.MouseMove, end, button),
+                                  (QMouseEvent.MouseButtonRelease, end, Qt.NoButton)):
+            event = QMouseEvent(kind, QPointF(*at), QPointF(*at), button, buttons, modifiers)
+            {QMouseEvent.MouseButtonPress: self.gl.mousePressEvent, QMouseEvent.MouseMove: self.gl.mouseMoveEvent,
+             QMouseEvent.MouseButtonRelease: self.gl.mouseReleaseEvent}[kind](event)
+
+    def test_2d_fit_lines_up_with_the_drawing(self):
+        # The drawing turned 90 degrees: its own X (first outline side) runs along robot +Y.
+        turned = [[300 - (y - 50), 50 + (x - 300), z] for x, y, z in OUTLINE]
+        self.view.set_plotter_layer("outline", turned)
+        self.view.set_view_mode("2d")
+        centre = self.centre()
+        right = self.gl.plane_hit(500, 300) - centre  # Screen right, from the view centre.
+        np.testing.assert_allclose(right[:2] / np.linalg.norm(right[:2]), [0.0, 1.0], atol=1e-3)
+        np.testing.assert_allclose(centre, [0.3, 0.05, 0.1], atol=1e-9)
+        self.assertAlmostEqual(self.gl.x_arrow_angle(), -90.0, places=3)  # Robot X points down the screen.
+
+    def test_right_drag_turns_around_the_pressed_point(self):
+        self.view.set_plotter_layer("outline", OUTLINE)
+        self.view.set_view_mode("2d")
+        azimuth, pivot = self.gl.opts["azimuth"], self.gl.plane_hit(500, 200)
+        self.drag(Qt.RightButton, (500, 200), (550, 260))
+        self.assertAlmostEqual(self.gl.opts["azimuth"], azimuth + 50 * 0.4)
+        np.testing.assert_allclose(self.gl.plane_hit(500, 200), pivot, atol=1e-4)  # The pressed point stays put.
+        self.assertAlmostEqual(self.gl.opts["elevation"], 90.0)
+
+    def test_ctrl_right_drag_snaps_from_the_fitted_angle(self):
+        self.view.set_plotter_layer("outline", OUTLINE)
+        self.view.set_view_mode("2d")
+        base = self.gl.opts["azimuth"]
+        self.drag(Qt.RightButton, (400, 300), (455, 300), Qt.ControlModifier)  # 22 degrees -> 15.
+        self.assertAlmostEqual(self.gl.opts["azimuth"], base + 15.0)
+
+    def test_left_drag_still_pans(self):
+        self.view.set_view_mode("2d")
+        azimuth, grabbed = self.gl.opts["azimuth"], self.gl.plane_hit(300, 300)
+        self.drag(Qt.LeftButton, (300, 300), (360, 340))
+        self.assertAlmostEqual(self.gl.opts["azimuth"], azimuth)
+        np.testing.assert_allclose(self.gl.plane_hit(360, 340), grabbed, atol=1e-4)
+
+    def test_compass_click_refits(self):
+        self.view.set_plotter_layer("outline", OUTLINE)
+        self.view.set_view_mode("2d")
+        fitted = (self.gl.opts["azimuth"], self.gl.opts["distance"], *self.centre())
+        self.drag(Qt.RightButton, (500, 200), (600, 200))
+        self.gl.zoom_at(300, 300, 0.5)
+        self.drag(Qt.LeftButton, (30, 80), (30, 80))  # On the compass under the 3D / 2D switch.
+        np.testing.assert_allclose((self.gl.opts["azimuth"], self.gl.opts["distance"], *self.centre()), fitted,
+                                   atol=1e-9)
+
     def test_unknown_saved_mode_falls_back_to_3d(self):
         self.view.set_view_mode("top")
         self.assertEqual(self.view.view_mode, "3d")

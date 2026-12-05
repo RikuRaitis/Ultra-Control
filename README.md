@@ -151,11 +151,15 @@ preferences and are not restored.
     height, ↺ sets it to that height, and in Jog mode the pen moves straight up or down
     to it (X/Y and orientation kept), so the pen can be lowered onto the paper here.
   - **2D view:** the **3D / 2D** switch in the view's top-left corner sets the camera.
-    *2D* looks straight down at the paper with a narrow lens and fits the drawing area;
-    dragging (any button) moves the view, the wheel zooms towards the cursor (down to a
-    view about 1 cm wide) and clicking *2D* again refits. *3D* orbits freely; clicking it
-    resets the 3D camera. The robot stays visible in 2D (use the opacity sliders to hide
-    it) and the last mode is saved (`VIEW_MODE`). While plotting, the pen tip's actual
+    *2D* looks straight down at the paper with a narrow lens and fits the drawing area,
+    turned so the drawing reads as in the file (its X to the right, also when the paper
+    is rotated on the table). Left or middle drag moves the view, right drag turns it
+    around the pressed point (with Ctrl in 15° steps from the fitted angle), and the
+    wheel zooms towards the cursor (down to a view about 1 cm wide). A compass under the
+    switch shows which way robot X points; clicking it or *2D* again refits. *3D* orbits freely; clicking it
+    resets the 3D camera. The robot stays visible in 2D; each mode keeps its own robot
+    opacities (`LIVE_ROBOT_OPACITY` / `TARGET_ROBOT_OPACITY` for 3D, the same keys with
+    `_2D` for 2D), so the sliders switch with the mode. The last mode is saved (`VIEW_MODE`). While plotting, the pen tip's actual
     track from the robot's feedback is shown in orange. Free curves and arcs are drawn
     as curves (a smooth curve through the free-curve points, the circle through an arc's
     points), in the view and in the simulation. The feedback comes
