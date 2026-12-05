@@ -234,6 +234,29 @@ def svg_paths(data):
 
 
 # ----- DXF -----
+BINARY_DXF_SENTINEL = b"AutoCAD Binary DXF"
+
+
+def _read_dxf(data):
+    """The ezdxf document from ASCII or binary DXF bytes, repairing what it can.
+    ezdxf's recover module reads only ASCII; binary DXF goes through ezdxf.readfile()
+    (which detects it) from a temporary file."""
+    import ezdxf
+    from ezdxf import recover
+
+    if not data.startswith(BINARY_DXF_SENTINEL):
+        return recover.read(io.BytesIO(data))[0]
+    import os
+    import tempfile
+    handle, name = tempfile.mkstemp(suffix=".dxf")
+    try:
+        with os.fdopen(handle, "wb") as file:
+            file.write(data)
+        return ezdxf.readfile(name)
+    finally:
+        os.unlink(name)
+
+
 def parse_dxf(data):
     """(strokes in mm, skipped counts) from ASCII or binary DXF bytes."""
     from ezdxf import recover
@@ -241,7 +264,7 @@ def parse_dxf(data):
     from ezdxf.path import make_path
 
     try:
-        doc, _auditor = recover.read(io.BytesIO(data))
+        doc = _read_dxf(data)
     except Exception as exc:  # DXFStructureError and others from broken files.
         raise DrawingError(f"Not a readable DXF file: {exc}") from exc
     units = doc.header.get("$INSUNITS", 0)
@@ -280,7 +303,7 @@ def dxf_paths(data):
     from ezdxf.path import Command, make_path
 
     try:
-        doc, _auditor = recover.read(io.BytesIO(data))
+        doc = _read_dxf(data)
     except Exception:
         return []
     scale_mm = DXF_UNITS_MM.get(doc.header.get("$INSUNITS", 0))

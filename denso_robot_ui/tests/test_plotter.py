@@ -89,6 +89,21 @@ class DrawingTests(unittest.TestCase):
         # The block's line, rotated 90° and inserted at (20, 0) cm.
         np.testing.assert_allclose(strokes[4], [[200, 0], [200, 10]], atol=1e-6)
 
+    def test_binary_dxf_and_sample_files(self):
+        testdata = Path(__file__).resolve().parents[1] / "testdata"
+        binary = testdata / "ezdxf" / "bin_dxf_r12.dxf"
+        self.assertTrue(binary.read_bytes().startswith(b"AutoCAD Binary DXF"))
+        drawing = load_drawing(binary)
+        self.assertEqual(len(drawing.strokes), 3)
+        self.assertEqual(len(drawing.paths), 3)  # Exact free-curve segments too.
+        with self.assertRaisesRegex(DrawingError, "No lines"):  # Binary, read, but only a TEXT.
+            load_drawing(testdata / "ezdxf" / "bin_dxf_r2000.dxf")
+        # Every sample with lines loads (from ezdxf, MIT, and an involute gear, CC0).
+        for name, strokes in (("ezdxf/forms.dxf", 40), ("ezdxf/usa.dxf", 59), ("ezdxf/POLI-ALL210_12.DXF", 30),
+                              ("ezdxf/6_closed_loop_with_arcs.dxf", 11), ("ezdxf/AC1003_LINE_Example.dxf", 22),
+                              ("involute-gear-20-teeth.dxf", 410)):
+            self.assertEqual(len(load_drawing(testdata / name).strokes), strokes, name)
+
     def test_load_errors(self):
         with tempfile.TemporaryDirectory() as directory:
             for name, data in (("a.txt", b"x"), ("b.svg", b"<html/>"), ("c.svg", b"<svg"),
