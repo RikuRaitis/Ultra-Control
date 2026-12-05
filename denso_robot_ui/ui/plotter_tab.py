@@ -26,24 +26,6 @@ LOG = logging.getLogger(__name__)
 PEN_AXES = (("Tool Z", 2), ("Tool X", 0), ("Tool Y", 1))
 PEN_AXIS_MATCH_DEG = 30.0  # Set zero picks the tool axis within this of straight into the paper.
 SIM_FRAME_MS = 30
-# Plot colours, one entry per line (shown in the 3D view while a toolpath is there).
-LEGEND_ROWS = (
-    ("#ffcc00", "#fff099", "■", "Line (Move L)"),
-    ("#ff33d9", "#ffb8f5", "■", "Arc (Move C)"),
-    ("#00b3ff", "#9ee6ff", "■", "Free curve (Move S)"),
-    ("#9aa5b3", None, "▬", "Travel move (pen up)"),
-    ("#4dff66", None, "●", "Pen down"),
-    ("#ff7340", None, "●", "Pen up"),
-    ("#ffffff", None, "●", "Full stop"),
-    ("#a6a6b3", None, "●", "Move change without stopping"),
-    ("#b373ff", None, "▬", "Simulated pen"),
-    ("#ff8c1a", None, "▬", "Actual pen track (feedback)"),
-)
-LEGEND = ("<table cellspacing=0 cellpadding=1>"
-          + "".join(f'<tr><td><span style="color:{bright}">{mark}</span>'
-                    + (f'<span style="color:{light}">{mark}</span>' if light else "")
-                    + f"</td><td>&nbsp;{text}</td></tr>" for bright, light, mark, text in LEGEND_ROWS)
-          + '</table><span style="color:#aab">Moves alternate bright and light.</span>')
 WHEEL_SCALE_STEP = 1.05  # Per wheel notch with Shift.
 MAX_STORED_BYTES = 5_000_000  # Larger drawings are not copied into settings.json.
 PLOT_KINDS = ("Plot", "Move to plot start")
@@ -158,7 +140,6 @@ class PlotterTab(QWidget):
         self.timeline = None
         self._plot_started = None
         self.actual_trail = []  # Pen tip positions (mm) from the robot's feedback during a plot.
-        self.top_view = None
         self.sim_timer = QTimer(self)
         self.sim_timer.setInterval(SIM_FRAME_MS)
         self.sim_timer.timeout.connect(self._sim_step)
@@ -284,10 +265,6 @@ class PlotterTab(QWidget):
             "least wrist travel. Nothing moves. Then Simulate or Execute (Motion box) plays or plots it."))
         self.start_button = QPushButton(self.tr("Go to start"))
         self.start_button.setToolTip(self.tr("Joint move to the toolpath start, at the safe height above the first line."))
-        self.top_view_button = QPushButton(self.tr("Top view"))
-        self.top_view_button.setToolTip(self.tr("Open a separate top view of the paper: the drawing, the planned "
-                                                "moves and, while plotting, the pen tip's actual track (orange)."))
-        self.top_view_button.clicked.connect(self.open_top_view)
         self.show_search = QCheckBox(self.tr("Show pen-angle search"))
         self.show_search.setChecked(bool(getattr(config, "PLOTTER_SHOW_SEARCH", False)))
         self.show_search.setToolTip(self.tr(
@@ -296,7 +273,7 @@ class PlotterTab(QWidget):
             "gets a quick check of the move targets; the one with the least wrist travel is then solved at "
             "every waypoint. Much slower than normal."))
         buttons = FlowLayout()
-        for widget in (self.generate_button, self.show_search, self.start_button, self.top_view_button):
+        for widget in (self.generate_button, self.show_search, self.start_button):
             buttons.addWidget(widget)
         t.addLayout(buttons, 0, 0, 2, 2)
         self.track_status = QLabel(self.tr("Load a drawing to start."))
@@ -311,7 +288,6 @@ class PlotterTab(QWidget):
         self.estimate_label.setToolTip(self.tr("Simulate plays the toolpath with the same timing. Calibrated on this "
                                                "robot with the Suunto logo: within about 1 s at 10% and 100% speed."))
         t.addWidget(self.estimate_label, 4, 0, 1, 2)
-        self.view.set_legend_text(LEGEND)  # Shown in the 3D view while a toolpath is there.
         layout.addWidget(run_box)
 
         self.advanced_button = QToolButton()
@@ -483,7 +459,11 @@ class PlotterTab(QWidget):
         self.file_label.setText(f"{self.drawing.name}: {len(self.drawing.strokes)} lines, "
                                 f"{width:.1f} × {height:.1f} mm{scaled}"
                                 + (f"\n{self.tr('Skipped (not supported)')}: {skipped}" if skipped else ""))
-        self.view.set_plotter_layer("drawing", place(self.drawing.strokes, self.drawing.center, placement))
+        if self.drawing.paths:  # Each segment with its type (line, arc, curve), coloured by type.
+            runs = [run for path in place_paths(self.drawing.paths, self.drawing.center, placement) for run in path]
+        else:
+            runs = place(self.drawing.strokes, self.drawing.center, placement)
+        self.view.set_plotter_layer("drawing", runs)
         self.view.set_plotter_layer("outline", outline(self.drawing.size, placement))
 
     def _tool_pose(self):
@@ -871,7 +851,7 @@ class PlotterTab(QWidget):
         self._plot_started = time.monotonic()
 
     def record_actual(self, joints):
-        """Feedback while plotting: extend the pen tip's actual track (main and top view)."""
+        """Feedback while plotting: extend the pen tip's actual track."""
         if not self.plotting:
             return
         names = (f"joint{i}" for i in range(1, 7))
@@ -881,16 +861,6 @@ class PlotterTab(QWidget):
         self.actual_trail.append(tip)
         if len(self.actual_trail) >= 2:
             self.view.set_plotter_layer("actual_trail", np.array(self.actual_trail))
-
-    def open_top_view(self):
-        from .plot_view import PlotTopView
-        if self.top_view is None:
-            self.top_view = PlotTopView(self.window)
-            self.view.add_plotter_mirror(self.top_view)
-        self.top_view.show()
-        self.top_view.raise_()
-        self.top_view.activateWindow()
-        self.top_view.fit()
 
     def run_ended(self, kind, text, problem):
         """A run ended. A plot that stopped on a problem (not the user's Stop) is shown

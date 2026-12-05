@@ -452,20 +452,24 @@ class PlotterTabTests(unittest.TestCase):
         self.assertEqual(plotter.track_status.text(), "Move to plot start complete")
         self.assertEqual(paths, ["joint"])
         np.testing.assert_allclose(window.snapshot.joints, plotter.solution.joints[0], atol=0.1)
-        plotter.open_top_view()  # Mirrors the plotter layers; the robot is not drawn there.
-        top = plotter.top_view
-        self.assertTrue(top.isVisible())
-        self.assertTrue(top.items["drawing"].visible() and top.items["track_moves"].visible())
-        self.assertAlmostEqual(top.view.opts["elevation"], 90.0)
-        from PySide6.QtCore import QPointF
+        view = self.window.robot_view
+        view.set_view_mode("2d")  # Straight down at the paper, fitted to the drawing.
+        self.assertTrue(view.view.top_down and view.mode_buttons["2d"].isChecked())
+        self.assertAlmostEqual(view.view.opts["elevation"], 90.0)
+        outline = np.asarray(view._plotter_data["outline"], dtype=float) / 1000.0
+        centre = view.view.opts["center"]
+        np.testing.assert_allclose([centre.x(), centre.y()], (outline.min(axis=0) + outline.max(axis=0))[:2] / 2,
+                                   atol=1e-6)
         from PySide6.QtGui import QMouseEvent
-        centre = top.view.opts["center"]; before = (centre.x(), centre.y())
+        before = (centre.x(), centre.y())
         for kind, x in ((QMouseEvent.MouseButtonPress, 100), (QMouseEvent.MouseMove, 150)):
             event = QMouseEvent(kind, QPointF(x, 100), QPointF(x, 100), Qt.LeftButton, Qt.LeftButton, Qt.NoModifier)
-            (top.view.mousePressEvent if x == 100 else top.view.mouseMoveEvent)(event)
-        centre = top.view.opts["center"]
+            (view.view.mousePressEvent if x == 100 else view.view.mouseMoveEvent)(event)
+        view.view.mouseReleaseEvent(QMouseEvent(QMouseEvent.MouseButtonRelease, QPointF(150, 100), QPointF(150, 100),
+                                                Qt.LeftButton, Qt.NoButton, Qt.NoModifier))
+        centre = view.view.opts["center"]
         self.assertGreater(centre.y() - before[1], 0)  # Dragging right pans: the paper follows the mouse.
-        self.assertAlmostEqual(top.view.opts["elevation"], 90.0)  # Still straight down.
+        self.assertAlmostEqual(view.view.opts["elevation"], 90.0)  # Still straight down.
         plotter.plot_or_stop()
         self.assertTrue(plotter.plotting)
         self.assertFalse(plotter.setup_boxes[1].isEnabled())
@@ -477,13 +481,12 @@ class PlotterTabTests(unittest.TestCase):
         np.testing.assert_allclose(window.snapshot.joints, plotter.solution.joints[-1], atol=0.1)
         self.assertTrue(plotter.setup_boxes[1].isEnabled())
         self.assertTrue(self.window.robot_view.plotter_items["sim_trail"].visible())
-        # The pen tip's actual track from feedback, in both views, along the drawn square.
+        # The pen tip's actual track from feedback, along the drawn square.
         self.assertGreater(len(plotter.actual_trail), 5)
         self.assertTrue(self.window.robot_view.plotter_items["actual_trail"].visible())
-        self.assertTrue(top.items["actual_trail"].visible())
         drawn = np.array(plotter.actual_trail)
         self.assertLess(np.abs(drawn[:, 2] - plotter.place_spins["z"].value()).min(), 0.5)
-        top.close()
+        view.set_view_mode("3d")
 
     def test_continuous_plot_queues_moves_along_a_curve(self):
         window, plotter = self.window, self.plotter

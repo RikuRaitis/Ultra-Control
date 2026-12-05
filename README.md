@@ -68,9 +68,13 @@ preferences and are not restored.
   and the TCP marker, each separately for the actual robot and the target preview; joint
   centres, points and path, the Plotter's layers (*Plot*), grid arrows, the scale panel
   and the plot legend; both
-  opacity sliders and Reset 3D camera. The TCP marker is a red ball at the Cartesian
+  opacity sliders. The TCP marker is a red ball at the Cartesian
   point (TCP or flange, as chosen on the Angles & target tab). The
-  legend (plot colours) is shown in the lower right while a plotter track is in view.
+  legend (plot colours) is shown in the lower right while a drawing or plotter track is
+  in view. The drawing is coloured by segment type (line green, arc teal, other curve
+  periwinkle) and the moves by command (Move L yellow, Move C pink, Move S blue); each
+  type alternates a bright and a light shade. Clicking a legend row hides or shows that
+  type (an X marks hidden types); the hidden types are saved (`LEGEND_HIDDEN`).
 - At shutdown the robot's last known joints are saved (`LAST_ROBOT_JOINTS`) and shown
   at the next start until the controller reports. They are a preview only: never
   sent to the robot, and the first feedback replaces them.
@@ -146,13 +150,15 @@ preferences and are not restored.
     same component as the Angles & target rows): its actual value is the pen tip's
     height, ↺ sets it to that height, and in Jog mode the pen moves straight up or down
     to it (X/Y and orientation kept), so the pen can be lowered onto the paper here.
-  - **Top view** opens a separate window looking straight down at the paper: the
-    drawing, the planned moves (coloured by command) and, while plotting, the pen tip's
-    actual track from the robot's feedback (orange; also in the main view). Robot X
-    points up and Y left; dragging pans (the camera always looks straight down), the
-    wheel zooms and *Fit to paper* frames the drawing area. Free curves and arcs are
-    drawn as curves (a smooth curve through the free-curve points, the circle through
-    an arc's points), here, in the main view and in the simulation. The feedback comes
+  - **2D view:** the **3D / 2D** switch in the view's top-left corner sets the camera.
+    *2D* looks straight down at the paper with a narrow lens and fits the drawing area;
+    dragging (any button) moves the view, the wheel zooms towards the cursor (down to a
+    view about 1 cm wide) and clicking *2D* again refits. *3D* orbits freely; clicking it
+    resets the 3D camera. The robot stays visible in 2D (use the opacity sliders to hide
+    it) and the last mode is saved (`VIEW_MODE`). While plotting, the pen tip's actual
+    track from the robot's feedback is shown in orange. Free curves and arcs are drawn
+    as curves (a smooth curve through the free-curve points, the circle through an arc's
+    points), in the view and in the simulation. The feedback comes
     from polling (about 20 per second), so at high speed the track shows how far the
     pen falls behind or cuts corners compared with the plan.
   - **Pen**: *Pen-up height* and *Safe height* set the pen-up heights.

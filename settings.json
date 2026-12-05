@@ -56,9 +56,9 @@
   "SHOW_JOINT_CENTERS": false,
   "SHOW_TCP_AXES": false,
   "SELF_COLLISION_GUARD_ENABLED": true,
-  "LIVE_ROBOT_OPACITY": 1.0,
-  "TARGET_ROBOT_OPACITY": 1.0,
-  "TOOL_DOWN_AXIS": 2,
+  "LIVE_ROBOT_OPACITY": 0.0,
+  "TARGET_ROBOT_OPACITY": 0.0,
+  "TOOL_DOWN_AXIS": 0,
   "ROBSLAVE_STOP_TIMEOUT_SECONDS": 5.0,
   "SHOW_TOOL_AXES": false,
   "SHOW_POINTS": false,
@@ -96,7 +96,7 @@
     "rx": 0.0,
     "ry": 0.0,
     "rz": 90.0,
-    "scale": 3.0
+    "scale": 1.933
   },
   "PLOTTER_PEN_AXIS": 0,
   "PLOTTER_START_LIFT_MM": 5.0,
@@ -150,6 +150,13 @@
   "SHOW_WORLD_AXES": false,
   "SHOW_SCALE_BAR": false,
   "SHOW_LEGEND": true,
+  "LEGEND_HIDDEN": [
+    "drawing_line",
+    "move_arc",
+    "move_linear",
+    "move_spline"
+  ],
   "SHOW_VIEW_SETTINGS": true,
+  "VIEW_MODE": "2d",
   "SHOW_PLOT": true
 }

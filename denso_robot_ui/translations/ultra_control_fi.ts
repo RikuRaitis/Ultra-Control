@@ -180,16 +180,6 @@
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location filename="../ui/plotter_tab.py" line="287"/>
-        <source>Top view</source>
-        <translation type="unfinished"></translation>
-    </message>
-    <message>
-        <location filename="../ui/plotter_tab.py" line="288"/>
-        <source>Open a separate top view of the paper: the drawing, the planned moves and, while plotting, the pen tip&apos;s actual track (orange).</source>
-        <translation type="unfinished"></translation>
-    </message>
-    <message>
         <location filename="../ui/plotter_tab.py" line="291"/>
         <source>Show pen-angle search</source>
         <translation type="unfinished"></translation>

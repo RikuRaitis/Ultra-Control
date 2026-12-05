@@ -11,7 +11,7 @@ from pyqtgraph.opengl.GLGraphicsItem import GLOptions
 from OpenGL.GL import GL_LEQUAL, GL_LESS, GL_POLYGON_OFFSET_FILL
 from PySide6.QtGui import QVector3D, QColor, QFont, QPainter, QPen
 from PySide6.QtCore import Qt, QPointF, QRectF
-from PySide6.QtWidgets import QWidget, QVBoxLayout, QPushButton, QLabel
+from PySide6.QtWidgets import QButtonGroup, QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
 from .robot_model import VP6242Model, tool_pose
 
@@ -37,6 +37,13 @@ MOVE_COLORS = {
     "arc": ((1.0, 0.2, 0.85, 1.0), (1.0, 0.72, 0.96, 1.0)),      # Move C: bright / light pink.
     "spline": ((0.0, 0.7, 1.0, 1.0), (0.62, 0.9, 1.0, 1.0)),     # Move S: bright / light blue.
 }
+# Drawing segments (SVG / DXF) by type, a bright and a light shade each, alternating like the moves.
+DRAWING_COLORS = {
+    "line": ((0.4, 1.0, 0.3, 0.95), (0.76, 1.0, 0.7, 0.95)),       # Straight line: bright / light green.
+    "arc": ((0.1, 0.85, 0.77, 0.95), (0.64, 0.96, 0.93, 0.95)),    # Circular arc: bright / light teal.
+    "curve": ((0.48, 0.61, 1.0, 0.95), (0.78, 0.83, 1.0, 0.95)),   # Other curve: bright / light periwinkle.
+}
+DRAWING_DISPLAY_STRIDE = 5  # Curve samples are 0.02 mm apart; every 5th (0.1 mm) is plenty on screen.
 JOIN_COLOR = (0.65, 0.65, 0.7, 1.0)  # Where one move flows into the next without stopping.
 PEN_DOWN_COLOR = (0.3, 1.0, 0.4, 1.0)
 PEN_UP_COLOR = (1.0, 0.45, 0.25, 1.0)
@@ -46,6 +53,34 @@ TOOL_TIP_RADIUS_M = 0.004
 ACTUAL_TRAIL_COLOR = (1.0, 0.55, 0.1, 1.0)  # The pen tip's actual track while plotting (feedback).
 SEARCH_TRAIL_COLOR = (0.2, 1.0, 0.85, 1.0)  # Track generation: waypoints solved for the angle being tried.
 SEARCH_FAIL_COLOR = (1.0, 0.15, 0.15, 1.0)
+# 2D mode: a narrow lens looking straight down is close to a flat plan of the paper.
+TOP_FOV_DEG = 8.0
+TOP_FIT_MARGIN = 1.15                     # The paper outline plus this much around it fills the view.
+TOP_MIN_DISTANCE = 0.01 / (2 * math.tan(math.radians(TOP_FOV_DEG) / 2))  # About a 1 cm wide view.
+TOP_MAX_DISTANCE = 3.0 / (2 * math.tan(math.radians(TOP_FOV_DEG) / 2))   # About a 3 m wide view.
+DEFAULT_FOV_DEG = 60.0
+VIEW_MODES = ("3d", "2d")
+# Plot legend rows: key, colours (bright and light for alternating types), mark, text.
+# Clicking a row hides or shows what it stands for.
+LEGEND_ENTRIES = (
+    ("move_linear", MOVE_COLORS["linear"], "square", "Line (Move L)"),
+    ("move_arc", MOVE_COLORS["arc"], "square", "Arc (Move C)"),
+    ("move_spline", MOVE_COLORS["spline"], "square", "Free curve (Move S)"),
+    ("drawing_line", DRAWING_COLORS["line"], "square", "Drawing: line"),
+    ("drawing_arc", DRAWING_COLORS["arc"], "square", "Drawing: arc"),
+    ("drawing_curve", DRAWING_COLORS["curve"], "square", "Drawing: curve"),
+    ("travel", (TRACK_UP_COLOR,), "bar", "Travel move (pen up)"),
+    ("pen_down", (PEN_DOWN_COLOR,), "dot", "Pen down"),
+    ("pen_up", (PEN_UP_COLOR,), "dot", "Pen up"),
+    ("stops", (STOP_COLOR,), "dot", "Full stop"),
+    ("joins", (JOIN_COLOR,), "dot", "Move change without stopping"),
+    ("sim", (SIM_TRAIL_COLOR,), "bar", "Simulated pen"),
+    ("actual", (ACTUAL_TRAIL_COLOR,), "bar", "Actual pen track (feedback)"),
+)
+LEGEND_KEYS = tuple(entry[0] for entry in LEGEND_ENTRIES)
+# Plotter layer -> the legend row that hides it (the moves and the drawing go by type instead).
+LAYER_LEGEND = {"track_up": "travel", "pen_down": "pen_down", "pen_up": "pen_up", "stops": "stops",
+                "joins": "joins", "sim_trail": "sim", "sim_pen": "sim", "actual_trail": "actual"}
 
 
 def _register_robot_lighting():
@@ -78,9 +113,14 @@ class ScaledGLViewWidget(gl.GLViewWidget):
 
     With Shift held, mouse events go to `shift_handler(kind, event)` (kind: press,
     move, release, wheel) instead of the camera, if a handler is set.
+
+    With `top_down` set (2D mode), the camera keeps looking straight down: dragging
+    with any button pans so the plane at the view centre follows the mouse, and the
+    wheel zooms towards the cursor.
     """
     shift_handler = None
     show_scale = True  # The scale panel in the lower left corner.
+    top_down = False
 
     def _shift(self, ev):
         return self.shift_handler is not None and bool(ev.modifiers() & Qt.ShiftModifier)
@@ -90,11 +130,24 @@ class ScaledGLViewWidget(gl.GLViewWidget):
         if self._handling and self.shift_handler("press", ev):
             return
         self._handling = False
+        if self.top_down:
+            self._pan_from = ev.position()
+            ev.accept()
+            return
         super().mousePressEvent(ev)
 
     def mouseMoveEvent(self, ev):
         if getattr(self, "_handling", False):
             self.shift_handler("move", ev)
+            return
+        if self.top_down:
+            last, self._pan_from = getattr(self, "_pan_from", None), ev.position()
+            if last is not None and ev.buttons():
+                start, now = self.plane_hit(last.x(), last.y()), self.plane_hit(ev.position().x(), ev.position().y())
+                if start is not None and now is not None:
+                    self.opts["center"] += QVector3D(*(start - now))
+                    self.update()
+            ev.accept()
             return
         super().mouseMoveEvent(ev)
 
@@ -103,12 +156,45 @@ class ScaledGLViewWidget(gl.GLViewWidget):
             self._handling = False
             self.shift_handler("release", ev)
             return
+        if self.top_down:
+            self._pan_from = None
+            ev.accept()
+            return
         super().mouseReleaseEvent(ev)
 
     def wheelEvent(self, ev):
         if self._shift(ev) and self.shift_handler("wheel", ev):
             return
+        if self.top_down:
+            delta = ev.angleDelta().y() or ev.angleDelta().x()
+            self.zoom_at(ev.position().x(), ev.position().y(), 0.999 ** delta)
+            ev.accept()
+            return
         super().wheelEvent(ev)
+
+    def keyPressEvent(self, ev):
+        if self.top_down:  # The arrow keys would orbit the camera away from straight down.
+            ev.ignore()
+            return
+        super().keyPressEvent(ev)
+
+    def plane_hit(self, x, y):
+        """World point (m) under widget pixel (x, y) on the horizontal plane through the view centre."""
+        origin, direction = self.ray(x, y)
+        if abs(direction[2]) < 1e-9:
+            return None
+        return origin + direction * ((self.opts["center"].z() - origin[2]) / direction[2])
+
+    def zoom_at(self, x, y, factor):
+        """Scale the camera distance by `factor` (within the 2D limits), keeping the point under (x, y) still."""
+        distance = self.opts["distance"]
+        factor = min(max(distance * factor, TOP_MIN_DISTANCE), TOP_MAX_DISTANCE) / distance
+        hit = self.plane_hit(x, y)
+        self.opts["distance"] = distance * factor
+        if hit is not None:
+            centre = np.array([self.opts["center"].x(), self.opts["center"].y(), self.opts["center"].z()])
+            self.opts["center"] = QVector3D(*(hit + (centre - hit) * factor))
+        self.update()
 
     def ray(self, x, y):
         """World-space (origin, unit direction) in metres through widget pixel (x, y)."""
@@ -165,6 +251,91 @@ class ScaledGLViewWidget(gl.GLViewWidget):
             painter.end()
 
 
+class LegendSwatch(QWidget):
+    """The colour marks of one legend row; a hidden row gets an X over them."""
+    SIZE = 12
+
+    def __init__(self, colors, mark, parent=None):
+        super().__init__(parent)
+        self.colors, self.mark, self.hidden = colors, mark, False
+        self.setFixedSize(2 * (self.SIZE + 2), self.SIZE + 4)
+
+    def paintEvent(self, _event):
+        painter = QPainter(self)
+        try:
+            painter.setRenderHint(QPainter.Antialiasing)
+            painter.setPen(Qt.NoPen)
+            s, top = self.SIZE, 2
+            for index, color in enumerate(self.colors):
+                painter.setBrush(QColor.fromRgbF(*color[:3], 1.0))
+                left = 1 + index * (s + 2)
+                if self.mark == "dot":
+                    painter.drawEllipse(QRectF(left + 2, top + 2, s - 4, s - 4))
+                elif self.mark == "bar":
+                    painter.drawRect(QRectF(left, top + s / 2 - 2, 2 * s + 2, 4))
+                else:
+                    painter.drawRect(QRectF(left, top, s, s))
+            if self.hidden:
+                painter.setPen(QPen(QColor(255, 255, 255), 2))
+                width = self.width() - 2 if self.mark == "bar" or len(self.colors) > 1 else s + 1
+                painter.drawLine(QPointF(1, top), QPointF(width, top + s))
+                painter.drawLine(QPointF(1, top + s), QPointF(width, top))
+        finally:
+            painter.end()
+
+
+class LegendRow(QWidget):
+    """One legend entry; a click toggles it."""
+
+    def __init__(self, key, colors, mark, text, on_click, parent=None):
+        super().__init__(parent)
+        self.key, self._on_click = key, on_click
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0); layout.setSpacing(6)
+        self.swatch = LegendSwatch(colors, mark)
+        self.label = QLabel(text)
+        layout.addWidget(self.swatch); layout.addWidget(self.label, 1)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setToolTip("Click to hide or show.")
+        self.setAccessibleName(text)
+
+    def set_hidden(self, hidden):
+        self.swatch.hidden = hidden
+        self.swatch.update()
+        self.label.setStyleSheet("color: rgb(140, 145, 150);" if hidden else "")
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._on_click(self.key)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+
+class PlotLegend(QFrame):
+    """Plot colours over the view; clicking a row hides or shows that type."""
+
+    def __init__(self, on_click, parent=None):
+        super().__init__(parent)
+        self.setObjectName("viewLegend")
+        self.setStyleSheet("#viewLegend { background: rgba(40, 43, 47, 220); border-radius: 8px; }"
+                           "#viewLegend QLabel { color: white; }")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(8, 6, 8, 6); layout.setSpacing(1)
+        self.rows = {}
+        for key, colors, mark, text in LEGEND_ENTRIES:
+            row = LegendRow(key, colors, mark, text, on_click)
+            layout.addWidget(row)
+            self.rows[key] = row
+        note = QLabel("Types alternate bright and light.\nClick a row to hide or show it.")
+        note.setStyleSheet("color: rgb(170, 170, 187);")
+        layout.addWidget(note)
+
+    def set_hidden(self, keys):
+        for key, row in self.rows.items():
+            row.set_hidden(key in keys)
+
+
 class RobotView(QWidget):
     """Live feedback and target poses with independent opacity controls."""
     def __init__(self, parent=None):
@@ -178,6 +349,7 @@ class RobotView(QWidget):
         self.reach_surface_item = None
         self.reach_points_item = None
         self._target_collision_links = set()
+        self.view_mode = "3d"
         self.reset_camera()
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -188,20 +360,42 @@ class RobotView(QWidget):
             "#viewSettings { background: rgba(40, 43, 47, 220); border-radius: 8px; }"
             "#viewSettings QCheckBox, #viewSettings QLabel { color: white; }")
         self.overlay_layout = QVBoxLayout(self.overlay)
-        self.reset_button = QPushButton("Reset 3D camera")
-        self.reset_button.clicked.connect(self.reset_camera)
-        self.overlay_layout.addWidget(self.reset_button)
+        # 3D / 2D camera mode, top left. Clicking a mode again resets (3D) or refits (2D) the camera.
+        self.mode_switch = QWidget(self.view)
+        self.mode_switch.setObjectName("viewMode")
+        self.mode_switch.setStyleSheet(
+            "#viewMode { background: rgba(40, 43, 47, 220); border-radius: 8px; }"
+            "#viewMode QPushButton { color: white; background: transparent; border: none; border-radius: 5px; "
+            "padding: 4px 12px; font-weight: bold; }"
+            "#viewMode QPushButton:hover { background: rgba(255, 255, 255, 40); }"
+            "#viewMode QPushButton:checked { background: rgba(255, 255, 255, 90); }")
+        switch_layout = QHBoxLayout(self.mode_switch)
+        switch_layout.setContentsMargins(4, 4, 4, 4); switch_layout.setSpacing(2)
+        self.mode_buttons = {}
+        group = QButtonGroup(self.mode_switch)
+        for mode, text, tip in (("3d", "3D", "Look around in 3D. Click again to reset the 3D camera."),
+                                ("2d", "2D", "Look straight down at the drawing: drag to move, wheel to zoom "
+                                             "at the cursor. Click again to fit the drawing.")):
+            button = QPushButton(text)
+            button.setCheckable(True)
+            button.setToolTip(tip)
+            button.setAccessibleName(f"{text} view")
+            button.clicked.connect(lambda _=False, m=mode: self.set_view_mode(m))
+            group.addButton(button)
+            switch_layout.addWidget(button)
+            self.mode_buttons[mode] = button
+        self.mode_buttons["3d"].setChecked(True)
         overlay_position = QVBoxLayout(self.view)
         overlay_position.setContentsMargins(12, 12, 12, 12)
-        overlay_position.addWidget(self.overlay, 0, Qt.AlignTop | Qt.AlignRight)
+        top_row = QHBoxLayout()
+        top_row.addWidget(self.mode_switch, 0, Qt.AlignTop | Qt.AlignLeft)
+        top_row.addStretch()
+        top_row.addWidget(self.overlay, 0, Qt.AlignTop | Qt.AlignRight)
+        overlay_position.addLayout(top_row)
         overlay_position.addStretch()
-        # Plot colours, shown while a plotter track is in the view (and the setting is on).
-        self.legend = QLabel(self.view)
-        self.legend.setObjectName("viewLegend")
-        self.legend.setWordWrap(False)  # One entry per line: the label sizes itself to all of them.
-        self.legend.setTextFormat(Qt.RichText)
-        self.legend.setStyleSheet("#viewLegend { background: rgba(40, 43, 47, 220); border-radius: 8px; "
-                                  "color: white; padding: 6px 8px; }")
+        # Plot colours, shown while a drawing or plotter track is in the view (and the setting is on).
+        self.hidden_legend = set()  # Legend keys whose layers are hidden.
+        self.legend = PlotLegend(self.toggle_legend_entry, self.view)
         self.legend.setVisible(False)
         self._legend_on = True
         overlay_position.addWidget(self.legend, 0, Qt.AlignBottom | Qt.AlignRight)
@@ -377,15 +571,15 @@ class RobotView(QWidget):
         self.view.show_scale = bool(visible)
         self.view.update()
 
-    def set_legend_text(self, html):
-        self.legend.setText(html)
-
     def set_legend_visible(self, visible):
         self._legend_on = bool(visible)
         self._update_legend()
 
     def _update_legend(self):
-        self.legend.setVisible(self._legend_on and self.plotter_items["track_moves"].visible())
+        """Shown while there is a drawing or plotter track, even with all its types hidden."""
+        data = self.__dict__.get("_plotter_data", {})
+        has_plot = self.__dict__.get("_plotter_moves") is not None or data.get("drawing") is not None
+        self.legend.setVisible(self._legend_on and self.__dict__.get("_plot_shown", True) and has_plot)
 
     def _order_robots(self):
         """Draw the more opaque robot first and let the fainter one draw where the depth is
@@ -497,31 +691,27 @@ class RobotView(QWidget):
                  for s in strokes_mm if len(s) >= 2]
         return np.vstack(pairs) if pairs else None
 
-    def add_plotter_mirror(self, mirror):
-        """Also show the plotter layers in `mirror` (same methods), starting from the current ones."""
-        mirrors = self.__dict__.setdefault("_plotter_mirrors", [])
-        mirrors.append(mirror)
-        for key, data in self.__dict__.get("_plotter_data", {}).items():
-            mirror.set_plotter_layer(key, data)
-        if self.__dict__.get("_plotter_moves") is not None:
-            mirror.set_plotter_moves(self._plotter_moves)
-
-    def remove_plotter_mirror(self, mirror):
-        mirrors = self.__dict__.get("_plotter_mirrors", [])
-        if mirror in mirrors:
-            mirrors.remove(mirror)
-
     def set_plotter_layer(self, key, data_mm):
         """Show a plotter layer; `data_mm` is a list of polylines (line layers),
-        a (5, 3) outline, or an (N, 3) array of points. None or empty hides it."""
-        self.__dict__.setdefault("_plotter_data", {})[key] = data_mm
-        for mirror in self.__dict__.get("_plotter_mirrors", []):
-            mirror.set_plotter_layer(key, data_mm)
+        a (5, 3) outline, or an (N, 3) array of points. None or empty hides it.
+        The drawing takes (kind, polyline) pairs, kind "line", "arc" or "curve"
+        (plain polylines count as lines), coloured by kind."""
+        layers = self.__dict__.setdefault("_plotter_data", {})
+        first_outline = key == "outline" and layers.get("outline") is None and data_mm is not None and len(data_mm)
+        layers[key] = data_mm
+        if first_outline and self.view_mode == "2d":
+            self.fit_2d()  # A new drawing in 2D mode: show all of it.
         item = self.plotter_items[key]
+        if key == "drawing":
+            runs = [run if isinstance(run, tuple) and isinstance(run[0], str) else ("line", run)
+                    for run in (data_mm if data_mm is not None else [])]
+            self._show_typed_runs(item, runs, DRAWING_COLORS, "drawing_", DRAWING_DISPLAY_STRIDE)
+            return
         if data_mm is None or len(data_mm) == 0:
             item.setVisible(False)
+            self._update_legend()
             return
-        if key in ("drawing", "track_up", "track_down", "sim_trail"):
+        if key in ("track_up", "track_down", "sim_trail"):
             positions = self._line_pairs(data_mm)
         else:
             positions = np.asarray(data_mm, dtype=float).reshape(-1, 3) / 1000.0
@@ -529,46 +719,54 @@ class RobotView(QWidget):
             item.setVisible(False)
             return
         item.setData(pos=positions)
-        item.setVisible(self.__dict__.get("_plot_shown", True))
+        item.setVisible(self.__dict__.get("_plot_shown", True) and LAYER_LEGEND.get(key) not in self.hidden_legend)
+
+    def _show_typed_runs(self, item, runs, palette, prefix, stride=1):
+        """Polylines coloured by type, (type, polyline mm) each: every type alternates its
+        bright and light shade; types hidden in the legend are left out."""
+        positions, colors, counts = [], [], {}
+        for kind, polyline in runs:
+            shades = palette.get(kind, next(iter(palette.values())))
+            shade = shades[counts.get(kind, 0) % 2]
+            counts[kind] = counts.get(kind, 0) + 1  # Also for hidden types: shades stay put when toggling.
+            if prefix + kind in self.hidden_legend:
+                continue
+            polyline = np.asarray(polyline, dtype=float)
+            if stride > 1 and len(polyline) > stride + 1:
+                polyline = np.vstack([polyline[:-1:stride], polyline[-1:]])
+            pairs = self._line_pairs([polyline])
+            if pairs is None:
+                continue
+            positions.append(pairs)
+            colors.append(np.tile(shade, (len(pairs), 1)))
+        if positions:
+            item.setData(pos=np.vstack(positions), color=np.vstack(colors))
+        item.setVisible(bool(positions) and self.__dict__.get("_plot_shown", True))
+        self._update_legend()
 
     def set_plot_visible(self, visible):
         """Show or hide everything the Plotter puts in the view (drawing, track, pen marks,
-        simulation and actual track, legend). The data is kept; the top view is unaffected."""
+        simulation and actual track, legend). The data is kept."""
         self._plot_shown = bool(visible)
         if not visible:
             for item in self.plotter_items.values():
                 item.setVisible(False)
             self._update_legend()
             return
+        self._redraw_plot()
+
+    def _redraw_plot(self):
         for key, data in list(self.__dict__.get("_plotter_data", {}).items()):
             self.set_plotter_layer(key, data)
         if self.__dict__.get("_plotter_moves") is not None:
             self.set_plotter_moves(self._plotter_moves)
+        self._update_legend()
 
     def set_plotter_moves(self, runs_mm):
         """Drawing moves coloured by command: `runs_mm` is a list of (path, polyline mm),
         path "linear", "arc" or "spline"; consecutive moves of one kind alternate shades."""
         self._plotter_moves = runs_mm
-        for mirror in self.__dict__.get("_plotter_mirrors", []):
-            mirror.set_plotter_moves(runs_mm)
-        item = self.plotter_items["track_moves"]
-        positions, colors, counts = [], [], {}
-        for path, polyline in runs_mm:
-            pairs = self._line_pairs([polyline])
-            if pairs is None:
-                continue
-            shades = MOVE_COLORS.get(path, MOVE_COLORS["linear"])
-            shade = shades[counts.get(path, 0) % 2]
-            counts[path] = counts.get(path, 0) + 1
-            positions.append(pairs)
-            colors.append(np.tile(shade, (len(pairs), 1)))
-        if not positions:
-            item.setVisible(False)
-            self._update_legend()
-            return
-        item.setData(pos=np.vstack(positions), color=np.vstack(colors))
-        item.setVisible(self.__dict__.get("_plot_shown", True))
-        self._update_legend()
+        self._show_typed_runs(self.plotter_items["track_moves"], runs_mm, MOVE_COLORS, "move_")
 
     def clear_plotter_layers(self, *keys):
         data = self.__dict__.setdefault("_plotter_data", {})
@@ -577,9 +775,17 @@ class RobotView(QWidget):
             data[key] = None
             if key == "track_moves":
                 self._plotter_moves = None
-        for mirror in self.__dict__.get("_plotter_mirrors", []):
-            mirror.clear_plotter_layers(*keys)
         self._update_legend()
+
+    def set_hidden_legend(self, keys):
+        """Hide the plot layers of these legend keys (see LEGEND_ENTRIES); unknown keys are ignored."""
+        self.hidden_legend = {key for key in keys if key in LEGEND_KEYS}
+        self.legend.set_hidden(self.hidden_legend)
+        if self.__dict__.get("_plot_shown", True):
+            self._redraw_plot()
+
+    def toggle_legend_entry(self, key):
+        self.set_hidden_legend(self.hidden_legend ^ {key})
 
     def set_points_visible(self, visible):
         self._points_visible = bool(visible)
@@ -593,8 +799,40 @@ class RobotView(QWidget):
         for i in (0, 1) if index is None else (index,):
             self.tcp_axis_items[i].setVisible(visible)
 
+    def set_view_mode(self, mode):
+        """3D: orbit freely, from the default camera. 2D: straight down, fitted to the drawing."""
+        if mode not in VIEW_MODES:
+            mode = "3d"
+        self.view_mode = mode
+        self.view.top_down = mode == "2d"
+        self.mode_buttons[mode].setChecked(True)
+        if mode == "2d":
+            self.fit_2d()
+        else:
+            self.reset_camera()
+
     def reset_camera(self):
-        self.view.opts.update(distance=0.9, elevation=22, azimuth=42, center=QVector3D(0.0, 0.0, 0.28))
+        self.view.opts.update(distance=0.9, elevation=22, azimuth=42, center=QVector3D(0.0, 0.0, 0.28),
+                              fov=DEFAULT_FOV_DEG)
+        self.view.update()
+
+    def fit_2d(self):
+        """Look straight down at the paper outline (or the work area without a drawing) and fill the view."""
+        outline = self.__dict__.get("_plotter_data", {}).get("outline")
+        if outline is not None and len(outline):
+            points = np.asarray(outline, dtype=float).reshape(-1, 3) / 1000.0
+            low, high = points.min(axis=0), points.max(axis=0)
+        else:
+            low, high = np.array([0.0, -0.4, 0.0]), np.array([0.6, 0.4, 0.0])
+        centre = (low + high) / 2
+        aspect = max(self.view.width(), 1) / max(self.view.height(), 1)
+        # Robot X runs up the screen and Y across; the lens angle is horizontal.
+        across, up = high[1] - low[1], high[0] - low[0]
+        width = max(across, up * aspect) * TOP_FIT_MARGIN
+        distance = max(width, 0.01) / (2 * math.tan(math.radians(TOP_FOV_DEG) / 2))
+        distance = min(max(distance, TOP_MIN_DISTANCE), TOP_MAX_DISTANCE)
+        self.view.opts.update(center=QVector3D(*centre), distance=distance, elevation=90.0, azimuth=180.0,
+                              fov=TOP_FOV_DEG)
         self.view.update()
 
     def set_current(self, joints):

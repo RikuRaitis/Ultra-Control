@@ -198,6 +198,8 @@ class UltraWindow(QMainWindow):
         # Built last: it reports through the status bar while restoring the saved drawing.
         self.plotter = PlotterTab(self)
         self.tabs.addTab(self.plotter, "Plotter")
+        # After the window is laid out, so a 2D fit uses the view's real size and the restored drawing.
+        QTimer.singleShot(0, lambda: self.robot_view.set_view_mode(getattr(config, "VIEW_MODE", "3d")))
 
     def _status_bar(self):
         """Latest message on the left; controller state and log access on the right."""
@@ -1042,7 +1044,8 @@ class UltraWindow(QMainWindow):
             opacity_layout.addWidget(value_label, row * 2, 1)
             opacity_layout.addWidget(slider, row * 2 + 1, 0, 1, 2)
         settings_layout.addWidget(opacity_controls)
-        settings_layout.addWidget(view.reset_button)
+        hidden = getattr(config, "LEGEND_HIDDEN", [])  # Plot types hidden from the legend.
+        view.set_hidden_legend(hidden if isinstance(hidden, list) else [])
 
     def _acceleration_changed(self, value):
         # Applied when the next move or run sets the external speed.
@@ -1465,8 +1468,10 @@ class UltraWindow(QMainWindow):
             SHOW_WORLD_AXES=self.show_world_axes.isChecked(),
             SHOW_SCALE_BAR=self.show_scale.isChecked(),
             SHOW_LEGEND=self.show_legend.isChecked(),
+            LEGEND_HIDDEN=sorted(self.robot_view.hidden_legend),
             SHOW_PLOT=self.show_plot.isChecked(),
             SHOW_VIEW_SETTINGS=self.view_settings_button.isChecked(),
+            VIEW_MODE=self.robot_view.view_mode,
             LIVE_ROBOT_OPACITY=self.live_opacity.value() / 100.0,
             TARGET_ROBOT_OPACITY=self.target_opacity.value() / 100.0,
             SELF_COLLISION_GUARD_ENABLED=self.self_collision_guard.isChecked(),

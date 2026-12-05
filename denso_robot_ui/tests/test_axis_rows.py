@@ -269,14 +269,47 @@ class AnglesTabTests(unittest.TestCase):
         self.assertTrue(all(view.plotter_items[key].visible() for key in ("outline", "drawing", "track_moves")))
 
     def test_legend_lists_every_plot_colour_and_fits(self):
-        from denso_robot_ui.ui.plotter_tab import LEGEND_ROWS
+        from denso_robot_ui.ui.robot_view import LEGEND_ENTRIES
         view = self.window.robot_view
         view.set_plotter_moves([("spline", np.array([[300.0, 0, 50], [310, 5, 50], [320, 0, 50]]))])
         self.assertTrue(view.legend.isVisibleTo(view))
-        for _, _, _, text in LEGEND_ROWS:
-            self.assertIn(text, view.legend.text())
-        lines = len(LEGEND_ROWS) + 1
-        self.assertGreaterEqual(view.legend.sizeHint().height(), lines * view.legend.fontMetrics().height())
+        texts = [row.label.text() for row in view.legend.rows.values()]
+        self.assertEqual(texts, [text for _, _, _, text in LEGEND_ENTRIES])
+        self.assertGreaterEqual(view.legend.sizeHint().height(),
+                                len(LEGEND_ENTRIES) * view.legend.fontMetrics().height())
+
+    def test_drawing_is_coloured_by_segment_type(self):
+        from denso_robot_ui.ui.robot_view import DRAWING_COLORS
+        view = self.window.robot_view
+        line = np.array([[300.0, 0, 50], [310, 0, 50]])
+        view.set_plotter_layer("drawing", [("line", line), ("arc", line + 1), ("line", line + 2)])
+        colors = view.plotter_items["drawing"].color
+        np.testing.assert_allclose(colors[0], DRAWING_COLORS["line"][0])   # First line: bright.
+        np.testing.assert_allclose(colors[2], DRAWING_COLORS["arc"][0])
+        np.testing.assert_allclose(colors[4], DRAWING_COLORS["line"][1])   # Second line: light.
+        self.assertTrue(view.legend.isVisibleTo(view))  # A drawing alone shows the legend.
+
+    def test_legend_click_hides_a_type(self):
+        from PySide6.QtGui import QMouseEvent
+        view = self.window.robot_view
+        move = np.array([[300.0, 0, 50], [310, 5, 50]])
+        view.set_plotter_moves([("linear", move), ("spline", move + 1)])
+        view.set_plotter_layer("pen_down", move)
+        row = view.legend.rows["move_spline"]
+        click = QMouseEvent(QMouseEvent.MouseButtonPress, QPointF(2, 2), QPointF(2, 2), Qt.LeftButton,
+                            Qt.LeftButton, Qt.NoModifier)
+        row.mousePressEvent(click)
+        self.assertEqual(view.hidden_legend, {"move_spline"})
+        self.assertTrue(row.swatch.hidden)  # The X over the colour boxes.
+        self.assertEqual(len(view.plotter_items["track_moves"].pos), 2)  # Only the line move is left.
+        view.toggle_legend_entry("move_linear")
+        self.assertFalse(view.plotter_items["track_moves"].visible())
+        self.assertTrue(view.legend.isVisibleTo(view))  # Still there to show them again.
+        view.toggle_legend_entry("pen_down")
+        self.assertFalse(view.plotter_items["pen_down"].visible())
+        view.set_hidden_legend([])
+        self.assertTrue(view.plotter_items["pen_down"].visible() and view.plotter_items["track_moves"].visible())
+        self.assertFalse(row.swatch.hidden)
 
     def test_jog_button_is_stop_while_moving(self):
         window = self.window
