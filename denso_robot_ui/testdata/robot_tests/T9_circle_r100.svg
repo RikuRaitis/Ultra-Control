@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="210mm" height="210mm" viewBox="0 0 210 210">
+<!-- T9: circle, radius 100 mm (Move C). -->
+<g fill="none" stroke="black" stroke-width="0.3">
+<circle cx="105.0" cy="105.0" r="100"/>
+</g>
+</svg>

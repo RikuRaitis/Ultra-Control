@@ -5,7 +5,7 @@ import unittest
 import numpy as np
 
 from denso_robot_ui.plotter import timing
-from denso_robot_ui.plotter.timing import _profile, plot_timeline
+from denso_robot_ui.plotter.timing import _profile, path_acceleration, plot_timeline
 from denso_robot_ui.plotter.track import TrackSolution, build_track, robot_moves
 
 
@@ -19,15 +19,46 @@ SQUARE = np.array([[0, 0, 0], [40, 0, 0], [40, 40, 0], [0, 40, 0], [0, 0, 0]], f
 
 class ProfileTests(unittest.TestCase):
     def test_trapezoid_and_triangle(self):
-        time_at, duration = _profile(100.0, 80.0, 0.0, 0.0, 1000.0)
+        time_at, duration, _ = _profile(100.0, 80.0, 0.0, 0.0, 1000.0)
         # 0.08 s up and down (3.2 mm each), the rest at 80 mm/s.
         self.assertAlmostEqual(duration, 2 * 0.08 + (100 - 6.4) / 80, places=6)
         self.assertAlmostEqual(time_at(100.0), duration, places=6)
         self.assertAlmostEqual(time_at(50.0), duration / 2, places=6)
-        time_at, duration = _profile(1.0, 800.0, 0.0, 0.0, 1000.0)  # Never reaches 800 mm/s.
+        time_at, duration, _ = _profile(1.0, 800.0, 0.0, 0.0, 1000.0)  # Never reaches 800 mm/s.
         self.assertAlmostEqual(duration, 2 * math.sqrt(1.0 / 1000.0), places=6)
         times = [time_at(s) for s in np.linspace(0, 1, 11)]
         self.assertTrue(all(b >= a for a, b in zip(times, times[1:])))
+
+
+class AccelerationTests(unittest.TestCase):
+    def test_straight_line_speeds_up_cruises_and_slows_down(self):
+        line = np.array([[0, 0, 0], [100, 0, 0]], float) + [300, 0, 50]
+        track = build_track([line], [0, 0, 1], 30, 5)
+        moves = robot_moves(track, solved(track))
+        timeline = plot_timeline(track, moves, 10, 10, 20)  # 80 mm/s, 1,000 mm/s².
+        drawn = np.flatnonzero(track.down)
+        index = np.linspace(drawn[0] - 1, drawn[-1], 2001)
+        points = np.array([np.interp(index, np.arange(len(track.points)), track.points[:, k]) for k in range(3)]).T
+        acceleration = path_acceleration(track, timeline, points, index)
+        x = points[:, 0] - 300
+        self.assertAlmostEqual(acceleration[(x > 0.5) & (x < 3.0)].max(), 1000.0, delta=1.0)  # Speeding up.
+        self.assertLess(acceleration[(x > 10) & (x < 90)].max(), 1e-6)  # Cruising.
+        self.assertAlmostEqual(acceleration[(x > 97) & (x < 99.5)].max(), 1000.0, delta=1.0)  # Slowing down.
+
+    def test_circle_at_constant_speed_is_speed_squared_over_radius(self):
+        from denso_robot_ui.plotter.track import display_path
+        angles = np.linspace(0, 2 * np.pi, 400)
+        circle = np.c_[300 + 20 * np.cos(angles), 20 * np.sin(angles), np.full(400, 50.0)]
+        track = build_track([circle], [0, 0, 1], 30, 5, splines=True)  # One free curve.
+        moves = robot_moves(track, solved(track), continuous=True)
+        timeline = plot_timeline(track, moves, 10, 10, 100)
+        points, index = display_path(track, moves)
+        acceleration = path_acceleration(track, timeline, points, index)
+        curve = next(p for lo, hi, p in timeline.profiles if track.down[hi] and p.cruise > 50)
+        cruising = np.abs(np.linalg.norm(points[:, :2] - [300, 0], axis=1) - 20) < 0.5
+        cruising &= acceleration > 0
+        median = np.median(acceleration[cruising])
+        self.assertAlmostEqual(median, curve.v_peak ** 2 / 20.0, delta=0.05 * curve.v_peak ** 2 / 20.0)
 
 
 class TimelineTests(unittest.TestCase):

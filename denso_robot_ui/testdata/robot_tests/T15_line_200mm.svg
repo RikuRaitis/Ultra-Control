@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="220mm" height="20mm" viewBox="0 0 220 20">
+<!-- T15: straight line, 200 mm (Move L). -->
+<g fill="none" stroke="black" stroke-width="0.3">
+<path d="M 10 10 L 210 10"/>
+</g>
+</svg>

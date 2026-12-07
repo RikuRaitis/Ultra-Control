@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="55mm" height="74mm" viewBox="0 0 55 74">
+<!-- T12: one free curve with half turns of radius 20, 5 and 2 mm (Bezier quarter circles). -->
+<g fill="none" stroke="black" stroke-width="0.3">
+<path d="M 25 64 C 36.0457 64 45 55.0457 45 44 C 45 32.9543 36.0457 24 25 24 C 21.7 24 18.3 24 15 24 C 12.2386 24 10 21.7614 10 19 C 10 16.2386 12.2386 14 15 14 C 18.3 14 21.7 14 25 14 C 26.1046 14 27 13.1046 27 12 C 27 10.8954 26.1046 10 25 10 C 21.7 10 18.3 10 15 10"/>
+</g>
+</svg>

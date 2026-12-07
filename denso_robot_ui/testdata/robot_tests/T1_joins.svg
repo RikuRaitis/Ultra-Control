@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="100mm" height="85mm" viewBox="0 0 100 85">
+<!-- T1: top line-Bezier-Bezier-line, all tangent (L, S, L); bottom line-arc-arc-line, tangent (L, C, C, L). -->
+<g fill="none" stroke="black" stroke-width="0.3">
+<path d="M 10 15 L 30 15 C 40 15 40 35 50 35 C 60 35 60 15 70 15 L 90 15"/>
+<path d="M 10 75 L 30 75 A 10 10 0 0 0 40 65 A 10 10 0 0 1 50 55 L 70 55"/>
+</g>
+</svg>

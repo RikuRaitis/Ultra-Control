@@ -25,12 +25,14 @@ usual one in robotics, CNC or plotting, propose the usual term (and why) before 
 | Free curve | A smooth curve through points. DENSO: Move S. |
 | Blending | A move flows into the next without stopping. DENSO: pass motion (@P). |
 | Speed (%) | DENSO external speed: a share of the robot's maximum. |
+| Speed (mm/s) | Pen (TCP) speed along the path; plot speeds are shown in mm/s or %. |
 | Toolpath | The planned path of the pen: drawing moves plus pen-up travel. |
 | Travel move | A pen-up move between lines. |
 | Safe height | The pen height above the paper at the start and end. |
 | Paper height | The Z of the paper surface (pen tip touching). |
 | Touch off | Setting the paper height from where the pen tip touches the paper. |
 | Tolerance | How far a simplified toolpath may deviate from the drawing. |
+| Command list | Every request a plot sends to the controller (b-CAP), in order, with its values. |
 
 ## Renames (applied 2026-12-04)
 
@@ -66,6 +68,21 @@ usual one in robotics, CNC or plotting, propose the usual term (and why) before 
 | Points | Go to selected / Run all once / Cycle all | Go to selected / Run once / Repeat | Shorter. |
 | Tool settings (tab) | Tool settings | Tool | Tabs are short nouns (Plotter, Points, Test). |
 | Everywhere | centre / center | center | One spelling (US, as in the code). |
+
+## Renames (applied 2026-12-07)
+
+| Where | Was | Now | Why |
+|---|---|---|---|
+| Plotter | Corner stop (angle, 0–90°) | Sharp corner (angle, 5–179°) + Stop at sharp corners (checkbox, off by default) | The goal is an even pen speed. The angle decides where moves split; the checkbox whether the arm stops there. (The angle was fixed at 40° for a day and came back on 2026-12-08.) |
+| Plotter | Curves: Free curves (S) / Arcs (C) / Lines only (one choice) | Move types: ☑ Free curves (S) ☑ Arcs (C) ☑ Lines (L) (checkboxes) | Each mode used more than one move type; a checkbox per DENSO move says exactly which moves the robot gets. "Arcs", not "arches": arc is the robot, CNC and CAD term (Move C). Lines (L) can be turned off for testing (drawn lines become free curves; pen down, pen up and travel stay Move L). |
+
+## Added (2026-12-08)
+
+| Where | Text | Why |
+|---|---|---|
+| Plotter | Units: mm/s / % | mm/s is the CNC and plotter feed unit; % is DENSO's external speed. |
+| Plotter | Travel at draw speed (checkbox) | Plain; plotter and CNC software use "travel" for pen-up (rapid) moves. |
+| View panel | Acceleration (toolpath layer) | Plain; colours the planned toolpath by acceleration, black to red. |
 
 The old main window (`ui/main_window.py`: "Motion Control", "Move Targets", "Robot State")
 is only used by `test_gui`. It can be removed rather than renamed.

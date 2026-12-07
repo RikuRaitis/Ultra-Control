@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="40mm" height="40mm" viewBox="0 0 40 40">
+<!-- T8 and T13: circle, diameter 30 mm (Arcs on: Move C; Arcs off: one Move S). -->
+<g fill="none" stroke="black" stroke-width="0.3">
+<circle cx="20" cy="20" r="15"/>
+</g>
+</svg>

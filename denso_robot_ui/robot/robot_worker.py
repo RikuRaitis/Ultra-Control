@@ -1,6 +1,6 @@
 import logging
 import time
-from threading import Event
+from threading import Event, Lock
 from PySide6.QtCore import QObject, QThread, QTimer, Signal, Slot
 
 from .models import RobotState
@@ -32,6 +32,21 @@ class RobotWorker(QObject):
         # Targets of a run whose whole path was already self-collision checked (plotter
         # track checked at Generate); their per-move check is skipped.
         self._prechecked = frozenset()
+        # Feedback recording (the Plotter saves every plot's feedback for analysis):
+        # (monotonic time, joints, pose) per state read while recording.
+        self._recording = None
+        self._recording_lock = Lock()
+
+    def start_recording(self):
+        """Keep every state read from now on (called from the GUI thread)."""
+        with self._recording_lock:
+            self._recording = []
+
+    def stop_recording(self):
+        """Stop recording and return the samples: [(time, joints, pose), ...]."""
+        with self._recording_lock:
+            samples, self._recording = self._recording or [], None
+        return samples
 
     @staticmethod
     def _key(targets):
@@ -111,8 +126,14 @@ class RobotWorker(QObject):
             self.fail("Connection failed", exc)
 
     def read_state(self):
-        result = RobotState(self.client.get_pose(), self.client.get_joint_positions(), self.client.motion_status())
+        before = time.monotonic()
+        pose, joints = self.client.get_pose(), self.client.get_joint_positions()
+        read_at = (before + time.monotonic()) / 2  # Between the two reads.
+        result = RobotState(pose, joints, self.client.motion_status())
         LOG.debug("Robot state: %s", result)
+        with self._recording_lock:
+            if self._recording is not None:
+                self._recording.append((read_at, tuple(joints), tuple(pose)))
         return result
 
     @Slot()

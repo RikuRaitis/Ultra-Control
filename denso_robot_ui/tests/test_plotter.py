@@ -2,6 +2,7 @@ import os
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import io
+import json
 import math
 from pathlib import Path
 import tempfile
@@ -27,6 +28,12 @@ SQUARE_SVG = b"""<svg xmlns="http://www.w3.org/2000/svg" width="40mm" height="20
   <g transform="translate(20,10)"><rect x="0" y="0" width="40" height="20"/></g>
   <text x="0" y="0">ignored</text>
 </svg>"""
+
+
+def set_curve_mode(plotter, mode):
+    """Tick the Move types for a toolpath mode: "spline", "arc" or "line"."""
+    plotter.free_curves.setChecked(mode == "spline")
+    plotter.arc_moves.setChecked(mode in ("spline", "arc"))
 
 
 def dxf_bytes(doc):
@@ -225,11 +232,16 @@ class PlotterTabTests(unittest.TestCase):
                 patch.object(config, "PLOTTER_RETURN_TO_START", True, create=True), \
                 patch.object(config, "PLOTTER_SHOW_SEARCH", False, create=True), \
                 patch.object(config, "PLOTTER_SIMPLIFY_MM", 0.2, create=True), \
-                patch.object(config, "PLOTTER_BLEND_CORNER_DEG", 40.0, create=True), \
-                patch.object(config, "PLOTTER_DRAW_SPEED_PERCENT", 100.0, create=True), \
-                patch.object(config, "PLOTTER_CURVES", "spline", create=True), \
-                patch.object(config, "PLOTTER_TRAVEL_SPEED_PERCENT", 100.0, create=True), \
-                patch.object(config, "PLOTTER_ACCELERATION_PERCENT", 50, create=True), \
+                patch.object(config, "PLOTTER_STOP_AT_CORNERS", False, create=True), \
+                patch.object(config, "PLOTTER_SHARP_CORNER_DEG", 40.0, create=True), \
+                patch.object(config, "PLOTTER_DRAW_SPEED_MM_S", 800.0, create=True), \
+                patch.object(config, "PLOTTER_SAME_SPEED", False, create=True), \
+                patch.object(config, "PLOTTER_SPEED_UNITS", "mm/s", create=True), \
+                patch.object(config, "PLOTTER_FREE_CURVES", True, create=True), \
+                patch.object(config, "PLOTTER_ARC_MOVES", True, create=True), \
+                patch.object(config, "PLOTTER_LINE_MOVES", True, create=True), \
+                patch.object(config, "PLOTTER_TRAVEL_SPEED_MM_S", 800.0, create=True), \
+                patch.object(config, "PLOTTER_ACCELERATION_MM_S2", 2500.0, create=True), \
                 patch.object(config, "PLOTTER_PLACEMENT", {"x": 300, "y": 0, "z": 50}, create=True):
             self.window = UltraWindow(MockRobotClient(), mock=True)
             self.window.execute_mode.setChecked(True)  # Tests drive the mock robot.
@@ -399,28 +411,34 @@ class PlotterTabTests(unittest.TestCase):
             flange = view.model.tcp_pose(dict(zip(names, joints)))[2, 3] * 1000
             self.assertGreater(flange, paper_z + 45)  # The 50 mm pen stays upright.
 
-    def test_line_tolerance_and_corner_angle_settings(self):
+    def test_line_tolerance_and_corner_stop_settings(self):
         plotter = self.plotter
         self.assertEqual(plotter.tolerance.value(), 0.2)
-        self.assertEqual(plotter.blend_corner.value(), 40)
-        plotter.curves.setCurrentIndex(plotter.curves.findData("line"))
-        self.assertFalse(plotter.blend_corner.isEnabled())  # Lines and arcs: only with continuous motion.
-        plotter.curves.setCurrentIndex(plotter.curves.findData("spline"))
-        self.assertTrue(plotter.blend_corner.isEnabled())  # Free curves always split at sharp corners.
-        plotter.curves.setCurrentIndex(plotter.curves.findData("line"))
+        self.assertFalse(plotter.corner_stops.isChecked())  # Off by default: no stops on the paper.
+        self.assertFalse(plotter.corner_stops.isEnabled())  # Without Blend moves every move stops.
         plotter.continuous.setChecked(True)
-        self.assertTrue(plotter.blend_corner.isEnabled())
+        self.assertTrue(plotter.corner_stops.isEnabled())
+        set_curve_mode(plotter, "line")
         plotter.load_file(str(self.svg))
         with patch("denso_robot_ui.ui.plotter_tab.build_track", wraps=build_track) as build:
             plotter.tolerance.setValue(0.5)
             plotter.generate_track()
             self.assertEqual(build.call_args.kwargs["tolerance"], 0.5)
         self.wait_for(lambda: plotter.worker is None)
+        # The square's 90 degree corners: passed through without corner stops, stopped at with them.
+        on_paper = lambda: [m.blend for m in plotter.robot_moves(plotter.solution)  # noqa: E731
+                            if m.drawing and plotter.track.down[m.point_index]][:-1]
+        self.assertTrue(all(on_paper()))
+        plotter.corner_stops.setChecked(True)
+        self.assertFalse(any(on_paper()))
+        self.assertTrue(plotter.sharp_corner.isEnabled())
+        plotter.sharp_corner.setValue(95)  # 90 degree corners are no longer sharp: passed through.
+        self.assertTrue(all(on_paper()))
         plotter.tolerance.setValue(0.3)
         self.assertIsNone(plotter.track)  # The track depends on the tolerance.
-        plotter.blend_corner.setValue(25)
         saved = plotter.settings()
-        self.assertEqual((saved["PLOTTER_SIMPLIFY_MM"], saved["PLOTTER_BLEND_CORNER_DEG"]), (0.3, 25))
+        self.assertEqual((saved["PLOTTER_SIMPLIFY_MM"], saved["PLOTTER_STOP_AT_CORNERS"],
+                          saved["PLOTTER_SHARP_CORNER_DEG"]), (0.3, True, 95))
 
     def test_drawing_is_stored_in_settings_and_restored_without_the_file(self):
         self.plotter.load_file(str(self.svg))
@@ -560,6 +578,38 @@ class PlotterTabTests(unittest.TestCase):
         window.stop()
         self.wait_for(lambda: window.sequence is None, timeout=30)
 
+    def test_real_plot_saves_its_feedback(self):
+        from denso_robot_ui.plotter.recording import analyse
+        window, plotter = self.window, self.plotter
+        window.self_collision_guard.setChecked(False)
+        drawing = Path(self.directory.name) / "line.svg"
+        drawing.write_bytes(b'<svg xmlns="http://www.w3.org/2000/svg" width="40mm" height="20mm" '
+                            b'viewBox="0 0 40 20"><path d="M 5 10 L 35 10"/></svg>')
+        plotter.load_file(str(drawing))
+        window.connection_button.click()
+        self.wait_for(lambda: window.have_state, timeout=10)
+        plotter.generate_track()
+        self.wait_for(lambda: plotter.worker is None, timeout=60)
+        root = Path(self.directory.name) / "logs"
+        with patch("denso_robot_ui.ui.plotter_tab.LOG_DIR", root):
+            window.mock = False  # Only plots on the real robot are recorded.
+            try:
+                plotter.plot_or_stop()
+                self.wait_for(lambda: window.sequence is None, timeout=120)
+            finally:
+                window.mock = True
+        folders = list((root / "plots").glob("*_line"))
+        self.assertEqual(len(folders), 1)
+        info = json.loads((folders[0] / "run.json").read_text(encoding="utf-8"))
+        self.assertEqual(info["drawing"], str(drawing))
+        self.assertGreater(info["estimate_s"], 0)
+        result = analyse(folders[0])
+        self.assertGreater(result["samples"], 3)
+        # Simulate and start-only runs are not recorded.
+        plotter.run_on_robot(start_only=True)
+        self.wait_for(lambda: window.sequence is None, timeout=60)
+        self.assertEqual(len(list((root / "plots").glob("*"))), 1)
+
     def test_continuous_plot_queues_moves_along_a_curve(self):
         window, plotter = self.window, self.plotter
         client = window.client
@@ -572,7 +622,7 @@ class PlotterTabTests(unittest.TestCase):
                            f'viewBox="0 0 40 40"><path d="{path}"/></svg>'.encode())
         plotter.load_file(str(circle))
         plotter.continuous.setChecked(True)
-        plotter.curves.setCurrentIndex(plotter.curves.findData("line"))  # About the chain of straight pieces.
+        set_curve_mode(plotter, "line")  # About the chain of straight pieces.
         self.assertTrue(plotter.settings()["PLOTTER_CONTINUOUS"])
         queued = []
         original = client.queue_move
@@ -596,8 +646,8 @@ class PlotterTabTests(unittest.TestCase):
         self.assertLessEqual(len(queued), sum(m.blend or m.ahead for m in moves))
         np.testing.assert_allclose(window.snapshot.joints, plotter.solution.joints[-1], atol=0.1)
         # Stop during a continuous run also drops the queued move.
-        plotter.draw_speed.setValue(5)
-        plotter.travel_speed.setValue(5)
+        plotter.draw_speed.setValue(40)  # 5%.
+        plotter.travel_speed.setValue(40)
         count = len(queued)
         plotter.plot_or_stop()
         self.wait_for(lambda: len(queued) > count + 2, timeout=120)
@@ -614,9 +664,9 @@ class PlotterTabTests(unittest.TestCase):
         window.acceleration.setValue(20)
         plotter.load_file(str(self.svg))
         plotter.continuous.setChecked(True)
-        plotter.draw_speed.setValue(40)
-        plotter.travel_speed.setValue(80)
-        plotter.plot_acceleration.setValue(60)
+        plotter.draw_speed.setValue(320)  # 40% of the controller's speed.
+        plotter.travel_speed.setValue(640)  # 80%.
+        plotter.plot_acceleration.setValue(3000)  # 60%.
         speeds, accelerations = [], []
         for name in ("move_joints", "queue_move"):
             original = getattr(client, name)
@@ -640,9 +690,100 @@ class PlotterTabTests(unittest.TestCase):
         self.assertEqual([m.drawing for m in moves[1:]], [False] + [True] * 5 + [False])
         self.wait_for(lambda: client.acceleration == 20.0, timeout=5)  # Restored after the run.
         saved = plotter.settings()
-        self.assertEqual((saved["PLOTTER_DRAW_SPEED_PERCENT"], saved["PLOTTER_TRAVEL_SPEED_PERCENT"],
-                          saved["PLOTTER_ACCELERATION_PERCENT"]), (40.0, 80.0, 60))
+        self.assertEqual((saved["PLOTTER_DRAW_SPEED_MM_S"], saved["PLOTTER_TRAVEL_SPEED_MM_S"],
+                          saved["PLOTTER_ACCELERATION_MM_S2"]), (320.0, 640.0, 3000.0))
         self.assertNotIn("PLOTTER_SIM_SPEED_MM_S", saved)
+
+    def test_command_list_shows_every_request(self):
+        from PySide6.QtWidgets import QDialog, QTableWidget
+        plotter = self.plotter
+        self.window.self_collision_guard.setChecked(False)
+        plotter.load_file(str(self.svg))
+        self.assertFalse(plotter.commands_button.isEnabled())  # No toolpath yet.
+        plotter.generate_track()
+        self.wait_for(lambda: plotter.worker is None, timeout=120)
+        self.assertTrue(plotter.commands_button.isEnabled(), plotter.track_status.text())
+        plotter.commands_button.click()
+        dialog = next(w for w in plotter.findChildren(QDialog) if w.isVisible())
+        table = dialog.findChild(QTableWidget)
+        moves = plotter.run_plan()[0]
+        self.assertGreaterEqual(table.rowCount(), len(moves) + 1)  # Speed set-up plus at least one per move.
+        self.assertEqual(table.item(0, 3).text(), "ExtSpeed")
+        self.assertEqual(table.item(table.rowCount() - 1, 0).text(), str(len(moves)))
+        dialog.close()
+
+    def test_speeds_in_percent_are_read_as_mm_s(self):
+        values = dict(config.__dict__)
+        for key in ("PLOTTER_DRAW_SPEED_MM_S", "PLOTTER_TRAVEL_SPEED_MM_S", "PLOTTER_ACCELERATION_MM_S2",
+                    "PLOTTER_SAME_SPEED", "PLOTTER_SPEED_UNITS"):  # Settings from before these keys.
+            values.pop(key, None)
+        old = {"PLOTTER_DRAW_SPEED_PERCENT": 10.0, "PLOTTER_TRAVEL_SPEED_PERCENT": 50.0,
+               "PLOTTER_ACCELERATION_PERCENT": 20}
+        with patch.dict(config.__dict__, values | old, clear=True):
+            window = UltraWindow(MockRobotClient(), mock=True)
+            try:
+                tab = window.plotter
+                self.assertEqual((tab.draw_speed.value(), tab.travel_speed.value(), tab.plot_acceleration.value()),
+                                 (80.0, 400.0, 1000.0))
+                self.assertEqual(tab.speed_percents(), (10.0, 50.0, 20.0))
+            finally:
+                window.close()
+
+    def test_speed_units_and_same_speed(self):
+        tab = self.plotter
+        tab.draw_speed.setValue(160); tab.travel_speed.setValue(400); tab.plot_acceleration.setValue(1000)
+        tab.speed_units.setCurrentIndex(tab.speed_units.findData("%"))
+        self.assertEqual((tab.draw_speed.value(), tab.travel_speed.value(), tab.plot_acceleration.value()),
+                         (20.0, 50.0, 20.0))
+        self.assertEqual(tab.draw_speed.suffix(), " %")
+        self.assertEqual(tab.speed_percents(), (20.0, 50.0, 20.0))
+        tab.draw_speed.setValue(25)
+        self.assertEqual(tab.speeds_mm_s(), (200.0, 400.0, 1000.0))
+        saved = tab.settings()
+        self.assertEqual((saved["PLOTTER_DRAW_SPEED_MM_S"], saved["PLOTTER_SPEED_UNITS"]), (200.0, "%"))
+        tab.plot_acceleration.setValue(0)  # Auto stays Auto in either units.
+        tab.speed_units.setCurrentIndex(tab.speed_units.findData("mm/s"))
+        self.assertEqual((tab.draw_speed.value(), tab.travel_speed.value(), tab.plot_acceleration.value()),
+                         (200.0, 400.0, 0.0))
+        self.assertEqual(tab.draw_speed.suffix(), " mm/s")
+        self.assertTrue(tab.travel_speed.isEnabled())
+        tab.same_speed.setChecked(True)
+        self.assertFalse(tab.travel_speed.isEnabled())
+        self.assertEqual(tab.travel_speed.value(), 200.0)
+        tab.draw_speed.setValue(120)
+        self.assertEqual(tab.speed_percents()[:2], (15.0, 15.0))
+        self.assertTrue(tab.settings()["PLOTTER_SAME_SPEED"])
+
+    def test_move_types_are_checkboxes(self):
+        plotter = self.plotter
+        self.assertEqual(plotter.curve_mode(), "spline")
+        self.assertTrue(plotter.line_moves.isChecked() and plotter.line_moves.isEnabled())
+        plotter.line_moves.setChecked(False)  # For testing: drawn lines as free curves too.
+        self.assertFalse(plotter.settings()["PLOTTER_LINE_MOVES"])
+        plotter.free_curves.setChecked(False)  # Without free curves, lines must be Move L.
+        self.assertTrue(plotter.line_moves.isChecked())
+        self.assertFalse(plotter.line_moves.isEnabled())
+        plotter.free_curves.setChecked(True)
+        self.assertTrue(plotter.line_moves.isEnabled())
+        plotter.arc_moves.setChecked(False)
+        self.assertEqual(plotter.curve_mode(), "spline")  # Arcs become part of the free curves.
+        plotter.free_curves.setChecked(False)
+        self.assertEqual(plotter.curve_mode(), "line")
+        plotter.arc_moves.setChecked(True)
+        self.assertEqual(plotter.curve_mode(), "arc")
+
+    def test_old_curves_setting_is_read(self):
+        values = dict(config.__dict__)
+        for key in ("PLOTTER_FREE_CURVES", "PLOTTER_ARC_MOVES"):
+            values.pop(key, None)
+        for old, expected in (("spline", (True, True)), ("arc", (False, True)), ("line", (False, False))):
+            with patch.dict(config.__dict__, values | {"PLOTTER_CURVES": old}, clear=True):
+                window = UltraWindow(MockRobotClient(), mock=True)
+                try:
+                    tab = window.plotter
+                    self.assertEqual((tab.free_curves.isChecked(), tab.arc_moves.isChecked()), expected, old)
+                finally:
+                    window.close()
 
     def test_advanced_settings_are_folded_away(self):
         plotter = self.plotter
@@ -657,10 +798,10 @@ class PlotterTabTests(unittest.TestCase):
         window, plotter = self.window, self.plotter
         client = window.client
         window.self_collision_guard.setChecked(False)
-        circle = Path(self.directory.name) / "round.svg"
-        circle.write_bytes(b'<svg xmlns="http://www.w3.org/2000/svg" width="40mm" height="40mm" '
-                           b'viewBox="0 0 40 40"><circle cx="20" cy="20" r="15"/></svg>')
-        plotter.load_file(str(circle))
+        oval = Path(self.directory.name) / "oval.svg"  # Not a circle: circles are arcs (Move C).
+        oval.write_bytes(b'<svg xmlns="http://www.w3.org/2000/svg" width="40mm" height="40mm" '
+                         b'viewBox="0 0 40 40"><ellipse cx="20" cy="20" rx="15" ry="10"/></svg>')
+        plotter.load_file(str(oval))
         self.assertEqual(plotter.curve_mode(), "spline")  # The default.
         sent = []
         for name in ("move_joints", "queue_move"):
@@ -694,8 +835,9 @@ class PlotterTabTests(unittest.TestCase):
                            b'viewBox="0 0 40 40"><circle cx="20" cy="20" r="15"/></svg>')
         plotter.load_file(str(circle))
         plotter.continuous.setChecked(True)
-        plotter.curves.setCurrentIndex(plotter.curves.findData("arc"))
-        self.assertEqual(plotter.settings()["PLOTTER_CURVES"], "arc")
+        set_curve_mode(plotter, "arc")
+        self.assertEqual((plotter.settings()["PLOTTER_FREE_CURVES"], plotter.settings()["PLOTTER_ARC_MOVES"]),
+                         (False, True))
         sent = []
         for name in ("move_joints", "queue_move"):
             original = getattr(client, name)

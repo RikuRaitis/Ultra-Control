@@ -28,6 +28,7 @@ KIND_FIELDS = {
     "dual": ("visible", "opacity", "color", "width"),      # Bright base colour + a light shade, alternating.
     "grid": ("visible", "opacity", "color"),
     "toggle": ("visible",),
+    "gradient": ("visible", "opacity", "width"),          # Coloured by a value (black to red).
 }
 MARKERS = (("dot", "● Dot"), ("circle", "○ Circle"), ("square", "■ Square"), ("diamond", "◆ Diamond"),
            ("triangle", "▲ Triangle"), ("cross", "× Cross"), ("plus", "+ Plus"))
@@ -99,6 +100,10 @@ GROUPS = (
         _line("move_arc", "Arc (Move C)", "#ff33d9", 1.0, 3.0, "Drawing moves sent as Move C.", "dual"),
         _line("move_spline", "Free curve (Move S)", "#00b3ff", 1.0, 3.0, "Drawing moves sent as Move S.", "dual"),
         _line("travel", "Travel (pen up)", "#99a6b3", 0.7, 1.0, "Pen-up moves: lifts, travel and approach."),
+        Item("acceleration", "Acceleration", "gradient", {"visible": False, "opacity": 1.0, "width": 4.0},
+             "The pen's acceleration along the toolpath, estimated by the timing model: black is none, red is "
+             "the Plot acceleration or more. Counts speeding up, slowing down and bends (speed² / radius). "
+             "Not measured on the robot."),
         _marker("waypoints", "Waypoints", "#ff4d4d", 5.0, "Points sent to the robot with the drawing moves "
                                                           "(Move S pass points, Move C via and end, Move L end)."),
         _marker("pen_down", "Pen down", "#4dff66", 9.0, "Where the pen lands on the paper."),
@@ -326,6 +331,9 @@ class Swatch(QWidget):
                 p.fillRect(QRectF(1 + index * 13, 2, 12, 12), QColor.fromRgbF(*rgb))
         elif kind in ("line",):
             p.fillRect(QRectF(1, mid - 2, self.W - 2, 4), QColor(s["color"]))
+        elif kind == "gradient":
+            for k in range(int(self.W - 2)):
+                p.fillRect(QRectF(1 + k, mid - 3, 1, 6), QColor.fromRgbF(k / max(self.W - 3, 1), 0.0, 0.0))
         elif kind == "marker":
             paint_marker(p, s["marker"], QPointF(self.W / 2, mid), min(s["size"], 12.0), QColor(s["color"]))
         elif kind == "ball":

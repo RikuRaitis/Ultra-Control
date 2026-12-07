@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="60mm" height="50mm" viewBox="0 0 60 50">
+<!-- T5 and T6: three 40 mm lines 15 mm apart: pen down, line, pen up, travel. -->
+<g fill="none" stroke="black" stroke-width="0.3">
+<path d="M 10 10 L 50 10"/>
+<path d="M 10 25 L 50 25"/>
+<path d="M 10 40 L 50 40"/>
+</g>
+</svg>

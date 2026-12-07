@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="50mm" height="53.3614mm" viewBox="0 0 50 53.3614">
+<!-- T14: four 30 mm lines with turns of 90, 135 and 170 degrees (hairpin) between them. -->
+<g fill="none" stroke="black" stroke-width="0.3">
+<path d="M 10 43.3614 L 40 43.3614 L 40 13.3614 L 18.7868 34.5746 L 35.9941 10"/>
+</g>
+</svg>

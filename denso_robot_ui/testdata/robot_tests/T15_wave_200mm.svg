@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="220mm" height="60mm" viewBox="0 0 220 60">
+<!-- T15: gentle wave, 200 mm long, 10 mm high: one free curve (Move S). -->
+<g fill="none" stroke="black" stroke-width="0.3">
+<path d="M 10 40 C 25 27 35 27 50 40 C 65 53 75 53 90 40 C 105 27 115 27 130 40 C 145 53 155 53 170 40 C 185 27 195 27 210 40"/>
+</g>
+</svg>

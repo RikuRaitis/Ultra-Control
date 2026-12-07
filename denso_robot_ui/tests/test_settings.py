@@ -68,10 +68,11 @@ class SettingsTests(unittest.TestCase):
                     view.panel.set_collapsed(True)
                     window.plotter.load_file(str(drawing))
                     window.plotter.travel_lift.setValue(7)
-                    window.plotter.curves.setCurrentIndex(window.plotter.curves.findData("arc"))
-                    window.plotter.draw_speed.setValue(35)
-                    window.plotter.travel_speed.setValue(90)
-                    window.plotter.plot_acceleration.setValue(40)
+                    window.plotter.free_curves.setChecked(False)
+                    window.plotter.same_speed.setChecked(False)
+                    window.plotter.draw_speed.setValue(280)
+                    window.plotter.travel_speed.setValue(720)
+                    window.plotter.plot_acceleration.setValue(2000)
                     window.plotter.place_spins["rz"].setValue(30)
                     window.set_cartesian_at_tool(False)
                     window.path_type.setCurrentIndex(window.path_type.findData("linear"))
@@ -107,10 +108,10 @@ class SettingsTests(unittest.TestCase):
                 self.assertTrue(saved["VIEW_PANEL"]["collapsed"])
                 self.assertIn("toolpath", saved["VIEW_PANEL"]["collapsed_groups"])
                 self.assertEqual(saved["PLOTTER_TRAVEL_LIFT_MM"], 7)
-                self.assertEqual(saved["PLOTTER_CURVES"], "arc")
-                self.assertEqual(saved["PLOTTER_DRAW_SPEED_PERCENT"], 35)
-                self.assertEqual(saved["PLOTTER_TRAVEL_SPEED_PERCENT"], 90)
-                self.assertEqual(saved["PLOTTER_ACCELERATION_PERCENT"], 40)
+                self.assertEqual((saved["PLOTTER_FREE_CURVES"], saved["PLOTTER_ARC_MOVES"]), (False, True))
+                self.assertEqual(saved["PLOTTER_DRAW_SPEED_MM_S"], 280)
+                self.assertEqual(saved["PLOTTER_TRAVEL_SPEED_MM_S"], 720)
+                self.assertEqual(saved["PLOTTER_ACCELERATION_MM_S2"], 2000)
                 self.assertEqual(saved["PLOTTER_PLACEMENT"]["rz"], 30)
                 self.assertEqual(saved["PLOTTER_DRAWING"]["name"], "square.svg")
                 self.assertEqual(saved["PLOTTER_FILE"], str(drawing))
@@ -159,9 +160,10 @@ assert restored.robot_view.panel.state["collapsed"] and not restored.robot_view.
 assert "toolpath" in restored.robot_view.panel.state["collapsed_groups"]
 assert restored.plotter.travel_lift.value() == 7
 assert restored.plotter.curve_mode() == "arc"
-assert restored.plotter.draw_speed.value() == 35
-assert restored.plotter.travel_speed.value() == 90
-assert restored.plotter.plot_acceleration.value() == 40
+assert restored.plotter.draw_speed.value() == 280
+assert restored.plotter.travel_speed.value() == 720
+assert not restored.plotter.same_speed.isChecked()
+assert restored.plotter.plot_acceleration.value() == 2000
 assert restored.plotter.place_spins["rz"].value() == 30
 assert restored.plotter.drawing is not None and len(restored.plotter.drawing.strokes) == 1
 assert restored.plotter.file_label.text().startswith("square.svg: 1 lines, "), restored.plotter.file_label.text()

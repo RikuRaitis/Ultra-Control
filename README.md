@@ -178,19 +178,27 @@ preferences and are not restored.
   - **Pen**: *Pen-up height* and *Safe height* set the pen-up heights.
   - **Plot**: *Draw speed* is the top speed with the pen on the paper (lines, arcs and
     the pen-down move); curves and corners may be slower. *Travel speed* is for pen-up
-    moves between lines and to the start and end. *Acceleration* (0 = Auto) applies only
-    while plotting; the main window's Speed and Acceleration are not used for plots.
-    *Accuracy* is how far the robot's lines and arcs may deviate from the drawing (0.2 mm
+    moves between lines and to the start and end; *Travel at draw speed* (on by default)
+    keeps it equal to Draw speed. *Acceleration* (0 = Auto) applies only while plotting;
+    the main window's Speed and Acceleration are not used for plots. *Units* shows the
+    three in mm/s and mm/s² or as % of the robot's maximum (what the controller takes);
+    the conversion, 8 mm/s and 50 mm/s² per %, comes from this robot's timing calibration
+    and is an estimate away from 10% speed. Settings are saved in mm/s whichever units
+    are shown.
+    *Tolerance* is how far the robot's lines and arcs may deviate from the drawing when Free curves is off (0.2 mm
     by default). Arcs are accurate to under 0.5 mm at 10% drawing speed; faster, tight
     curves come out smaller (2.5–3.6 mm on 10–20 mm radii at 50%).
-  - **Toolpath**: Generate, Simulate, Go to start and Plot. A
+  - **Toolpath**: Generate, Command list, Simulate, Go to start and Plot. A
     finished plot shows how long it took. *Go to start* moves the robot to the start
     position in Execute mode; in Simulate mode it sets the target (the target preview) to
     the start and sends nothing. After Generate the 3D view shows every drawing
     move by command (lines yellow, arcs pink, free curves blue, each alternating between a
     bright and a light shade from move to move), pen-up travel in grey, pen down (green),
     pen up (orange), full stops with the pen on the paper (white) and places where one move
-    flows into the next without stopping (small grey dots), with a legend under the status. The *estimated plot time* uses the same timing as Simulate.
+    flows into the next without stopping (small grey dots), with a legend under the status.
+    The *Acceleration* layer (View panel, off by default) colours the toolpath by the
+    model's acceleration, along the path and sideways in curves, from black (none) to red
+    (the plot Acceleration); it is the timing model, not measured. The *estimated plot time* uses the same timing as Simulate.
   - *Simulate* plays the track in real time with the robot's own moves: each move speeds
     up and slows down at the plot Acceleration, cruises at the Drawing or Travel speed,
     stops at the end of an unblended move with the controller's pause, slows at blended
@@ -201,25 +209,32 @@ preferences and are not restored.
   - The divider between the 3D view and the right-hand panel can be dragged; its position
     is saved as `MAIN_SPLITTER_SIZES`.
   - **Advanced settings** (folded away): paper Z, pen axis, tilt X/Y of the drawing plane,
-    *Corner stop* (default 40°), *Curves*, *Blend moves* (on by
-    default; off only for troubleshooting) and *Return to start after plot* (on by default,
-    `PLOTTER_RETURN_TO_START`): after the final lift the arm makes a joint move back to the
-    start position. It is left out when the drawing already ends there, it is not in the
-    estimated plot time or the simulation, and the self-collision guard (when on) checks it before it is sent. *Curves*: **Free curves (Move S)** (default)
-    follows the drawing's own segments exactly, without simplifying: the file's lines,
-    circular arcs and curves (Béziers, ellipses, DXF splines) are kept as such when it is
-    read. Sharp corners are where two segments meet at more than the corner angle; between
-    them, a single straight line is drawn as a line (Move L), a single circular arc as
-    arcs (Move C, at most 170° each), and anything else as one smooth free curve (Move S)
-    through points taken on the curves themselves: at least every 2 mm and every 10° of
-    turn, with neighbouring gaps differing at most 3 times so the curve does not overshoot
-    at tight bends. On the Suunto logo the free curves stay within 0.004 mm of the SVG
-    for 95% of the line and 0.03 mm at most (estimated with a smooth curve through the
-    same points; DENSO does not document its free curve). *Accuracy* is greyed out in this
-    mode; changing the corner angle regenerates the track. *Arcs (Move C)* fits
-    circular arcs and lines instead; *Lines only* uses lines only.
-  - *Generate toolpath* simplifies each drawing line within the Accuracy (with lines and
-    circular arcs when *Curves* is Arcs),
+    *Move types*, *Blend moves* (on by default; off only for troubleshooting), *Stop at
+    sharp corners* (off by default, `PLOTTER_STOP_AT_CORNERS`) and *Return to start after
+    plot* (on by default, `PLOTTER_RETURN_TO_START`): after the final lift the arm makes a
+    joint move back to the start position. It is left out when the drawing already ends
+    there, it is not in the estimated plot time or the simulation, and the self-collision
+    guard (when on) checks it before it is sent.
+  - *Move types* are three checkboxes: **Free curves (S)** and **Arcs (C)** (both on by
+    default, `PLOTTER_FREE_CURVES`, `PLOTTER_ARC_MOVES`) and **Lines (L)** (on by default,
+    `PLOTTER_LINE_MOVES`; with it off, drawn lines join the free curves too, for testing;
+    pen down, pen up and travel stay Move L; it is forced on without Free curves). With Free curves the toolpath follows the drawing's
+    own segments without simplifying: every straight line is a Move L, every circular arc
+    Move C (at most 170° each), and consecutive other curves (Béziers, ellipses, DXF
+    splines) one free curve (Move S) through points on the curves. Points are added until
+    the app's stand-in for the controller's curve (a cubic spline, the same one the preview
+    draws) and the drawing are within 0.05 mm of each other both ways, checked per Move S
+    (curves over 200 points are split). With Arcs off, circular arcs join the free curve.
+    Without Free curves, the drawing is simplified within the Tolerance into lines (and
+    arcs when Arcs is on); Tolerance is greyed out with Free curves. See [Curves.md](Curves.md).
+  - Moves split where two drawing segments meet at more than the *Sharp corner* angle
+    (40° by default, `PLOTTER_SHARP_CORNER_DEG`). *Stop at sharp corners* decides what the
+    arm does there: off, it passes through (`@P`, the controller rounds the corner a little);
+    on, it stops (`@0`). Pen down and pen up always stop.
+  - *Command list* (next to Generate toolpath) shows every b-CAP request the plot will send,
+    in order, with all values: the speed set-up, Robot_Move poses, and the RobSlave
+    variables for Move L / C / S including every free-curve pass point. Nothing is sent.
+  - *Generate toolpath* builds the moves (see *Move types*),
     orders the lines to shorten pen-up travel and adds the lifts. It then solves every
     waypoint (2 mm apart when drawing, 10 mm when the pen is up) in the background. The
     tool keeps one fixed orientation for the whole drawing, so the pen tip stays within
@@ -261,10 +276,19 @@ preferences and are not restored.
     equal, line moves use the ordinary b-CAP `Robot_Move` as before. Arcs always go through
     RobSlave, because the b-CAP server refuses `Robot_Move` comp 3. Per-move speed through
     RobSlave is offline-tested only (not yet run on the robot).
+  - **Plot recordings:** every plot on the real robot saves its feedback (time, joints,
+    pose, pen tip) with the planned path and settings under
+    `denso_robot_ui/logs/plots/` (not in git). `py -3 -m denso_robot_ui.tools.plot_report`
+    summarises the newest one: time against the estimate, deviation from the plan and pen
+    speed. `py -3 -m denso_robot_ui.tools.robot_probe` sends test moves and RobSlave
+    commands the tabs can't (app disconnected; dry run unless `--go`). See
+    [RobotTest.md](RobotTest.md).
   - Saved as `PLOTTER_FILE`, `PLOTTER_DRAWING`, `PLOTTER_PLACEMENT`, `PLOTTER_PEN_AXIS`,
-    `PLOTTER_START_LIFT_MM`, `PLOTTER_TRAVEL_LIFT_MM`, `PLOTTER_DRAW_SPEED_PERCENT`,
-    `PLOTTER_TRAVEL_SPEED_PERCENT`, `PLOTTER_ACCELERATION_PERCENT`, `PLOTTER_SIMPLIFY_MM`,
-    `PLOTTER_BLEND_CORNER_DEG`, `PLOTTER_CURVES` (`spline`, `arc` or `line`) and
+    `PLOTTER_START_LIFT_MM`, `PLOTTER_TRAVEL_LIFT_MM`, `PLOTTER_DRAW_SPEED_MM_S`,
+    `PLOTTER_TRAVEL_SPEED_MM_S`, `PLOTTER_ACCELERATION_MM_S2`, `PLOTTER_SPEED_UNITS`,
+    `PLOTTER_SAME_SPEED`, `PLOTTER_SIMPLIFY_MM`, `PLOTTER_STOP_AT_CORNERS`,
+    `PLOTTER_SHARP_CORNER_DEG`, `PLOTTER_FREE_CURVES`, `PLOTTER_ARC_MOVES`,
+    `PLOTTER_LINE_MOVES` and
     `PLOTTER_CONTINUOUS`. See
     [PenPlotterPlan.md](PenPlotterPlan.md).
   - After updating, install the new libraries on the control PC with the `pip install -r`

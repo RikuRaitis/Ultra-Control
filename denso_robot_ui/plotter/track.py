@@ -30,7 +30,6 @@ START_ITERATIONS = 200  # The first waypoint is solved from a fixed posture, fur
 # RC7 free curve (Move S): at most 200 pass points per curve; point 201 raises controller
 # error 26714 "Free curve pass point overflow" (measured 2026-12-03).
 MAX_SPLINE_POINTS = 200
-CURVE_MODES = ("spline", "arc", "line")  # Free curves (Move S), arcs (Move C) or straight pieces.
 
 
 @dataclass
@@ -132,17 +131,80 @@ def stretches(path, corner_deg):
     return groups
 
 
+def runs(group, arcs=True, lines=True):
+    """A stretch split by segment type: every straight line and every circular arc on its
+    own (exact as Move L and Move C), consecutive other curves together (one Move S).
+    Without `arcs`, circular arcs count as curves (part of the free curve); without
+    `lines`, straight lines do too."""
+    result = []
+    for kind, points in group:
+        if (kind == "arc" and not arcs) or (kind == "line" and not lines):
+            kind = "curve"
+        if kind == "curve" and result and result[-1][0][0] == "curve":
+            result[-1].append((kind, points))
+        else:
+            result.append([(kind, points)])
+    return result
+
+
 SPLINE_MAX_STEP_MM = 40.0  # Free-curve points at most this far apart...
 SPLINE_TURN_DEG = 45.0     # ...and at most this much turn of the line apart, to start with;
 SPLINE_TOLERANCE_MM = 0.05  # then more points only where the curve would leave the drawing by more.
 SPLINE_MIN_STEP_MM = 0.05
 SPLINE_GROWTH = 3.0        # Neighbouring gaps differ at most this much (no overshoot at tight bends).
 # The controller takes about 10 ms per point, so fewer points keep fast plots from waiting for
-# the next curve. Measured on the Suunto logo at 300% against the SVG (a cubic spline through the
-# points standing in for the controller's free curve): 562 points, error median 0.005 mm, 95%
-# 0.023 mm, max 0.048 mm (before: every 2 mm and 10°, 1,511 points, max 0.032 mm).
-_TRUTH_STEP_MM = 0.02  # Spacing of the drawing's points the curve is checked against.
-_CHECKS_PER_GAP = 8    # Curve samples checked between neighbouring points.
+# the next curve. Measured on the Suunto logo at 300% against the SVG, each Move S as the preview
+# draws it (stand_in_curve): 514 pass points, max 0.048 mm, 99% 0.041 mm (2026-12-07; the earlier
+# one-sided check over one spline per stretch let the preview curve leave the drawing by 0.42 mm).
+_TRUTH_STEP_MM = 0.02  # Spacing of the drawing's and the curve's points compared in the check.
+
+
+def curve_bounds(count):
+    """Where a free curve through `count` points is split into Move S moves of at most
+    MAX_SPLINE_POINTS points: indexes of the first and last point of each (shared ends)."""
+    pieces = max(1, math.ceil((count - 1) / (MAX_SPLINE_POINTS - 1)))
+    return np.round(np.linspace(0, count - 1, pieces + 1)).astype(int)
+
+
+def stand_in_curve(points):
+    """The app's stand-in for the controller's free curve through `points`: a cubic spline
+    by chord length, "not-a-knot" ends, periodic when it ends where it starts.
+    Returns (spline, u, kept): u is the parameter of each kept point (repeats dropped);
+    None when fewer than 3 distinct points."""
+    from scipy.interpolate import CubicSpline
+    points = np.asarray(points, dtype=float)
+    kept = np.flatnonzero(np.r_[True, np.linalg.norm(np.diff(points, axis=0), axis=1) > 1e-9])
+    unique = points[kept]
+    if len(unique) < 3:
+        return None
+    u = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(unique, axis=0), axis=1))]
+    closed = np.linalg.norm(unique[-1] - unique[0]) < 1e-6 and len(unique) > 3
+    if closed:
+        unique = unique.copy()
+        unique[-1] = unique[0]
+    return CubicSpline(u, unique, axis=0, bc_type="periodic" if closed else "not-a-knot"), u, kept
+
+
+def _gap_errors(points, truth, ends):
+    """Two-sided distance (mm) between the stand-in curve and the drawing on every gap of
+    `points`: the curve between two points against the drawing between the same two points
+    (`truth[ends[k]:ends[k + 1] + 1]`), both ways, so the curve may neither leave the
+    drawing nor cut a piece of it off. Each Move S piece (curve_bounds) is its own curve."""
+    from scipy.spatial.distance import directed_hausdorff
+    errors = np.zeros(len(points) - 1)
+    bounds = curve_bounds(len(points))
+    for first, last in zip(bounds, bounds[1:]):
+        fitted = stand_in_curve(points[first:last + 1])
+        if fitted is None or len(fitted[2]) != last - first + 1:
+            errors[first:last] = np.inf  # Repeated points: no curve; the caller stops refining.
+            continue
+        spline, u, _ = fitted
+        for k in range(last - first):
+            count = max(8, math.ceil((u[k + 1] - u[k]) / _TRUTH_STEP_MM))
+            curve = spline(np.linspace(u[k], u[k + 1], count + 1))
+            drawing = truth[ends[first + k]:ends[first + k + 1] + 1]
+            errors[first + k] = max(directed_hausdorff(curve, drawing)[0], directed_hausdorff(drawing, curve)[0])
+    return errors
 
 
 def _grade(keep, distance):
@@ -182,19 +244,17 @@ def curve_points(pieces, max_step=None, turn_deg=None, min_step=None, tolerance=
     """Points on the pieces themselves for a free curve: every piece's ends, and between
     them a point at least every `max_step` mm and every `turn_deg` of turn, with gaps
     graded so neighbours differ at most SPLINE_GROWTH times (a smooth curve through
-    unevenly spaced points overshoots where long gaps meet short ones). Then, while a
-    smooth curve through the points (a cubic spline, standing in for the controller's)
-    leaves the drawing by more than `tolerance` mm between two points, a point is added
-    halfway between them."""
-    from scipy.interpolate import CubicSpline
-    from scipy.spatial import cKDTree
+    unevenly spaced points overshoots where long gaps meet short ones). Then, while the
+    stand-in curve (stand_in_curve, also drawn in the preview, one per Move S piece when
+    split at MAX_SPLINE_POINTS) and the drawing between two points are more than
+    `tolerance` mm apart either way (_gap_errors), a point is added halfway between them."""
     max_step = SPLINE_MAX_STEP_MM if max_step is None else max_step
     turn_deg = SPLINE_TURN_DEG if turn_deg is None else turn_deg
     min_step = SPLINE_MIN_STEP_MM if min_step is None else min_step
     tolerance = SPLINE_TOLERANCE_MM if tolerance is None else tolerance
     dense, boundaries = [pieces[0][1][:1]], set()
     for kind, points in pieces:
-        if kind == "line":
+        if kind == "line" or len(points) == 2:  # Straight (also a line counted as curve): candidates along it.
             points = np.vstack([points[:1], _subdivide(points[0], points[-1], min(max_step / 4, 0.5))])
         dense.append(points[1:])
         boundaries.add(sum(len(d) for d in dense) - 1)
@@ -216,31 +276,28 @@ def curve_points(pieces, max_step=None, turn_deg=None, min_step=None, tolerance=
     keep = _spaced(_grade(keep, distance), dense, min_step)
     if tolerance <= 0 or len(keep) < 3:
         return dense[keep]
-    truth = [dense[:1]]
+    truth, ends = [dense[:1]], [0]  # ends[i]: index of dense[i] in truth.
     for a, b, length in zip(dense[:-1], dense[1:], lengths):
         count = max(1, math.ceil(length / _TRUTH_STEP_MM))
         truth.append(a + (b - a) * (np.arange(1, count + 1) / count)[:, None])
-    tree = cKDTree(np.vstack(truth))
-    fractions = (np.arange(_CHECKS_PER_GAP) + 0.5) / _CHECKS_PER_GAP
+        ends.append(ends[-1] + count)
+    truth, ends = np.vstack(truth), np.asarray(ends)
     while True:
-        points = dense[keep]
-        u = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1))])
-        if (np.diff(u) <= 1e-12).any():
-            return points
-        curve = CubicSpline(u, points, axis=0)
-        samples = (u[:-1, None] + np.diff(u)[:, None] * fractions[None, :]).ravel()
-        errors = tree.query(curve(samples))[0].reshape(-1, _CHECKS_PER_GAP).max(axis=1)
-        added = False
+        errors = _gap_errors(dense[keep], truth, ends[keep])
+        if np.isinf(errors).any():
+            return dense[keep]
+        before = list(keep)
         for k in np.flatnonzero(errors > tolerance)[::-1]:
             a, b = keep[k], keep[k + 1]
             middle = int(np.searchsorted(distance, (distance[a] + distance[b]) / 2))
             middle = min(max(middle, a + 1), b - 1)
             if a < middle < b:
                 keep.insert(k + 1, middle)
-                added = True
-        if not added:
-            return dense[_spaced(keep, dense, min_step)]
+        if keep == before:
+            return dense[keep]
         keep = _spaced(_grade(keep, distance), dense, min_step)
+        if keep == before:  # The added points were too close to keep; nothing changed.
+            return dense[keep]
 
 
 def simplify(points, tolerance=SIMPLIFY_MM):
@@ -479,7 +536,8 @@ def corners(stroke, corner_deg, window=CORNER_WINDOW_MM):
 
 def build_track(strokes3d, normal, start_lift_mm, travel_lift_mm,
                 draw_step=DRAW_STEP_MM, travel_step=TRAVEL_STEP_MM, tolerance=SIMPLIFY_MM, arcs=False,
-                splines=False, corner_deg=MAX_BLEND_CORNER_DEG, paths3d=None):
+                splines=False, corner_deg=MAX_BLEND_CORNER_DEG, paths3d=None, arc_moves=True,
+                line_moves=True):
     """Pen track: approach from `start_lift_mm` above the first point, draw each stroke,
     lift `travel_lift_mm` between strokes and retreat `start_lift_mm` at the end.
 
@@ -496,9 +554,12 @@ def build_track(strokes3d, normal, start_lift_mm, travel_lift_mm,
 
     With `splines` and `paths3d` (place_paths: the drawing's own segments), the track
     follows the drawing exactly instead: corners are where segments meet at more than
-    `corner_deg`; a stretch that is a single straight line is a line (Move L), a single
-    circular arc is drawn as arcs (Move C), and anything else is one free curve (Move S)
-    through points on the segments themselves (curve_points). `tolerance` is not used.
+    `corner_deg`. Every straight line is a line (Move L) and every circular arc is drawn as
+    arcs (Move C), also where they join their neighbours smoothly; consecutive other curves
+    are one free curve (Move S) through points on the segments themselves (curve_points).
+    Without `arc_moves`, circular arcs are part of the free curve too, and without
+    `line_moves` straight lines on the paper (pen down, pen up and travel stay Move L).
+    `tolerance` is not used.
     """
     normal = np.asarray(normal, dtype=float) / np.linalg.norm(normal)
     exact = splines and paths3d is not None and len(paths3d) > 0
@@ -543,7 +604,9 @@ def build_track(strokes3d, normal, start_lift_mm, travel_lift_mm,
             go(stroke[0] + normal * PEN_APPROACH_MM, travel_step, False, line)
         go(stroke[0], travel_step, False, line)
         if exact:
-            for group in stretches(ordered_paths[index], corner_deg):
+            groups = (run for stretch in stretches(ordered_paths[index], corner_deg)
+                      for run in runs(stretch, arc_moves, line_moves))
+            for group in groups:
                 kind, piece = group[0]
                 if len(group) == 1 and kind == "line":
                     go(piece[-1], draw_step, True, line)
@@ -990,8 +1053,7 @@ def _spline_moves(solution, start, end, label):
     """Free curve moves through waypoints start..end, split evenly when longer than
     MAX_SPLINE_POINTS waypoints."""
     waypoints = np.arange(start, end + 1)
-    pieces = math.ceil((len(waypoints) - 1) / (MAX_SPLINE_POINTS - 1))
-    bounds = np.round(np.linspace(0, len(waypoints) - 1, pieces + 1)).astype(int)
+    bounds = curve_bounds(len(waypoints))  # As checked in curve_points.
     return [RobotMove(solution.joints[waypoints[b]].tolist(), "spline", label, int(waypoints[b]), drawing=True,
                       points=_distinct_joints(solution.joints[waypoints[a:b + 1]]), spline_start=int(waypoints[a]))
             for a, b in zip(bounds, bounds[1:])]
@@ -1111,19 +1173,12 @@ def smooth_points(path, points, step=DISPLAY_STEP_MM):
         sweep = np.union1d(np.linspace(angles[0], angles[-1], samples), angles)
         dense = centre + radius * (np.cos(sweep)[:, None] * u + np.sin(sweep)[:, None] * v)
         return dense, np.interp(sweep, angles, index)
-    from scipy.interpolate import CubicSpline
-    keep = np.r_[True, np.linalg.norm(np.diff(points, axis=0), axis=1) > 1e-9]
-    unique, unique_index = points[keep], index[keep]
-    if len(unique) < 3:
+    fitted = stand_in_curve(points)
+    if fitted is None:
         return points, index
-    u = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(unique, axis=0), axis=1))]
-    closed = np.linalg.norm(unique[-1] - unique[0]) < 1e-6 and len(unique) > 3
-    if closed:
-        unique = unique.copy()
-        unique[-1] = unique[0]
-    spline = CubicSpline(u, unique, axis=0, bc_type="periodic" if closed else "not-a-knot")
+    spline, u, kept = fitted
     samples = np.union1d(np.linspace(0.0, u[-1], max(2, int(math.ceil(u[-1] / step)) + 1)), u)
-    return spline(samples), np.interp(samples, u, unique_index)
+    return spline(samples), np.interp(samples, u, index[kept])
 
 
 def display_path(track, moves):

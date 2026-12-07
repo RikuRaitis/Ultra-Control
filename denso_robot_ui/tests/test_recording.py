@@ -1,0 +1,72 @@
+"""Plot recordings (plotter/recording.py) and the robot test tools (tools/)."""
+import contextlib
+import io
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+from denso_robot_ui.plotter.recording import analyse, recording_folder, save_recording
+from denso_robot_ui.tools import plot_report, robot_probe
+
+
+class RecordingTests(unittest.TestCase):
+    def test_saved_recording_is_analysed(self):
+        with tempfile.TemporaryDirectory() as root:
+            # Plan: pen down along X from 0 to 100 mm at Z 0; travel above it.
+            plan = np.array([[x, 0.0, 0.0] for x in np.linspace(0, 100, 101)] + [[100.0, 0.0, 5.0]])
+            down = [True] * 101 + [False]
+            times = np.r_[np.linspace(0, 2, 101), 2.5]
+            # Feedback: the pen 0.2 mm beside the line, 50 mm/s, 20 samples a second.
+            samples = [(10.0 + k * 0.05, (k * 0.1,) * 6, (0.0,) * 6) for k in range(41)]
+            tips = {k * 0.1: np.array([k * 2.5, 0.2, 0.0]) for k in range(41)}
+            folder = recording_folder(root, "line test.svg")
+            self.assertIn("line_test", folder.name)
+            save_recording(folder, samples, 10.0, lambda joints: tips[joints[0]], plan, down, times,
+                           {"estimate_s": 2.5, "draw_speed_mm_s": 50.0})
+            result = analyse(folder)
+            self.assertEqual(result["samples"], 41)
+            self.assertEqual(result["drawing_samples"], 41)
+            self.assertAlmostEqual(result["deviation_mm"]["max"], 0.2, places=3)
+            self.assertAlmostEqual(result["drawing_speed_mm_s"]["median"], 50.0, places=1)
+            self.assertAlmostEqual(result["measured_s"], 2.0, places=3)
+            self.assertAlmostEqual(result["sample_interval_s"]["median"], 0.05, places=3)
+            self.assertTrue((folder / "analysis.csv").exists())
+            # The report finds the newest recording.
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                self.assertEqual(plot_report.main([str(folder)]), 0)
+            self.assertEqual(json.loads(output.getvalue().split("\n", 1)[1])["samples"], 41)
+            self.assertEqual(plot_report.newest(root), folder)
+
+
+class ProbeTests(unittest.TestCase):
+    def test_pose_text_and_dry_run(self):
+        self.assertEqual(robot_probe.pose_text((1, 2, 3, 180, 0, 90, 5), "@E", ", S=50"),
+                         "@E P(1.000, 2.000, 3.000, 180.000, 0.000, 90.000, 5), S=50")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            robot_probe.main(["rbs", "--t0", "10086,1"])  # Dry run: no connection.
+        self.assertIn("[10086.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0]", output.getvalue())
+        self.assertIn("Dry run", output.getvalue())
+
+    def test_chain_limits(self):
+        for moves in ("100,0,0", "1,0,0;1,0,0;1,0,0;1,0,0;1,0,0;1,0,0", "1,0"):
+            with self.assertRaises(SystemExit):
+                robot_probe.main(["chain", "--moves", moves])
+        with self.assertRaises(SystemExit):
+            robot_probe.main(["chain", "--moves", "10,0,0", "--speed", "50"])
+
+    def test_summary_finds_the_corner(self):
+        # Through (10, 0) to (10, 10), cutting the corner by 1 mm.
+        path = [(x, 0.0) for x in np.linspace(0, 9, 10)] + [(9.6, 0.4), (10.0, 1.0)] + \
+               [(10.0, y) for y in np.linspace(2, 10, 9)]
+        rows = [(k * 0.05, (0,) * 6, (x, y, 0.0, 0, 0, 0)) for k, (x, y) in enumerate(path)]
+        lines = robot_probe.summary(rows, [np.array([10.0, 0.0, 0.0])])
+        self.assertIn("corner 1: closest 0.566 mm", lines[1])
+
+
+if __name__ == "__main__":
+    unittest.main()

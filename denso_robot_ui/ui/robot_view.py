@@ -559,6 +559,13 @@ class RobotView(QWidget):
             item.setVisible(False)
             self.view.addItem(item)
             self.plotter_items[key] = item
+        # Acceleration: one line coloured along its length (black to red), drawn over the moves.
+        item = gl.GLLinePlotItem(pos=np.zeros((2, 3)), width=4, mode="lines", glOptions="translucent")
+        item.setDepthValue(4)
+        item.setVisible(False)
+        self.view.addItem(item)
+        self.plotter_items["acceleration"] = item
+        self._plotter_gradient = None
         for layer, (_, kinds) in TYPED_LAYERS.items():
             items = {}
             for kind in kinds:
@@ -898,7 +905,28 @@ class RobotView(QWidget):
                 item.setData(pos=np.vstack(positions), color=np.vstack(colors), width=style["width"])
             item.setVisible(bool(positions) and style["visible"])
 
+    def set_plotter_gradient(self, points_mm, values, full):
+        """The acceleration layer: the polyline `points_mm` coloured per point by `values`, black
+        at 0 to red at `full` and above. None hides it."""
+        self._plotter_gradient = None if points_mm is None else (np.asarray(points_mm, dtype=float),
+                                                                 np.asarray(values, dtype=float), float(full))
+        item = self.plotter_items["acceleration"]
+        style = self.style("acceleration")
+        if self._plotter_gradient is None or len(self._plotter_gradient[0]) < 2:
+            item.setVisible(False)
+            return
+        points, values, full = self._plotter_gradient
+        level = np.clip(values / max(full, 1e-9), 0.0, 1.0)
+        level = (level[:-1] + level[1:]) / 2  # One colour per segment.
+        colors = np.zeros((len(level), 4))
+        colors[:, 0], colors[:, 3] = level, style["opacity"]
+        positions = np.repeat(points / 1000.0, 2, axis=0)[1:-1]
+        item.setData(pos=positions, color=np.repeat(colors, 2, axis=0), width=style["width"])
+        item.setVisible(bool(style["visible"]))
+
     def _redraw_plot(self):
+        if self.__dict__.get("_plotter_gradient") is not None:
+            self.set_plotter_gradient(*self._plotter_gradient)
         for key, data in list(self.__dict__.get("_plotter_data", {}).items()):
             self.set_plotter_layer(key, data)
         if self.__dict__.get("_plotter_moves") is not None:
@@ -914,9 +942,12 @@ class RobotView(QWidget):
         data = self.__dict__.setdefault("_plotter_data", {})
         for key in keys or self.plotter_items:
             self.plotter_items[key].setVisible(False)
-            data[key] = None
+            if key != "acceleration":  # Kept in _plotter_gradient, not as a layer.
+                data[key] = None
             if key == "track_moves":
                 self._plotter_moves = None
+            if key == "acceleration":
+                self._plotter_gradient = None
 
     def set_view_mode(self, mode):
         """3D: orbit freely, from the default camera. 2D: straight down, fitted to the drawing."""

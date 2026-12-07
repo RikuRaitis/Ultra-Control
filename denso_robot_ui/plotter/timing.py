@@ -15,7 +15,7 @@ other drawings and settings are estimates. See PenPlotterPlan.md.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 
 import numpy as np
@@ -27,16 +27,44 @@ BLEND_SPEED_FACTOR = 0.5         # Speed kept through a blended join (measured o
 SPLINE_POINT_DEFINE_S = 0.0105   # RobSlave SetSplinePoint per point (measured 7.5–10.6 ms).
 
 
+def speed_mm_s(percent):
+    """Tool speed (mm/s) at a controller speed (%), from the calibration above."""
+    return SPEED_MM_S_PER_PERCENT * float(percent)
+
+
+def speed_percent(mm_s):
+    """Controller speed (%, 0.1–100) for a tool speed (mm/s)."""
+    return round(min(max(float(mm_s) / SPEED_MM_S_PER_PERCENT, 0.1), 100.0), 3)
+
+
+def accel_mm_s2(percent):
+    """Tool acceleration (mm/s²) at an acceleration setting (%), from the calibration above."""
+    return ACCEL_MM_S2_PER_PERCENT * float(percent)
+
+
+def accel_percent(mm_s2):
+    """Acceleration setting (%, 1–100) for a tool acceleration (mm/s²)."""
+    return round(min(max(float(mm_s2) / ACCEL_MM_S2_PER_PERCENT, 1.0), 100.0), 3)
+
+
 @dataclass
 class Timeline:
     times: np.ndarray   # (K,) seconds from the start of the plot, non-decreasing.
     index: np.ndarray   # (K,) fractional track waypoint index at each time.
     stops: list         # Waypoint indexes where the pen comes to a full stop.
     total_s: float
+    # Each timed move's speed profile: (first waypoint, last waypoint, Profile).
+    profiles: list = field(default_factory=list)
 
     def position(self, t):
         """Fractional waypoint index at time `t`."""
         return float(np.interp(t, self.times, self.index))
+
+
+def run_acceleration_mm_s2(accel_percent, speed_percent):
+    """Tool acceleration (mm/s²) of a run: the setting, or with 0 (Auto) the controller's
+    own speed² / 100 percent."""
+    return _accel(accel_percent, speed_percent)
 
 
 def _accel(accel_percent, speed_percent):
@@ -45,9 +73,35 @@ def _accel(accel_percent, speed_percent):
     return ACCEL_MM_S2_PER_PERCENT * accel_percent
 
 
+@dataclass
+class Profile:
+    """One move's trapezoidal speed profile along its `length` (mm): speeds up from `v_in` at
+    `accel` over `d_up`, cruises at `v_peak` over `cruise`, slows down to `v_out`."""
+    length: float
+    v_in: float
+    v_peak: float
+    v_out: float
+    accel: float
+    d_up: float
+    cruise: float
+
+    def speed(self, s):
+        """(speed mm/s, acceleration along the path mm/s²) at distance `s` (array) into the move."""
+        s = np.clip(np.asarray(s, dtype=float), 0.0, self.length)
+        up = s <= self.d_up
+        down = s > self.d_up + self.cruise
+        speed = np.full(s.shape, self.v_peak)
+        speed[up] = np.sqrt(np.maximum(self.v_in ** 2 + 2 * self.accel * s[up], 0.0))
+        speed[down] = np.sqrt(np.maximum(self.v_out ** 2 + 2 * self.accel * (self.length - s[down]), 0.0))
+        along = np.zeros(s.shape)
+        along[up & (self.v_peak > self.v_in)] = self.accel
+        along[down & (self.v_peak > self.v_out)] = -self.accel
+        return np.minimum(speed, self.v_peak), along
+
+
 def _profile(length, v_max, v_in, v_out, accel):
     """Trapezoidal (or triangular) profile over `length` mm: returns a function from
-    distance to time, and the duration."""
+    distance to time, the duration and the Profile."""
     v_max = max(v_max, 1e-6)
     v_in, v_out = min(v_in, v_max), min(v_out, v_max)
     d_up = (v_max ** 2 - v_in ** 2) / (2 * accel)
@@ -71,7 +125,7 @@ def _profile(length, v_max, v_in, v_out, accel):
         r = s - d_up - cruise
         return t_up + t_cruise + (v_max - math.sqrt(max(v_max ** 2 - 2 * accel * r, 0.0))) / accel
 
-    return time_at, t_up + t_cruise + t_down
+    return time_at, t_up + t_cruise + t_down, Profile(length, v_in, v_max, v_out, accel, d_up, cruise)
 
 
 def plot_timeline(track, moves, draw_speed, travel_speed, acceleration, start_index=None):
@@ -85,6 +139,7 @@ def plot_timeline(track, moves, draw_speed, travel_speed, acceleration, start_in
     steps = np.linalg.norm(np.diff(points, axis=0), axis=1)
     distance = np.concatenate([[0.0], np.cumsum(steps)])
     times, index, stops = [0.0], [float(moves[0].point_index if start_index is None else start_index)], []
+    profiles = []
     clock = 0.0
     v_join = 0.0  # Speed carried into the current move from a blended join.
     prepared_at = {}  # Move number of a free curve -> time its points are defined.
@@ -119,7 +174,8 @@ def plot_timeline(track, moves, draw_speed, travel_speed, acceleration, start_in
         length = float(distance[hi] - distance[lo])
         if length <= 0 and move.path == "joint":
             continue
-        time_at, duration = _profile(max(length, 1e-6), v_max, v_join, v_out, accel)
+        time_at, duration, profile = _profile(max(length, 1e-6), v_max, v_join, v_out, accel)
+        profiles.append((lo, hi, profile))
         for k in range(lo + 1, hi + 1):
             times.append(clock + time_at(float(distance[k] - distance[lo])))
             index.append(float(k))
@@ -134,4 +190,32 @@ def plot_timeline(track, moves, draw_speed, travel_speed, acceleration, start_in
             times.append(clock)
             index.append(float(b))
     times = np.maximum.accumulate(np.asarray(times))
-    return Timeline(times, np.asarray(index), stops, float(times[-1]))
+    return Timeline(times, np.asarray(index), stops, float(times[-1]), profiles)
+
+
+CURVATURE_WINDOW_MM = 1.0  # Curvature from the path this far either side of each point.
+
+
+def path_acceleration(track, timeline, points, index):
+    """Acceleration of the pen (mm/s², model) at each of `points` (display_path: the path as
+    drawn, `index` its fractional waypoint indexes): along the path from the speed profile
+    (speeding up and slowing down) and across it in bends (speed² × curvature), combined.
+    Full stops and pauses count as zero. It is the timing model's estimate, not measured."""
+    points = np.asarray(points, dtype=float)
+    index = np.asarray(index, dtype=float)
+    track_points = np.asarray(track.points, dtype=float)
+    distance = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(track_points, axis=0), axis=1))])
+    at = np.interp(index, np.arange(len(distance)), distance)
+    speed, along = np.zeros(len(points)), np.zeros(len(points))
+    for lo, hi, profile in timeline.profiles:
+        inside = (index >= lo) & (index <= hi)
+        if inside.any():
+            speed[inside], along[inside] = profile.speed(at[inside] - distance[lo])
+    # Curvature: the circle through the points CURVATURE_WINDOW_MM before and after each one.
+    s = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1))])
+    before = np.column_stack([np.interp(np.maximum(s - CURVATURE_WINDOW_MM, 0.0), s, points[:, k]) for k in range(3)])
+    after = np.column_stack([np.interp(np.minimum(s + CURVATURE_WINDOW_MM, s[-1]), s, points[:, k]) for k in range(3)])
+    a, b, c = before - points, after - points, after - before
+    lengths = np.linalg.norm(a, axis=1) * np.linalg.norm(b, axis=1) * np.linalg.norm(c, axis=1)
+    curvature = np.where(lengths > 1e-12, 2 * np.linalg.norm(np.cross(a, b), axis=1) / np.maximum(lengths, 1e-12), 0.0)
+    return np.hypot(along, speed ** 2 * curvature)

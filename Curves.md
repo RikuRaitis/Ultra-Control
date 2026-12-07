@@ -75,13 +75,22 @@ Both are built from cubic polynomials, but they are defined differently:
 
 ## What the app does instead
 
+- Only drawing curves become Move S. Straight lines stay Move L and circular arcs stay
+  Move C, also where they join a curve smoothly (`runs` in
+  [track.py](denso_robot_ui/plotter/track.py)). A circle is drawn with arcs; an ellipse
+  is a free curve.
 - It places points on the drawing curve itself, at least every 40 mm and every 45° of
-  turn, and adds more wherever the stand-in spline would leave the drawing by more than
-  0.05 mm (`SPLINE_TOLERANCE_MM`). Neighbouring gaps differ at most 3×, so the spline
-  does not overshoot at tight bends.
-- On the Suunto logo at 300%, measured against the SVG with the stand-in spline: 562
-  points, error median 0.005 mm, 95th percentile 0.023 mm, maximum 0.048 mm (comment at
-  `SPLINE_MAX_STEP_MM` in [track.py](denso_robot_ui/plotter/track.py)).
+  turn, and adds more wherever the stand-in spline and the drawing between two points
+  are more than 0.05 mm (`SPLINE_TOLERANCE_MM`) apart. The check goes both ways: the
+  curve may not leave the drawing, and it may not cut a piece of the drawing off. Each
+  gap is compared only with the drawing between the same two points. Neighbouring gaps
+  differ at most 3×, so the spline does not overshoot at tight bends.
+- The check uses the same stand-in as the preview (periodic ends for a closed curve) and
+  splits a curve over 200 points into Move S pieces exactly as the robot moves do, so
+  each piece is checked as its own curve.
+- On the Suunto logo at 300%, each Move S as the preview draws it against the SVG: 514
+  pass points, maximum 0.048 mm, 99th percentile 0.041 mm. The earlier check let the
+  preview curve leave the drawing by up to 0.42 mm.
 - On the robot, Move S was measured as "about as accurate as Move C, not more"
   ([PenPlotterPlan.md](PenPlotterPlan.md)).
 - The gap between the stand-in and the real controller curve cannot be computed. The
