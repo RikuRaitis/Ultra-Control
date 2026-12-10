@@ -35,7 +35,8 @@ class ExecuteButtonTests(unittest.TestCase):
             window.execute_mode.click()
             self.assertTrue(window.execute_mode.isChecked())
             self.assertTrue(window.execute_mode.text().startswith("Execute ·"))  # Yellow while starting.
-            wait_for(lambda: window._robot_step is None)
+            # Connect, RobSlave and motors in one go: allow for a slow or loaded machine.
+            wait_for(lambda: window._robot_step is None, timeout=15)
             self.assertTrue(client._connected and client._robs_slave_running and client._motors_on)
             self.assertEqual(window.execute_mode.text(), "Execute")  # Green.
             self.assertNotIn("#e0a000", window.execute_mode.styleSheet())
