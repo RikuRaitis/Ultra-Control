@@ -353,12 +353,12 @@
   },
   "VIEW_PANEL": {
     "corner": "top_left",
-    "collapsed": false,
+    "collapsed": true,
     "collapsed_groups": [
       "target",
       "scene",
       "points",
-      "actual"
+      "drawing"
     ],
     "group_restore": {
       "points": [

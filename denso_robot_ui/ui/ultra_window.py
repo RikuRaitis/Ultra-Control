@@ -119,7 +119,6 @@ class ModeButton(QPushButton):
 
 
 PRESET_POSE_COUNT = 4
-# Same shape as the Simulate / Jog / Execute buttons above them, in blue.
 JOG_HELP = ("\nSimulate: only the target moves. Jog: the robot follows straight away. Execute: the robot "
             "moves from its actual pose (unsent target changes are dropped).")
 
@@ -502,11 +501,10 @@ class UltraWindow(QMainWindow):
 
     def _poses_box(self):
         """Poses tab: four named joint poses, each set from the target or the actual pose.
-        Their buttons sit under Simulate / Jog / Execute, so they work from every tab."""
+        Their buttons sit under Simulate / Execute, so they work from every tab."""
         page = QWidget(); v = QVBoxLayout(page)
-        note = QLabel(self.tr("Preset poses (joint angles). The blue buttons under Simulate / Jog / Execute go to "
-                              "them: Simulate "
-                              "sets the target, Jog and Execute move the robot."))
+        note = QLabel(self.tr("Preset poses (joint angles). The pose buttons under Simulate / Execute go to "
+                              "them: green in Simulate (moves the target), red in Execute (moves the robot)."))
         note.setWordWrap(True); note.setStyleSheet("color:#777"); v.addWidget(note)
         saved = getattr(config, "PRESET_POSES", None)
         saved = saved if isinstance(saved, list) else []
@@ -1203,7 +1201,12 @@ class UltraWindow(QMainWindow):
     def move_or_stop(self):
         plotter = getattr(self, "plotter", None)
         if plotter is not None and self.tabs.currentWidget() is plotter:
-            if self._preview_move is not None:
+            moving = bool(self.snapshot and self.snapshot.motion and self.snapshot.motion.moving)
+            if not plotter.plotting and (self.sequence is not None or self.move_pending or moving):
+                # A point run, move or jog started elsewhere shows Stop here too: stop it
+                # (it used to start a plot instead; code review 2026-12-10).
+                self.stop()
+            elif self._preview_move is not None:
                 self._stop_preview()  # Go to start playing in Simulate.
             elif plotter.sim is not None or self.simulate_mode.isChecked():
                 plotter.simulate_or_stop()
@@ -1465,6 +1468,8 @@ class UltraWindow(QMainWindow):
         if m is None:
             return [self.tr("no feedback")]
         problems = []
+        if m.robs_slave_running is None or m.motors_on is None:
+            problems.append(self.tr("state unknown"))
         if m.safety_ok is False:
             problems.append(self.tr("Safety blocked"))
         if m.robs_slave_running is False:
@@ -1503,6 +1508,10 @@ class UltraWindow(QMainWindow):
                 self._robot_step = None
                 self.message("Execute: safety inputs block the robot (Auto Enable or protective stop); clear "
                              "them on the robot, then press Execute again", logging.WARNING)
+            elif m.robs_slave_running is None or m.motors_on is None:
+                self._robot_step = None  # Unknown, not off: starting again would not help.
+                self.message("Execute: RobSlave and motor state cannot be read (" + m.reason + ")",
+                             logging.WARNING)
             elif not m.robs_slave_running:
                 self._request_step("RobSlave", lambda: self.request_slave(True))
             elif not m.motors_on:

@@ -363,8 +363,7 @@ preferences and are not restored.
 - RobSlave, motor, readiness, external-speed, Move, MotionComp, and MotionSkip handling.
 
 The controller remains authoritative for configured limits, safety circuits,
-operating mode, and speed limits. See [denso_robot_ui/README.md](denso_robot_ui/README.md)
-for controller setup, operation details, and offline tests.
+operating mode, and speed limits.
 
 ## Layout
 

@@ -717,6 +717,8 @@ class PlotterTab(QWidget):
             if not saved_only:
                 self.window.message("Load a drawing first")
             return
+        if saved_only and not isinstance(getattr(config, "PLOTTER_TOOLPATH", None), dict):
+            return  # Nothing saved: skip build_track (about 0.85 s at startup).
         self.invalidate_track()
         placement = self.placement()
         strokes = place(self.drawing.strokes, self.drawing.center, placement)
@@ -1223,11 +1225,12 @@ class PlotterTab(QWidget):
         self._run_moves = moves
         kind = PLOT_KINDS[1] if start_only else PLOT_KINDS[0]
         self.track_status.setStyleSheet("")
-        self.window.start_moves(kind, [m.label for m in moves], [m.joints for m in moves],
+        if not self.window.start_moves(kind, [m.label for m in moves], [m.joints for m in moves],
                                 [m.path for m in moves], self.track_status, self._robot_move_sent,
                                 blends=[m.blend for m in moves], aheads=[m.ahead for m in moves], vias=[m.points if m.path == "spline" else m.via for m in moves],
                                 prechecked=self.solution.collision_checked, trust_motion_complete=True,
-                                speed=speed, acceleration=self.speed_percents()[2], shares=shares)
+                                speed=speed, acceleration=self.speed_percents()[2], shares=shares):
+            return  # Rejected (the window says why): no progress, no recording.
         self._plot_started = time.monotonic()
         self._start_progress(None if start_only else moves)
         self._recording = None

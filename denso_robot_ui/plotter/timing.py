@@ -144,6 +144,13 @@ def plot_timeline(track, moves, draw_speed, travel_speed, acceleration, start_in
     v_join = 0.0  # Speed carried into the current move from a blended join.
     prepared_at = {}  # Move number of a free curve -> time its points are defined.
     defining_until = 0.0
+    # The next free curve after each move, found in one backward pass (was a forward scan
+    # per move: quadratic, 4.4 s for 8000 moves; code review 2026-12-10).
+    next_spline, upcoming = [None] * len(moves), None
+    for k in range(len(moves) - 1, -1, -1):
+        next_spline[k] = upcoming
+        if moves[k].path == "spline":
+            upcoming = k
     for number, move in enumerate(moves):
         if number == 0:
             continue
@@ -154,7 +161,7 @@ def plot_timeline(track, moves, draw_speed, travel_speed, acceleration, start_in
             start = max(clock, defining_until)
             defining_until = start + SPLINE_POINT_DEFINE_S * len(move.points)
             prepared_at[number] = defining_until
-        following = next((k for k in range(number + 1, len(moves)) if moves[k].path == "spline"), None)
+        following = next_spline[number]
         if following is not None and following not in prepared_at:
             start = max(clock, defining_until)
             defining_until = start + SPLINE_POINT_DEFINE_S * len(moves[following].points)

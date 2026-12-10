@@ -6,7 +6,7 @@ a modifier the wheel scrolls the surrounding scroll area.
 """
 from __future__ import annotations
 
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QLocale, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (QDoubleSpinBox, QFrame, QHBoxLayout, QLabel, QLineEdit, QSlider, QStyle,
                                QStyleOptionSlider, QToolButton)
@@ -238,15 +238,19 @@ class AxisRow(QFrame):
 
     def set_actual(self, value):
         """The live robot's value (None: unknown): actual box, slider marker, reset button."""
-        self.actual_value = None if value is None else float(value)
+        value = None if value is None else float(value)
+        if value == self.actual_value and value is not None:
+            return  # Called on every feedback (20–50 Hz): nothing to redraw.
+        self.actual_value = value
         if value is None:
             self.actual.setText("—")
             self.slider.set_marker(None)
         else:
-            shown = QDoubleSpinBox(); shown.setDecimals(1); shown.setRange(-1e9, 1e9)
-            full = QDoubleSpinBox(); full.setDecimals(4); full.setRange(-1e9, 1e9)
-            self.actual.setText(shown.textFromValue(float(value)) + self.suffix)  # One decimal, locale format.
-            self.actual.setToolTip(f"Actual (live robot): {full.textFromValue(float(value))}{self.suffix}. "
+            # Locale format as in the spin boxes (no group separator). Was two throw-away
+            # QDoubleSpinBox widgets per call, about 1 ms (code review 2026-12-10).
+            locale = QLocale(); locale.setNumberOptions(QLocale.OmitGroupSeparator)
+            self.actual.setText(locale.toString(value, "f", 1) + self.suffix)
+            self.actual.setToolTip(f"Actual (live robot): {locale.toString(value, 'f', 4)}{self.suffix}. "
                                    "Also the orange mark on the slider.")
             self.slider.set_marker(value * self.scale)
         self.reset.setEnabled(value is not None)

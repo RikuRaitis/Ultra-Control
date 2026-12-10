@@ -269,7 +269,6 @@ class MotionTests(unittest.TestCase):
     def test_long_running_motion_keeps_polling_until_controller_reports_complete(self):
         self.client.move_joints(self.targets, 1.)
         self.wire.robot_execute.side_effect = lambda robot, cmd, param=None: 0 if cmd == "MotionComp" else None
-        self.client._motion_started = 0.0  # Far beyond the former 15-second deadline.
         status = self.client.motion_status()
         self.assertTrue(status.moving)
         self.assertEqual(status.reason, "Moving…")

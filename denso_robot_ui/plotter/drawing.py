@@ -309,7 +309,6 @@ def _read_dxf(data):
 
 def parse_dxf(data):
     """(strokes in mm, skipped counts) from ASCII or binary DXF bytes."""
-    from ezdxf import recover
     from ezdxf.disassemble import recursive_decompose
     from ezdxf.path import make_path
 
@@ -347,7 +346,6 @@ def parse_dxf(data):
 def dxf_paths(data):
     """Each DXF line as its pieces (see Piece), in mm. ARC and CIRCLE are circular arcs;
     polylines are lines (bulges become curves); ELLIPSE and SPLINE are curves."""
-    from ezdxf import recover
     from ezdxf.disassemble import recursive_decompose
     from ezdxf.math import Bezier3P, Bezier4P
     from ezdxf.path import Command, make_path
@@ -366,14 +364,17 @@ def dxf_paths(data):
         if kind not in DXF_LINE_TYPES or entity.dxf.get("layer", "0").lower() in hidden_layers:
             continue
         if kind in ("ARC", "CIRCLE"):
-            center, radius = entity.dxf.center, entity.dxf.radius
+            radius = entity.dxf.radius
             start = math.radians(entity.dxf.start_angle) if kind == "ARC" else 0.0
             end = math.radians(entity.dxf.end_angle) if kind == "ARC" else 2 * math.pi
             if end <= start:
                 end += 2 * math.pi
             count = _samples((end - start) * radius * scale_mm)
             angles = np.linspace(start, end, count + 1)
-            points = np.c_[center.x + radius * np.cos(angles), center.y + radius * np.sin(angles)]
+            # Center and angles are in the entity's own coordinates (OCS): a mirrored block or
+            # an extrusion of (0, 0, -1) flips them. vertices() gives world coordinates, as the
+            # strokes (make_path) use (code review 2026-12-10).
+            points = np.array([(v.x, v.y) for v in entity.vertices(np.degrees(angles))], dtype=float)
             paths.append([Piece("arc", points * scale_mm)])
             continue
         try:

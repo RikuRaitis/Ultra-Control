@@ -20,7 +20,6 @@ class DensoRobotClient:
         self._robot = self._controller = self._task = self._task_status = None
         self._variables = {}
         self._motion_active = False
-        self._motion_started = 0.0
         self._motion_uncertain = False
         self._stop_requested = False
         self._continuous = False  # A move was sent while another was running.
@@ -108,6 +107,8 @@ class DensoRobotClient:
             self._robot = self._controller = self._task = self._task_status = None
             self._variables.clear()
             self._motion_active = self._motion_uncertain = self._continuous = False
+            self._stop_requested = False
+            self._skips = 0
             self._run_speed = None
             self._splines.clear()
             self._explicit_accel = True  # Unknown after reconnect: Auto resets it once.
@@ -415,7 +416,6 @@ class DensoRobotClient:
         until the waiting move starts, Stop cancels or QUEUE_WAIT_S passes. If a busy
         move had in fact been taken, a resend only repeats the same target."""
         self._motion_active = True  # Set before sending: timeout is ambiguous.
-        self._motion_started = time.monotonic()
         LOG.info("Sending RC7 %s move (comp=%d): %s; external speed <= %.3f%%", path, comp, pose, speed)
         deadline = time.monotonic() + self.QUEUE_WAIT_S
         moving = {}
@@ -461,7 +461,7 @@ class DensoRobotClient:
         moment, it runs as a normal move and the following MotionSkip stops it."""
         command = self._client.variable_getvalue(self._rbs_variable("T0"))
         if command[0] in (self.RBS_MOVE_L, self.RBS_MOVE_C, self.RBS_MOVE_S,
-                          self.RBS_CLR_SPLINE, self.RBS_SET_SPLINE):
+                          self.RBS_CLR_SPLINE, self.RBS_SET_SPLINE, *self.RBS_HIGH_PATH_ACCURACY.values()):
             self._rbs_put("T0", [0] * 9 + [-1])
             LOG.info("Withdrew a command RobSlave had not taken yet")
 
@@ -596,7 +596,6 @@ class DensoRobotClient:
         except Exception as exc:
             raise MotionUncertain("Reading RobSlave's command variable failed; use Stop/physical controls") from exc
         self._motion_active = True  # Set before writing: a failed write is ambiguous.
-        self._motion_started = time.monotonic()
         path = self.RBS_PATH[bool(blend)]
         end = ",".join(f"{v:.4f}" for v in targets)
         try:
@@ -746,12 +745,14 @@ class DensoRobotClient:
         status = self.motion_status()
         if not status.ready:
             raise MotionRejected(status.reason)
+        # Reset before the speed set-up: it runs RobSlave commands that a Stop left over
+        # from the last run would otherwise refuse ("Stopped while defining a free curve").
+        self._stop_requested = self._continuous = False
+        self._skips = 0
         actual_speed = self._set_run_speed(speed)
         # Recheck after prerequisite reads/speed update.
         current = self.get_joint_positions()
         targets = validate_move(targets, current, speed, allow_same=path == "spline")
-        self._stop_requested = self._continuous = False
-        self._skips = 0
         self._run_speed = actual_speed
         if path == "arc":
             self._send_arc(validate_move(via, current, speed), targets, blend, share=share)
@@ -920,9 +921,9 @@ class DensoRobotClient:
         status = self.motion_status()
         if not status.ready:
             raise MotionRejected(status.reason)
-        self._run_speed = self._set_run_speed(speed)
         self._stop_requested = self._continuous = False
         self._skips = 0
+        self._run_speed = self._set_run_speed(speed)
         return self._run_speed
 
     def test_move(self, comp, pose, option, queued=False, cancelled=lambda: False):
@@ -945,7 +946,6 @@ class DensoRobotClient:
             if not status.ready:
                 raise MotionRejected(status.reason)
         self._motion_active = True  # Set before sending: a timeout is ambiguous.
-        self._motion_started = time.monotonic()
         if was_active:
             self._continuous = True
         LOG.warning("TEST Robot_Move comp=%r pose=%r option=%r", comp, pose, option)

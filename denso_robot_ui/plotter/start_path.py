@@ -60,7 +60,8 @@ def start_moves(model, tool_offset_m, from_joints, start_joints, normal, paper_p
     start = np.asarray(start_joints[:6], float)
     safe = max(safe_height_mm, height(start) - MIN_LEG_MM)
     crossing = max(height(start), safe)
-    while crossing <= MAX_HEIGHT_MM + 1e-9:
+    highest = max(MAX_HEIGHT_MM, crossing)  # A start already higher is tried at its own height.
+    while crossing <= highest + 1e-9:
         # An arm already above the crossing height is not lowered first: it crosses down to
         # the pose above the start, and only the samples between are checked.
         up = current if height(current) >= crossing - MIN_LEG_MM else lifted(current, crossing)
@@ -78,4 +79,4 @@ def start_moves(model, tool_offset_m, from_joints, start_joints, normal, paper_p
             return moves or [(start.tolist(), "joint", "start position")]  # Already there.
         crossing = max(crossing + HEIGHT_STEP_MM, safe)
     raise NoSafeStart(f"No path to the start keeps the pen {safe_height_mm:.0f} mm above the paper "
-                      f"(tried up to {MAX_HEIGHT_MM:.0f} mm); move the arm up first")
+                      f"(tried up to {highest:.0f} mm); move the arm up first")

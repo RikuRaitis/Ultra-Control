@@ -80,6 +80,7 @@ class _ConsoleToLog:
         self.stream, self.logger, self.level = stream, logger, level
         self._partial, self._recent = "", {}
         self._busy = threading.local()
+        self._lock = threading.Lock()  # write() is called from the GUI and worker threads.
 
     def write(self, text):
         if self.stream is not None:
@@ -91,20 +92,24 @@ class _ConsoleToLog:
             return len(text)
         self._busy.on = True
         try:
-            self._partial += text
-            *lines, self._partial = self._partial.split(chr(10))
-            now = time.monotonic()
-            for line in lines:
-                line = line.rstrip()
-                if not line.strip() or now - self._recent.get(line, -1e9) < self.REPEAT_WINDOW_S:
-                    continue
-                self._recent[line] = now
-                if len(self._recent) > 500:
-                    self._recent = {k: t for k, t in self._recent.items() if now - t < self.REPEAT_WINDOW_S}
-                self.logger.log(self.level, line)
+            with self._lock:
+                self._write_lines(text)
         finally:
             self._busy.on = False
         return len(text)
+
+    def _write_lines(self, text):
+        self._partial += text
+        *lines, self._partial = self._partial.split(chr(10))
+        now = time.monotonic()
+        for line in lines:
+            line = line.rstrip()
+            if not line.strip() or now - self._recent.get(line, -1e9) < self.REPEAT_WINDOW_S:
+                continue
+            self._recent[line] = now
+            if len(self._recent) > 500:
+                self._recent = {k: t for k, t in self._recent.items() if now - t < self.REPEAT_WINDOW_S}
+            self.logger.log(self.level, line)
 
     def flush(self):
         if self.stream is not None:

@@ -82,6 +82,24 @@ class ReaderTests(unittest.TestCase):
             np.testing.assert_allclose(piece.points[-1], following.points[0], atol=0.01)
 
 
+class MirroredDxfArcTests(unittest.TestCase):
+    def test_arc_in_a_mirrored_block_is_where_the_stroke_is(self):
+        """Arc points in world coordinates (code review 2026-12-10): a block inserted with
+        xscale=-1 used to put the exact-mode arc at the mirrored position."""
+        import ezdxf
+        doc = ezdxf.new()
+        doc.header["$INSUNITS"] = 4  # mm
+        block = doc.blocks.new("B")
+        block.add_arc((10, 0), 5, 0, 90)
+        doc.modelspace().add_blockref("B", (0, 0), dxfattribs={"xscale": -1})
+        stream = io.StringIO(); doc.write(stream)
+        drawing = parse_drawing("mirrored.dxf", stream.getvalue().encode())
+        stroke = drawing.strokes[0]
+        arc = drawing.paths[0][0].points
+        ends = sorted(map(tuple, np.round([stroke[0], stroke[-1]], 3)))
+        self.assertEqual(sorted(map(tuple, np.round([arc[0], arc[-1]], 3))), ends)
+
+
 class ExactTrackTests(unittest.TestCase):
     def track(self, svg=SVG):
         drawing = parse_drawing("shapes.svg", svg)
