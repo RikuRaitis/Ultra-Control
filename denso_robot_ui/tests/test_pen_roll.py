@@ -120,3 +120,33 @@ class PenAngleTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PenTurnTests(unittest.TestCase):
+    # Let the pen angle change: the pen-axis solve and the pen angle of a pose.
+
+    @classmethod
+    def setUpClass(cls):
+        from pathlib import Path
+        from denso_robot_ui.ui.robot_model import VP6242Model
+        cls.model = VP6242Model(Path(__file__).resolve().parents[1] / "model" / "vp6242.urdf")
+
+    def test_pen_angle_of_a_pen_orientation(self):
+        from denso_robot_ui.plotter.track import pen_angle_deg
+        down = np.array([0.0, 0.0, -1.0])
+        for axis in (0, 1, 2):
+            for angle in (0.0, 75.0, 330.0):
+                self.assertAlmostEqual(pen_angle_deg(pen_orientation(axis, down, angle), axis, down), angle, places=6)
+
+    def test_pen_axis_solve_keeps_the_pen_down_and_turns_little(self):
+        from denso_robot_ui.plotter.track import _solve_pen_axis, pen_angle_deg
+        down, offset = np.array([0.0, 0.0, -1.0]), np.array([0.05, 0.0, 0.01])
+        seed = np.array([0.0, 30.0, 100.0, 0.0, -40.0, 0.0])
+        pose = self.model.kinematics.forward(np.radians(seed)[None, :])[0]
+        tip = pose[:3, 3] + pose[:3, :3] @ offset
+        joints, position_error, axis_error = _solve_pen_axis(self.model, seed, tip + [0.0, 0.0, -0.01], offset, 0,
+                                                             down)
+        self.assertLess(position_error, 1e-5)
+        self.assertLess(axis_error, 0.05)
+        turned = self.model.kinematics.forward(np.radians(joints)[None, :])[0, :3, :3]
+        self.assertAlmostEqual(abs(turned[:, 0] @ down), 1.0, places=6)

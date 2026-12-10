@@ -1,6 +1,7 @@
 """Jog step buttons, preset poses and the mouse wheel guard (2026-12-10)."""
 import time
 import unittest
+import numpy as np
 from unittest.mock import patch
 
 from PySide6.QtCore import QPoint, QPointF, Qt
@@ -88,7 +89,13 @@ class QuickControlTests(unittest.TestCase):
         window.pose_buttons[0].click()  # Simulate: the target travels there.
         self.assertEqual([round(s.value()) for s in window.joint_spins], [0, 0, 90, 0, 90, 0])
         self.assertIsNotNone(window._preview_move)  # Played, not a jump.
+        window._preview_move["t0"] -= window._preview_move["duration"] / 2 / window.preview_rate
+        window._preview_step()  # Half way: Angles & target shows the simulated pose.
+        shown = [s.value() for s in window.joint_spins]
+        np.testing.assert_allclose(shown, [window.robot_view.target[f"joint{i}"] for i in range(1, 7)], atol=0.006)
+        self.assertGreater(np.abs(np.array(shown) - [0, 0, 90, 0, 90, 0]).max(), 0.5)
         self.wait_for(lambda: window._preview_move is None)
+        self.assertEqual([round(s.value(), 6) for s in window.joint_spins], [0, 0, 90, 0, 90, 0])
         self.assertAlmostEqual(window.robot_view.target["joint3"], 90, places=2)
         window.joint_spins[0].setValue(30)
         window.pose_names[1].setText("Pen change")

@@ -105,6 +105,26 @@ class PlanningTests(unittest.TestCase):
             sm.plan_step(self.model, self.checker, seed, tcp, OFFSET, 2, 30.0, np.random.default_rng(1), tight)
         self.assertIn("joint limit", str(raised.exception))
 
+    def test_free_keeps_the_tip_fixed_and_turns_freely(self):
+        rng = np.random.default_rng(11)
+        seed = self.seed(2)
+        tcp = tip(self.model, seed)
+        for _ in range(3):
+            points, _ = sm.plan_step(self.model, self.checker, seed, tcp, OFFSET, None, 0.0, rng, LIMITS)
+            for joints in points:
+                self.assertLess(np.linalg.norm(tip(self.model, joints) - tcp) * 1000, 0.01)
+            self.assertTrue(sm.is_lively(np.abs(points[-1] - np.asarray(seed))))
+            seed = points[-1]
+
+    def test_random_turn_stays_within_its_limit(self):
+        from scipy.spatial.transform import Rotation
+        rng = np.random.default_rng(2)
+        current = Rotation.from_rotvec([0.3, -0.2, 1.0]).as_matrix()
+        for _ in range(50):
+            turned = sm.random_turn(rng, current)
+            angle = np.degrees(Rotation.from_matrix(current.T @ turned).magnitude())
+            self.assertLessEqual(angle, sm.FREE_TURN_DEG + 1e-9)
+
     def test_legs_are_short_enough_for_the_tolerance(self):
         for turn in (1.0, 20.0, 60.0):
             legs = sm.leg_count(turn, OFFSET)
@@ -123,7 +143,8 @@ class SelfMotionWindowTests(unittest.TestCase):
         with patch.object(config, "POINTS", [], create=True), \
                 patch.object(config, "VIEW_ITEMS", default_styles(), create=True), \
                 patch.object(config, "TOOL_OFFSET_MM", list(OFFSET * 1000)), \
-                patch.object(config, "SELF_MOTION_ORIENTATION", None, create=True):
+                patch.object(config, "SELF_MOTION_ORIENTATION", None, create=True), \
+                patch.object(config, "SELF_MOTION_TILT_LIMIT_DEG", sm.DEFAULT_TILT_LIMIT_DEG, create=True):
             self.client = MockRobotClient()
             self.window = UltraWindow(self.client, mock=True)
         self.window.speed.setValue(100)
@@ -156,7 +177,7 @@ class SelfMotionWindowTests(unittest.TestCase):
         window, tab = self.window, self.tab
         self.assertEqual(window.tabs.tabText(window.tabs.indexOf(tab)), "Self-motion")
         self.assertEqual([tab.orientation.itemText(i) for i in range(tab.orientation.count())],
-                         ["Tool Z down", "Tool X down", "Tool Y down"])
+                         ["Free", "Tool Z down", "Tool X down", "Tool Y down"])
         self.assertEqual((tab.orientation.currentText(), tab.tilt.value()), ("Tool Z down", 30))
         self.assertEqual((tab.tilt.minimum(), tab.tilt.maximum()), (0, 90))
         self.assertIn((tab.start_button, {"radius": 4}), window.move_buttons())
@@ -172,8 +193,20 @@ class SelfMotionWindowTests(unittest.TestCase):
             tab = type(self.tab)(window)
             self.assertEqual(tab.orientation.currentText(), "Tool Z down")
 
+    def test_free_disables_the_tilt_limit_and_is_saved(self):
+        tab = self.tab
+        tab.orientation.setCurrentIndex(tab.orientation.findText("Free"))
+        self.assertFalse(tab.tilt.isEnabled())
+        self.assertEqual(tab.settings()["SELF_MOTION_ORIENTATION"], 0)
+        tab.orientation.setCurrentIndex(tab.orientation.findText("Tool Z down"))
+        self.assertTrue(tab.tilt.isEnabled())
+        with patch.object(config, "SELF_MOTION_ORIENTATION", 0, create=True):
+            loaded = type(tab)(self.window)
+        self.assertEqual(loaded.orientation.currentText(), "Free")
+        self.assertFalse(loaded.tilt.isEnabled())
+
     def test_settings_are_saved_and_loaded(self):
-        self.tab.orientation.setCurrentIndex(1)
+        self.tab.orientation.setCurrentIndex(2)  # Tool X down.
         self.tab.tilt.setValue(12)
         self.assertEqual(self.tab.settings(), {"SELF_MOTION_ORIENTATION": 2, "SELF_MOTION_TILT_LIMIT_DEG": 12})
         with patch.object(config, "SELF_MOTION_ORIENTATION", 3, create=True), \

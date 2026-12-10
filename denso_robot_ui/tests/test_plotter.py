@@ -241,6 +241,7 @@ class PlotterTabTests(unittest.TestCase):
                 patch.object(config, "PLOTTER_FREE_CURVES", True, create=True), \
                 patch.object(config, "PLOTTER_ARC_MOVES", True, create=True), \
                 patch.object(config, "PLOTTER_LINE_MOVES", True, create=True), \
+                patch.object(config, "PLOTTER_TURN_PEN", False, create=True), \
                 patch.object(config, "PLOTTER_TRAVEL_SPEED_MM_S", 800.0, create=True), \
                 patch.object(config, "PLOTTER_ACCELERATION_MM_S2", 2500.0, create=True), \
                 patch.object(config, "PLOTTER_PLACEMENT", {"x": 300, "y": 0, "z": 50}, create=True):
@@ -303,6 +304,7 @@ class PlotterTabTests(unittest.TestCase):
         self.assertEqual(len(view.plotter_items["waypoints"].pos), 4)
         self.assertRegex(plotter.estimate_label.text(), r"^Estimated plot time \d+\.\d s")
         self.assertFalse(view.plotter_items["track_bad"].visible())
+        self.assertFalse(view.plotter_items["pen_turns"].visible())  # One pen angle: no changes.
         # The solved joints put the pen tip on every waypoint.
         names = [f"joint{i}" for i in range(1, 7)]
         for index in (0, len(plotter.track.points) // 2, -1):
@@ -321,7 +323,13 @@ class PlotterTabTests(unittest.TestCase):
         self.assertRegex(plotter.progress.label.text(), r"^Simulation \d+ % · \d+:\d\d remaining$")
         bottom = plotter.progress.geometry().bottom()
         self.assertGreater(bottom, self.window.robot_view.view.height() - 30)
+        # Angles & target follows the simulated pose (joints and X/Y/Z) while it plays.
+        shown = [s.value() for s in self.window.joint_spins]
+        np.testing.assert_allclose(shown, [view.target[n] for n in names], atol=0.006)
+        self.assertGreater(np.abs(np.array(shown) - target).max(), 0.1)
+        np.testing.assert_allclose([s.value() for s in self.window.xyz], view.target_tcp_mm(), atol=0.06)
         self.wait_for(lambda: plotter.sim is None, timeout=20)
+        np.testing.assert_allclose([s.value() for s in self.window.joint_spins], target, atol=1e-9)
         self.assertTrue(plotter.progress.isHidden())
         self.assertEqual(plotter.track_status.text(),
                          f"Simulation complete in {plotter.timeline.total_s:.1f} s (estimated plot time).")
@@ -413,6 +421,47 @@ class PlotterTabTests(unittest.TestCase):
         window.self_collision_guard.setChecked(True)  # Free curves would be refused mid-plot.
         self.assertIsNone(plotter.solution)
         self.assertIn("generate the toolpath again", plotter.track_status.text())
+
+    def test_letting_the_pen_angle_change_reaches_what_one_angle_does_not(self):
+        """2026-12-11: Suunto logo at 500 % with Tool X down failed at every single pen angle
+        although each waypoint could be jogged to (jogging lets the pen angle change). With the
+        self-collision guard on, the arm then folds into its base on the near lines: the guard
+        is off here, as in the other solve tests."""
+        plotter, window = self.plotter, self.window
+        window.self_collision_guard.setChecked(False)
+        for spin, value in zip(window.tool_offset, (50.0, 0.0, 10.0)):
+            spin.setValue(value)
+        plotter.pen_axis.setCurrentIndex(plotter.pen_axis.findData(0))
+        plotter.load_file(str(Path(__file__).resolve().parents[2] / "testdata" / "Suunto-Logo.svg"))
+        plotter.set_placement(Placement(x=216.4, y=-18.3, z=0.0, rz=90.0, scale=5.0))
+        self.assertFalse(plotter.turn_pen.isChecked())  # Off by default.
+        plotter.generate_track()
+        self.wait_for(lambda: plotter.worker is None, timeout=120)
+        self.assertFalse(plotter.solution.reachable)
+        self.assertIn("with the pen at the same angle", plotter.track_status.text())
+        plotter.turn_pen.setChecked(True)
+        self.assertIsNone(plotter.solution)  # The option changes the toolpath.
+        plotter.generate_track()
+        self.wait_for(lambda: plotter.worker is None, timeout=300)
+        solution = plotter.solution
+        self.assertTrue(solution.reachable, plotter.track_status.text())
+        self.assertTrue(solution.lines_only)
+        self.assertGreater(solution.pen_angle_change_deg, 1.0)
+        self.assertIn("the pen angle changes by", plotter.track_status.text())
+        self.assertEqual(len(solution.joints), len(plotter.track.points))
+        self.assertEqual({move.path for move in plotter.robot_moves(solution)[1:]}, {"linear"})
+        turns = window.robot_view.plotter_items["pen_turns"]  # Legend: Pen angle changes.
+        self.assertTrue(turns.visible())
+        self.assertGreater(len(turns.pos), 0)
+        saved = plotter.settings()
+        self.assertTrue(saved["PLOTTER_TURN_PEN"])
+        self.assertTrue(saved["PLOTTER_TOOLPATH"]["lines_only"])
+        with patch.object(config, "PLOTTER_TOOLPATH", saved["PLOTTER_TOOLPATH"], create=True):
+            plotter.invalidate_track()
+            plotter.generate_track(saved_only=True)  # Restored at startup, not solved again.
+        self.assertIsNone(plotter.worker)
+        self.assertTrue(plotter.solution.reachable and plotter.solution.lines_only)
+        self.assertEqual(len(plotter.solution.joints), len(plotter.track.points))
 
     def test_unreachable_track_is_reported(self):
         plotter = self.plotter

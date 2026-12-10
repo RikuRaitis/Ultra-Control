@@ -1,14 +1,3 @@
-Commit everything (including ToDo.txt) and push to remote
-
--------------------------------------------------------------
-
-Do a full code review, check at least
-- if we have any dead code and files
-- Possible bugs
-- Is there re-factoring needs?
-- Anywhere to speedup the startup or executions (performance optimisation)
-
-Fix trvial bugs inmediately and write report of other findings to Code_review.md
 
 -------------------------------------------------------------
 

@@ -73,7 +73,7 @@ class SettingsTests(unittest.TestCase):
                     window.plotter.travel_speed.setValue(720)
                     window.plotter.plot_acceleration.setValue(2000)
                     window.plotter.place_spins["rz"].setValue(30)
-                    window.self_motion.orientation.setCurrentIndex(2)  # Tool Y down.
+                    window.self_motion.orientation.setCurrentIndex(3)  # Tool Y down.
                     window.self_motion.tilt.setValue(45)
                     window.set_cartesian_at_tool(False)
                     window.path_type.setCurrentIndex(window.path_type.findData("linear"))

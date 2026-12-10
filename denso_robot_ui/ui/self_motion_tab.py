@@ -1,5 +1,6 @@
 """The Self-motion tab: the pen tip (TCP) stays where it is while the joints move at random
-until Stop. Each step turns the tool to a random orientation inside a cone around "down", as
+until Stop. Each step turns the tool to a random orientation inside a cone around "down" (or,
+with Orientation Free, by a random turn about any axis), as
 a chain of short linear moves (a controller Move L keeps the flange, not the pen tip, on a
 straight line, so one long move would swing the tip). Simulate plays the chain on the target
 robot (ui/motion_preview.py); Execute sends it as continuous Move L moves through the window's
@@ -37,6 +38,7 @@ ROTATION_TOLERANCE_RAD = 1e-5  # ... and this close to the wanted orientation.
 MAX_TURN_DEG = 60.0           # Largest turn of one step (more legs than are useful); a start outside the cone adds its lean.
 PREVIEW_TURN_STEP_DEG = 0.4   # Simulate frames: joints are interpolated between them, so they are close.
 MIN_STEP_S = 0.5              # Simulate: shortest time of one step.
+FREE_TURN_DEG = 45.0          # Orientation Free: largest random turn of one step.
 
 
 class SelfMotionError(ValueError):
@@ -64,6 +66,14 @@ def random_orientation(rng, axis, tilt_limit_deg, current):
         swing = Rotation.from_rotvec(math.pi * across / np.linalg.norm(across))
     twist = Rotation.from_rotvec(direction * math.radians(rng.uniform(-TWIST_RANGE_DEG, TWIST_RANGE_DEG)))
     return (twist * swing).as_matrix() @ current
+
+
+def random_turn(rng, current, max_turn_deg=FREE_TURN_DEG):
+    """Orientation Free: `current` (3x3) turned about a random axis by up to `max_turn_deg`."""
+    from scipy.spatial.transform import Rotation
+    axis = rng.normal(size=3)
+    axis /= np.linalg.norm(axis)
+    return Rotation.from_rotvec(axis * math.radians(rng.uniform(0.0, max_turn_deg))).as_matrix() @ current
 
 
 def leg_count(turn_deg, offset_m):
@@ -120,6 +130,7 @@ def is_lively(change):
 def plan_step(model, checker, seed, tcp, offset, axis, tilt_limit_deg, rng, limits,
               joint_speed_deg_s=180.0, linear_speed_mm_s=10.0):
     """Plan one step: a random target orientation inside the tilt cone and the legs to it.
+    `axis` None is Orientation Free: a random turn about any axis, no tilt cone.
     Returns (waypoints, planned): the joint waypoints (the first is `seed`) and the Simulate
     plan of linear moves between them (ui/motion_preview.plan). Raises SelfMotionError when
     MAX_DRAWS random orientations all fail (no solution, joint-limit or J5 margin, a jump
@@ -127,16 +138,18 @@ def plan_step(model, checker, seed, tcp, offset, axis, tilt_limit_deg, rng, limi
     seed = np.asarray(seed, float)[:6]
     reasons = {}
     current = model.tcp_pose(dict(zip(NAMES, seed)))[:3, :3]
-    lean = tool_axis_tilt_deg(current, axis)
+    free = axis is None
+    lean = 0.0 if free else tool_axis_tilt_deg(current, axis)
     max_turn = MAX_TURN_DEG + max(0.0, lean - tilt_limit_deg)  # A start outside the cone may need a long way in.
     for _ in range(MAX_DRAWS):
-        target = random_orientation(rng, axis, tilt_limit_deg, current)
+        target = random_turn(rng, current) if free else random_orientation(rng, axis, tilt_limit_deg, current)
         try:
             points = waypoints(model, seed, tcp, offset, target, max_turn)
         except SelfMotionError as exc:
             reasons[str(exc)] = reasons.get(str(exc), 0) + 1
             continue
-        tilts = [tool_axis_tilt_deg(model.tcp_pose(dict(zip(NAMES, q)))[:3, :3], axis) for q in points]
+        tilts = [0.0] * len(points) if free else [
+            tool_axis_tilt_deg(model.tcp_pose(dict(zip(NAMES, q)))[:3, :3], axis) for q in points]
         # The turn may start outside the cone (a pose set by hand); it must not lean further out.
         change = np.abs(points[-1] - seed)
         problem = ("the turn leaves the tilt limit" if max(tilts[1:]) > max(tilt_limit_deg, tilts[0]) + TILT_CHECK_DEG else
@@ -186,14 +199,16 @@ class SelfMotionTab(QWidget):
         v.addWidget(note)
         box = QGroupBox(self.tr("Self-motion")); g = QGridLayout(box); g.setColumnStretch(1, 1)
         self.orientation = QComboBox()
-        for index in (1, 2, 3):  # Same terms and order as the Orientation on Angles & target, without Free.
+        for index in (0, 1, 2, 3):  # Same terms and order as the Orientation on Angles & target.
             self.orientation.addItem(window.axis_down.itemText(index), index)
         saved = getattr(config, "SELF_MOTION_ORIENTATION", None)
-        jog = window.axis_down.currentIndex()
-        index = self.orientation.findData(saved if saved in (1, 2, 3) else jog if jog else 1)
+        jog = window.axis_down.currentIndex()  # Its Free does not carry over: Tool Z down is the default.
+        index = self.orientation.findData(saved if saved in (0, 1, 2, 3) else jog if jog else 1)
         self.orientation.setCurrentIndex(max(0, index))
         self.orientation.setAccessibleName(self.tr("Orientation"))
-        self.orientation.setToolTip(self.tr("The tool axis that is kept within the tilt limit of straight down."))
+        self.orientation.setToolTip(self.tr("The tool axis that is kept within the tilt limit of straight down. "
+                                            "Free: the tool may turn to any orientation."))
+        self.orientation.currentIndexChanged.connect(self.refresh_buttons)
         self.tilt = QDoubleSpinBox(); self.tilt.setRange(0, 90); self.tilt.setDecimals(0); self.tilt.setSingleStep(5)
         saved_tilt = getattr(config, "SELF_MOTION_TILT_LIMIT_DEG", DEFAULT_TILT_LIMIT_DEG)
         self.tilt.setValue(float(saved_tilt) if isinstance(saved_tilt, (int, float)) else DEFAULT_TILT_LIMIT_DEG)
@@ -239,8 +254,9 @@ class SelfMotionTab(QWidget):
         self.tcp = tool_pose(window.robot_view.model.tcp_pose(dict(zip(NAMES, joints))), offset)[:3, 3].copy()
         self.axis = (None, 2, 0, 1)[self.orientation.currentData()]
         self.running, self.steps, self._exact = True, 0, None
-        window.message(f"Self-motion started ({self.orientation.currentText()}, tilt limit "
-                       f"{self.tilt.value():g}°, {'Simulate' if window.simulate_mode.isChecked() else 'Execute'}): "
+        limit = "" if self.axis is None else f", tilt limit {self.tilt.value():g}°"
+        window.message(f"Self-motion started ({self.orientation.currentText()}{limit}, "
+                       f"{'Simulate' if window.simulate_mode.isChecked() else 'Execute'}): "
                        f"pen tip at X {self.tcp[0] * 1000:.1f}, Y {self.tcp[1] * 1000:.1f}, "
                        f"Z {self.tcp[2] * 1000:.1f} mm")
         window._update_controls()
@@ -331,8 +347,8 @@ class SelfMotionTab(QWidget):
         self.start_button.setToolTip(self.tr("Stop the self-motion.") if self.running else self.tr(
             "Start the self-motion (also the Motion box button). Simulate moves the target; Execute moves the robot."))
         self.start_button.setEnabled(self.running or self.can_start())
-        for widget in (self.orientation, self.tilt):
-            widget.setEnabled(not self.running)
+        self.orientation.setEnabled(not self.running)
+        self.tilt.setEnabled(not self.running and self.orientation.currentData() != 0)  # Free has no tilt limit.
 
     def move_buttons(self):
         """Buttons that move the arm (coloured red / green by the window)."""

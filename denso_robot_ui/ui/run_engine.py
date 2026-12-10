@@ -352,7 +352,7 @@ class RunEngineMixin:
         if move is None:
             return
         elapsed = (time.monotonic() - move["t0"]) * getattr(self, "preview_rate", 1.0)
-        self.robot_view.set_target(motion_preview.pose_at(move["planned"], elapsed))
+        self.show_simulated_pose(motion_preview.pose_at(move["planned"], elapsed))
         if elapsed >= move["duration"]:
             self._stop_preview()
             if move.get("on_done"):
@@ -361,7 +361,7 @@ class RunEngineMixin:
     def _stop_preview(self):
         self._preview_timer.stop()
         self._preview_move = None
-        self.robot_view.set_target([s.value() for s in self.joint_spins])
+        self.end_simulated_pose()
         self._update_controls()
 
     def cycle_or_stop(self):

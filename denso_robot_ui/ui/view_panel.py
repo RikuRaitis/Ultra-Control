@@ -112,6 +112,8 @@ GROUPS = (
         _marker("joins", "Move change without stopping", "#a6a6b3", 5.0,
                 "Where one move flows into the next without stopping."),
         _marker("unreachable", "Unreachable", "#ff4040", 7.0, "Toolpath waypoints the robot cannot reach."),
+        _marker("pen_turns", "Pen angle changes", "#ffe14d", 7.0,
+                "Waypoints where the pen turns about its own axis (Let the pen angle change).", marker="diamond"),
     )),
     ("run", "Run", (
         _line("sim", "Simulated pen track", "#b373ff", 1.0, 3.0, "What the simulation has drawn so far."),

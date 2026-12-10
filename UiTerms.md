@@ -100,8 +100,10 @@ usual one in robotics, CNC or plotting, propose the usual term (and why) before 
 | Connection and status: Jog (checkbox, with Execute) | Was the third mode button; "jog" stays the robot term for sending target changes straight away. |
 | Plotter: Calibrate box and Plot box removed (2026-12-10, later) | Paper height and Touch off are in Layout; plot speeds are in Toolpath, under its buttons. |
 | Self-motion (tab) | Requested as "Dance". Robotics term for joint motion that keeps the tool point in place (the self-motion of a redundant arm; also called null-space motion). Proposed: "Self-motion"; agreed with the user. |
-| Self-motion: Orientation (Tool Z down / Tool X down / Tool Y down) | Requested as "pen restriction". Same term and options as Orientation on Angles & target, without Free. |
+| Self-motion: Orientation (Free / Tool Z down / Tool X down / Tool Y down) | Requested as "pen restriction"; Free was requested as "No restriction". Same term and options as Orientation on Angles & target. Free: the tool may turn to any orientation (Tilt limit off). |
 | Self-motion: Tilt limit (°) | Requested as "how many degrees the down rule can be broken". The largest angle the tool axis may lean from straight down: a cone around down (CNC and robot "tilt angle"). |
+| Plotter: Let the pen angle change (Advanced settings) | Requested in these words. "Pen angle" is the app's term for the pen's turn about its own axis (Generate reports it). Off: one pen angle for the whole drawing. On: when no single angle reaches everything, the pen turns where it must and the toolpath uses lines (Move L) only. |
+| View legend, Toolpath: Pen angle changes | Requested as "places where pen angle is changed". Diamond markers on the waypoints where the pen turns about its own axis; shown only for a toolpath generated with Let the pen angle change. |
 
 ## Translations
 

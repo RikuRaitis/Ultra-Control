@@ -41,6 +41,7 @@ DRAWING_DISPLAY_STRIDE = 5  # Curve samples are 0.02 mm apart; every 5th (0.1 mm
 JOIN_COLOR = (0.65, 0.65, 0.7, 1.0)  # Where one move flows into the next without stopping.
 PEN_DOWN_COLOR = (0.3, 1.0, 0.4, 1.0)
 PEN_UP_COLOR = (1.0, 0.45, 0.25, 1.0)
+PEN_TURN_COLOR = (1.0, 0.88, 0.3, 1.0)  # Where the pen angle changes (Let the pen angle change).
 STOP_COLOR = (1.0, 1.0, 1.0, 0.9)
 WAYPOINT_COLOR = (1.0, 0.3, 0.3, 1.0)  # Points sent with the drawing moves (Move S pass points, ...).
 TOOL_TIP_COLOR = (1.0, 0.1, 0.1, 1.0)
@@ -62,13 +63,15 @@ VIEW_MODES = ("3d", "2d")
 # fixed look (the track before its moves are known and the pen-angle search).
 LAYER_STYLE = {"outline": "outline", "track_up": "travel", "sim_trail": "sim", "actual_trail": "actual",
                "pen_down": "pen_down", "pen_up": "pen_up", "stops": "stops", "joins": "joins",
-               "waypoints": "waypoints", "track_bad": "unreachable", "sim_pen": "sim_pen"}
+               "waypoints": "waypoints", "track_bad": "unreachable", "sim_pen": "sim_pen",
+               "pen_turns": "pen_turns"}
 # Layers coloured by type, one line item per type (each type has its own style): prefix, types.
 TYPED_LAYERS = {"drawing": ("drawing_", ("line", "arc", "curve")),
                 "track_moves": ("move_", ("linear", "arc", "spline"))}
 MARKER_LAYERS = {"track_bad": (POINT_UNREACHABLE_COLOR, 7), "sim_pen": ((1.0, 1.0, 1.0, 1.0), 12),
                  "pen_down": (PEN_DOWN_COLOR, 9), "pen_up": (PEN_UP_COLOR, 9), "stops": (STOP_COLOR, 6),
-                 "joins": (JOIN_COLOR, 5), "waypoints": (WAYPOINT_COLOR, 5), "search_fail": (SEARCH_FAIL_COLOR, 16)}
+                 "joins": (JOIN_COLOR, 5), "waypoints": (WAYPOINT_COLOR, 5), "search_fail": (SEARCH_FAIL_COLOR, 16),
+                 "pen_turns": (PEN_TURN_COLOR, 7)}
 OVERLAY_SUFFIXES = ("", "_target")  # Live robot, target preview.
 
 def _register_robot_lighting():

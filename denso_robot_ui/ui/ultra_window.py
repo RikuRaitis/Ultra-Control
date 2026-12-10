@@ -115,6 +115,7 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         super().__init__(); self.client = client; self.mock = mock
         self.state = "Disconnected"; self.snapshot = None; self.have_state = False; self.move_pending = False
         self.start_pending = False; self.motor_pending = False; self.closing = False; self.editing_xyz = False; self.targets_initialized = False
+        self._simulated_target = None  # The target while a simulation shows its pose (show_simulated_pose).
         self._collision_checker = None  # Built on first use (collision_checker()).
         self._collision_setup_error = ""
         # Slider ticks coalesce into one collision preview (_schedule_collision_preview).
@@ -547,6 +548,31 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
 
     def refresh_points_view(self):
         self.points_tab.refresh_view()
+
+    def show_simulated_pose(self, joints):
+        """A simulation's pose (Simulate moves, Points, Self-motion, plotter Simulate) in the
+        Angles & target joint and X/Y/Z values while it plays. Display only: nothing is sent,
+        Jog does not follow, and end_simulated_pose() puts the target back."""
+        if self._simulated_target is None:
+            self._simulated_target = [s.value() for s in self.joint_spins]
+        self.robot_view.set_target(list(joints))  # Unrounded: the 3D view follows the exact pose.
+        for spin, slider, value in zip(self.joint_spins, self.joint_sliders, joints):
+            with QSignalBlocker(spin):
+                spin.setValue(float(value))
+            self._sync_slider(slider, spin.value())
+        self._sync_xyz_from_target()
+
+    def end_simulated_pose(self):
+        """A simulation ended: Angles & target and the target robot show the target again."""
+        saved, self._simulated_target = self._simulated_target, None
+        if saved is not None:
+            for spin, slider, value in zip(self.joint_spins, self.joint_sliders, saved):
+                with QSignalBlocker(spin):
+                    spin.setValue(value)
+                self._sync_slider(slider, spin.value())
+        self.robot_view.set_target([s.value() for s in self.joint_spins])
+        if saved is not None:
+            self._sync_xyz_from_target()
 
     def _show_joint_target(self, joints):
         """Show joint targets without changing the selected restriction."""

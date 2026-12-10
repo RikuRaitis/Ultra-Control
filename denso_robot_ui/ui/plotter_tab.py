@@ -26,7 +26,7 @@ from ..plotter.start_path import NoSafeStart, start_moves
 from ..plotter.timing import (accel_mm_s2, accel_percent, path_acceleration, plot_timeline,
                               run_acceleration_mm_s2, speed_mm_s, speed_percent)
 from ..plotter.track import (place_paths, MAX_BLEND_CORNER_DEG, SIMPLIFY_MM, Placement, build_track, outline, place,
-                             robot_moves, solve_track_best, check_track_collisions, display_path, smooth_points,
+                             robot_moves, solve_track_best, pen_turn_indices, check_track_collisions, display_path, smooth_points,
                              MIN_MOVE_DEG, RobotMove, TrackSolution)
 
 LOG = logging.getLogger(__name__)
@@ -46,7 +46,8 @@ SEARCH_SCREEN_POINT_S = 0.004  # Pause per move target in the quick check of an 
 SEARCH_SOLVE_POINT_S = 0.003   # Pause per waypoint in the full solve.
 SEARCH_START_S = 0.25          # Pause on each start pose.
 SEARCH_RESULT_S = 0.4          # Pause on each angle's outcome.
-SEARCH_STAGES = {"screen": "quick check of the move targets", "solve": "full solve of every waypoint"}
+SEARCH_STAGES = {"screen": "quick check of the move targets", "solve": "full solve of every waypoint",
+                 "turn": "full solve, lines only, the pen angle may change"}
 
 
 def _search_name(angle, wrist):
@@ -64,11 +65,12 @@ class TrackWorker(QThread):
     watched = Signal(object)  # Show search: one step of the search (dict, see solve_track_best).
 
     def __init__(self, model, track, tool_offset_m, pen_axis, pen_direction, parent=None,
-                 collision_checker=None, show_search=False):
+                 collision_checker=None, show_search=False, turn_track=None):
         super().__init__(parent)
         self.arguments = (model, track, np.array(tool_offset_m), pen_axis,
                           np.array(pen_direction), dict(config.JOINT_LIMITS))
         self.track = track
+        self.turn_track = turn_track  # Let the pen angle change: the lines-only track.
         self.collision_checker = collision_checker
         self.show_search = show_search
         self._solved = []
@@ -100,13 +102,15 @@ class TrackWorker(QThread):
         try:
             def check_collisions(solution):
                 self.checking.emit()
-                return check_track_collisions(self.collision_checker, self.track, solution,
+                track = self.turn_track if solution.lines_only else self.track
+                return check_track_collisions(self.collision_checker, track, solution,
                                               cancelled=self.isInterruptionRequested,
                                               progress=self.progress.emit)
             check = check_collisions if self.collision_checker is not None else None
             solution = solve_track_best(*self.arguments, cancelled=self.isInterruptionRequested,
                                         progress=self.progress.emit, check=check, trying=self.trying.emit,
-                                        watch=self._watch if self.show_search else None)
+                                        watch=self._watch if self.show_search else None,
+                                        turn_track=self.turn_track)
             if solution is None:
                 return
             self.solved.emit(solution)
@@ -187,6 +191,7 @@ class PlotterTab(QWidget):
         self.view.view.shift_handler = self.handle_view_mouse
         self._restored = False
         self._solution_key = None
+        self._turn_track = None  # Let the pen angle change: the lines-only track of the solve.
         # Plot progress over the bottom of the 3D view (robot runs and Simulate).
         self.progress = PlotProgressOverlay(self.view.view)
         self._progress_plan = None  # (planned end time of each run move, total) of the running plot.
@@ -422,6 +427,13 @@ class PlotterTab(QWidget):
         self.continuous.setChecked(bool(getattr(config, "PLOTTER_CONTINUOUS", True)))
         self.continuous.setToolTip(self.tr("On (normal): moves along a line blend into each other (pass motion). "
                                            "Off stops after every move, only for troubleshooting."))
+        self.turn_pen = QCheckBox(self.tr("Let the pen angle change"))
+        self.turn_pen.setChecked(bool(getattr(config, "PLOTTER_TURN_PEN", False)))
+        self.turn_pen.setToolTip(self.tr(
+            "Off (normal): the pen keeps one angle about its own axis for the whole drawing. On: when no "
+            "single angle reaches every waypoint, Generate solves again letting the pen turn about its axis "
+            "where it must (as jogging does). That toolpath draws with lines (Move L) only: arcs and free "
+            "curves keep the pen on the line only at one angle."))
         self.return_to_start = QCheckBox(self.tr("Return to start after plot"))
         self.return_to_start.setChecked(bool(getattr(config, "PLOTTER_RETURN_TO_START", True)))
         self.return_to_start.setToolTip(self.tr(
@@ -431,8 +443,8 @@ class PlotterTab(QWidget):
                         (self.tr("Tilt X"), self.place_spins["rx"]), (self.tr("Tilt Y"), self.place_spins["ry"]),
                         (self.tr("Sharp corner"), self.sharp_corner), (None, self.corner_stops),
                         (None, self.continuous), (None, self.return_to_start),
-                        (None, self.show_search), (None, self.commands_button)))
-        a.addWidget(QLabel(self.tr("Move types")), 5, 0); a.addWidget(self.curves, 5, 1, 1, 3)
+                        (None, self.show_search), (None, self.turn_pen), (None, self.commands_button)))
+        a.addWidget(QLabel(self.tr("Move types")), 6, 0); a.addWidget(self.curves, 6, 1, 1, 3)
         layout.addWidget(self.advanced)
         self.continuous.toggled.connect(lambda *_: self._update_buttons())
         for widget in (self.draw_speed, self.travel_speed, self.plot_acceleration):
@@ -458,6 +470,7 @@ class PlotterTab(QWidget):
         for widget in (self.start_lift, self.travel_lift, self.tolerance):
             widget.valueChanged.connect(lambda *_: self.invalidate_track())
         self.pen_axis.currentIndexChanged.connect(lambda *_: self.invalidate_track())
+        self.turn_pen.toggled.connect(lambda *_: self.invalidate_track())
         self.free_curves.toggled.connect(self._line_moves_state)
         self._line_moves_state()
         for box in (self.free_curves, self.arc_moves, self.line_moves):
@@ -687,7 +700,8 @@ class PlotterTab(QWidget):
         had_track = self.track is not None
         self.track = self.solution = None
         self.view.clear_plotter_layers("track_up", "track_down", "track_bad", "sim_trail", "sim_pen",
-                                       "track_moves", "pen_down", "pen_up", "stops", "joins", "waypoints", "actual_trail")
+                                       "track_moves", "pen_down", "pen_up", "stops", "joins", "waypoints", "actual_trail",
+                                       "pen_turns")
         self._clear_search_view()
         self._search_results = []
         self.search_label.setText("")
@@ -734,8 +748,18 @@ class PlotterTab(QWidget):
                                  line_moves=self.line_moves.isChecked(), corner_deg=self.sharp_corner.value(),
                                  paths3d=self._placed_paths(placement))
         guard = self.window.self_collision_guard.isChecked()
+        self._turn_track = None
+        if self.turn_pen.isChecked():  # Lines only (Move L): the pen may turn along every move.
+            self._turn_track = self.track if self.curve_mode() == "line" else build_track(
+                strokes, placement.normal(), self.start_lift.value(), self.travel_lift.value(),
+                tolerance=self.tolerance.value(), corner_deg=self.sharp_corner.value())
         self._solution_key = self._solve_key(self.track, placement, guard)
         saved = self._saved_solution(self._solution_key, len(self.track.points))
+        if saved is None and self._turn_track is not None:
+            turn_key = self._solve_key(self._turn_track, placement, guard, lines_only=True)
+            saved = self._saved_solution(turn_key, len(self._turn_track.points))
+            if saved is not None:
+                self.track, self._solution_key = self._turn_track, turn_key
         if saved is not None:
             LOG.info("Plotter toolpath restored from settings: drawing and settings unchanged since it was generated")
             self._restored = True
@@ -752,7 +776,8 @@ class PlotterTab(QWidget):
             return
         self.worker = TrackWorker(self.view.model, self.track, self.view.tool_offset,
                                   self.pen_axis.currentData(), -placement.normal(), self,
-                                  collision_checker=checker, show_search=self.show_search.isChecked())
+                                  collision_checker=checker, show_search=self.show_search.isChecked(),
+                                  turn_track=self._turn_track)
         worker = self.worker
         self.worker.watched.connect(lambda info: self._show_search_step(worker, info))
         self._work = "Solving"
@@ -769,7 +794,7 @@ class PlotterTab(QWidget):
         self.worker.start()
         self._update_buttons()
 
-    def _solve_key(self, track, placement, guard):
+    def _solve_key(self, track, placement, guard, lines_only=False):
         """Fingerprint of everything the solve depends on (the solve does not depend on
         the arm's current pose): the built track, tool, pen axis and direction, joint
         limits, the self-collision guard and the solver's source files."""
@@ -779,6 +804,8 @@ class PlotterTab(QWidget):
         inputs = [track.stroke_count, np.asarray(self.view.tool_offset, float).tolist(), self.pen_axis.currentData(),
                   (-placement.normal()).tolist(), repr(sorted(dict(config.JOINT_LIMITS).items(), key=repr)),
                   bool(guard)]
+        if lines_only:  # Let the pen angle change: a toolpath solved with the pen turning.
+            inputs.append("lines only, pen turns")
         digest.update(json.dumps(inputs).encode())
         for source in SOLVER_SOURCES:
             digest.update(source.read_bytes() if source.is_file() else b"missing")
@@ -798,7 +825,10 @@ class PlotterTab(QWidget):
             return None
         return TrackSolution(joints, np.ones(count, bool), np.zeros(count, bool), [],
                              collision_checked=bool(saved.get("collision_checked")),
-                             pen_angle_deg=saved.get("pen_angle_deg"), wrist_travel_deg=saved.get("wrist_travel_deg"))
+                             pen_angle_deg=saved.get("pen_angle_deg"), wrist_travel_deg=saved.get("wrist_travel_deg"),
+                             lines_only=bool(saved.get("lines_only")),
+                             pen_angle_change_deg=saved.get("pen_angle_change_deg"),
+                             extra_keys=np.asarray(saved.get("extra_keys") or [], dtype=int))
 
     def _toolpath_setting(self):
         """The current reachable toolpath for settings.json, or None."""
@@ -808,7 +838,9 @@ class PlotterTab(QWidget):
         return {"key": key,
                 "joints": base64.b64encode(np.asarray(solution.joints, dtype="<f8").tobytes()).decode("ascii"),
                 "collision_checked": bool(solution.collision_checked),
-                "pen_angle_deg": solution.pen_angle_deg, "wrist_travel_deg": solution.wrist_travel_deg}
+                "pen_angle_deg": solution.pen_angle_deg, "wrist_travel_deg": solution.wrist_travel_deg,
+                "lines_only": bool(solution.lines_only), "pen_angle_change_deg": solution.pen_angle_change_deg,
+                "extra_keys": [] if solution.extra_keys is None else [int(i) for i in solution.extra_keys]}
 
     def _worker_finished(self):
         worker, self.worker = self.worker, None
@@ -826,6 +858,13 @@ class PlotterTab(QWidget):
     def _track_solved(self, solution):
         if self.track is None:
             return
+        if solution.lines_only and self._turn_track is not None and self.track is not self._turn_track:
+            # Let the pen angle change: the solution belongs to the lines-only track.
+            self.track = self._turn_track
+            self._solution_key = self._solve_key(self.track, self.placement(),
+                                                 self.window.self_collision_guard.isChecked(), lines_only=True)
+        if solution.extra_keys is not None and len(solution.extra_keys):
+            self.track.key[solution.extra_keys] = True  # Where the pen turns: short moves.
         self.solution = solution
         track = self.track
         self.view.set_plotter_layer("track_down", _runs(track.points, track.down, True))
@@ -838,7 +877,11 @@ class PlotterTab(QWidget):
         summary = (f"{track.stroke_count} lines, {len(kinds)} robot moves ({counted or 'none'}), "
                    f"{len(track.points)} waypoints, "
                    f"{track.draw_length_mm / 1000:.2f} m drawing + {track.travel_length_mm / 1000:.2f} m pen-up.")
-        if solution.reachable and solution.pen_angle_deg is not None:
+        if solution.reachable and solution.lines_only:
+            summary += (f" No single pen angle reaches the whole drawing: the pen angle changes by "
+                        f"{solution.pen_angle_change_deg or 0:.0f}° along it, starting at {solution.pen_angle_deg:.0f}°; "
+                        "lines (Move L) only.")
+        elif solution.reachable and solution.pen_angle_deg is not None:
             summary += (f" Pen angle {solution.pen_angle_deg:.0f}° about its axis (least wrist travel: "
                         f"{solution.wrist_travel_deg:.0f}°).")
         self.show_moves()
@@ -869,6 +912,8 @@ class PlotterTab(QWidget):
             return  # A cancelled run's late steps.
         self._search_shown = True
         event, points = info["event"], self.track.points
+        if info.get("stage") == "turn" and self._turn_track is not None:
+            points = self._turn_track.points
         name = _search_name(info["angle"], info["wrist"])
         if event == "no_start":
             if not info["same"]:
@@ -903,7 +948,8 @@ class PlotterTab(QWidget):
     def _show_search_results(self, current):
         lines = [current]
         for stage, title in (("screen", "Quick checks (✓ wrist travel, ✗ not reachable)"),
-                             ("solve", "Full solves, least wrist travel first")):
+                             ("solve", "Full solves, least wrist travel first"),
+                             ("turn", "Pen angle may change, lines only")):
             done = [f"{name} {outcome}" for kind, name, outcome in self._search_results if kind == stage]
             if done:
                 lines.append(f"{title}: " + " · ".join(done))
@@ -922,7 +968,7 @@ class PlotterTab(QWidget):
         track, solution = self.track, self.solution
         if track is None or solution is None or not solution.reachable:
             self.view.clear_plotter_layers("track_moves", "pen_down", "pen_up", "stops", "joins", "waypoints",
-                                           "acceleration")
+                                           "acceleration", "pen_turns")
             self.timeline = None
             self.estimate_label.setText("")
             return
@@ -950,6 +996,9 @@ class PlotterTab(QWidget):
         self.view.set_plotter_layer("pen_down", np.array(downs) if downs else None)
         self.view.set_plotter_layer("pen_up", np.array(ups) if ups else None)
         self.view.set_plotter_layer("waypoints", track.points[waypoints] if waypoints else None)
+        turns = pen_turn_indices(self.view.model, solution.joints, self.pen_axis.currentData(),
+                                 -self.placement().normal()) if solution.lines_only else []
+        self.view.set_plotter_layer("pen_turns", track.points[turns] if len(turns) else None)
         self.timeline = plot_timeline(track, moves, *self.speed_percents())
         on_paper = [i for i in self.timeline.stops if track.down[i] or (i + 1 < len(track.down) and track.down[i + 1])]
         self.view.set_plotter_layer("stops", track.points[on_paper] if on_paper else None)
@@ -996,7 +1045,7 @@ class PlotterTab(QWidget):
         index = min(max(int(math.floor(position)) + 1, 1), count - 1)
         fraction = min(max(position - (index - 1), 0.0), 1.0)
         joints = self.solution.joints[index - 1] + (self.solution.joints[index] - self.solution.joints[index - 1]) * fraction
-        self.view.set_target(joints)
+        self.window.show_simulated_pose(joints)
         # The pen follows the curves as drawn (free curves and arcs), not straight chords.
         at = min(max(position, 0.0), count - 1.0)
         pen = np.array([np.interp(at, self.display_index, self.display[:, k]) for k in range(3)])
@@ -1015,8 +1064,8 @@ class PlotterTab(QWidget):
         self.sim_timer.stop()
         self.progress.hide()
         self.view.clear_plotter_layers("sim_pen")
-        # Restore the target preview to the target the user set.
-        self.view.set_target([spin.value() for spin in self.window.joint_spins])
+        # Angles & target and the target preview show the target the user set again.
+        self.window.end_simulated_pose()
         if text:
             self.track_status.setText(text)
         self._update_buttons()
@@ -1438,4 +1487,5 @@ class PlotterTab(QWidget):
                 "PLOTTER_LINE_MOVES": self.line_moves.isChecked(),
                 "PLOTTER_STOP_AT_CORNERS": self.corner_stops.isChecked(),
                 "PLOTTER_SHARP_CORNER_DEG": self.sharp_corner.value(),
+                "PLOTTER_TURN_PEN": self.turn_pen.isChecked(),
                 "PLOTTER_TOOLPATH": self._toolpath_setting()}
