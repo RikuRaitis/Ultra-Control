@@ -287,6 +287,7 @@ class RunEngineMixin:
             self.message(text, logging.WARNING if warning else logging.INFO)
             if hasattr(self, "plotter"):
                 self.plotter.run_ended(seq["kind"], text, warning and reason != "stopped by user")
+            self.self_motion.run_ended(seq["kind"], text, warning and reason != "stopped by user")
         self._update_controls()
 
     def _update_sequence_status(self):
@@ -315,11 +316,19 @@ class RunEngineMixin:
             self._continue_chain()
 
     # ----- Simulate preview -----
-    def _start_preview(self, legs=None, start=None, speed=None, what="the move"):
+    def _start_preview(self, legs=None, start=None, speed=None, what="the move", planned=None, on_done=None):
         """Simulate: the target robot plays moves along the real arm's path (joint moves in
         joint space, linear moves straight; ui/motion_preview.py). Nothing is sent.
         Default: from the robot's pose (live, or the last known one) to the target, with the
-        Interpolation and Speed of the Motion box. `legs`: [(joints, "joint" | "linear")]."""
+        Interpolation and Speed of the Motion box. `legs`: [(joints, "joint" | "linear")].
+        `planned` (motion_preview.plan format) replaces the planning; `on_done()` is called when
+        the preview ends by itself (not on Stop), and the start is not announced (Self-motion)."""
+        if planned is not None:
+            self._preview_move = {"planned": planned, "t0": time.monotonic(),
+                                  "duration": motion_preview.total_s(planned), "on_done": on_done}
+            self._preview_timer.start()
+            self._update_controls()
+            return
         names = [f"joint{i}" for i in range(1, 7)]
         if start is None:
             start = [self.robot_view.current[n] for n in names]
@@ -346,6 +355,8 @@ class RunEngineMixin:
         self.robot_view.set_target(motion_preview.pose_at(move["planned"], elapsed))
         if elapsed >= move["duration"]:
             self._stop_preview()
+            if move.get("on_done"):
+                move["on_done"]()
 
     def _stop_preview(self):
         self._preview_timer.stop()

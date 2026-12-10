@@ -529,10 +529,12 @@ class VP6242Model:
         scale = np.where(big, angle / (2 * np.sin(np.where(big, angle, 1.0))), 0.5)
         return np.concatenate((position - poses[:, :3, 3], axis * scale[:, None]), axis=1)
 
-    def solve_flange_pose(self, seed_deg, position, rotation, iterations=25):
+    def solve_flange_pose(self, seed_deg, position, rotation, iterations=25, position_tolerance=1e-5,
+                          rotation_tolerance=1e-4):
         """Full-pose damped least-squares IK for the J6 flange.
 
-        seed_deg: six joint values (degrees); position in metres; rotation 3x3.
+        seed_deg: six joint values (degrees); position in metres; rotation 3x3. Stops once the
+        position error (m) and the rotation-vector error (rad) are below the tolerances.
         Returns (joint values, position error in m, orientation error in degrees).
         """
         q = np.asarray(seed_deg, dtype=float)[:6].copy()
@@ -544,7 +546,7 @@ class VP6242Model:
             # One batch: the current pose and the six pose changes for a 1e-3 degree step of each joint.
             residuals = self._flange_residuals(np.vstack((q, q + steps)), position, rotation)
             error = residuals[0]
-            if np.linalg.norm(error[:3]) < 1e-5 and np.linalg.norm(error[3:]) < 1e-4:
+            if np.linalg.norm(error[:3]) < position_tolerance and np.linalg.norm(error[3:]) < rotation_tolerance:
                 break
             jacobian = ((residuals[1:] - error) / -1e-3).T
             q += jacobian.T @ np.linalg.solve(jacobian @ jacobian.T + 1e-6 * np.eye(6), error)

@@ -26,6 +26,7 @@ from .button_styles import mode_button_style, move_button_style
 from .execute_state import ExecuteStateMixin
 from .points_tab import PointsTab
 from .run_engine import RunEngineMixin
+from .self_motion_tab import SelfMotionTab
 
 LOG = logging.getLogger(__name__)
 STATUS_HISTORY = 10
@@ -132,7 +133,7 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         self.test_tab = TestTab(self)
         self.tabs.addTab(self.test_tab, "Test")
         for index, page in enumerate((self.joint_page, self.plotter, self.tool_page, self.points_page,
-                                      self.poses_page, self.test_tab)):
+                                      self.poses_page, self.self_motion, self.test_tab)):
             self.tabs.tabBar().moveTab(self.tabs.indexOf(page), index)
         self.tabs.setCurrentWidget(self.joint_page)
         self.tabs.currentChanged.connect(self._tab_changed)
@@ -175,6 +176,7 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         # Each tab scrolls on its own; the tab bar and the boxes above and below stay in view.
         self.tabs = ScrollTabs(); side_layout.addWidget(self.tabs, 1)
         self._tool_box(); self._motion_box(); self._joint_box(); self._points_box(); self._poses_box()
+        self.self_motion = SelfMotionTab(self); self.tabs.addTab(self.self_motion, self.tr("Self-motion"))
         self._view_settings()
         side_layout.addWidget(self.motion_box)  # Always visible below the scrolling panel.
         self._status_bar()
@@ -803,6 +805,10 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
     def move_or_stop(self):
         self._flush_collision_preview()
         plotter = getattr(self, "plotter", None)
+        if self.tabs.currentWidget() is self.self_motion:
+            self.self_motion.start_or_stop()
+            self._update_controls()
+            return
         if plotter is not None and self.tabs.currentWidget() is plotter:
             moving = bool(self.snapshot and self.snapshot.motion and self.snapshot.motion.moving)
             if not plotter.plotting and (self.sequence is not None or self.move_pending or moving):
@@ -962,6 +968,8 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         return page is not None and page in (getattr(self, "joint_page", None), getattr(self, "plotter", None))
 
     def _tab_changed(self, *_):
+        if self.self_motion.running and self.tabs.currentWidget() is not self.self_motion:
+            self.self_motion.stop("stopped: tab changed")
         if self.live_mode.isChecked() and not self._live_tab():
             self.live_mode.setChecked(False)  # Jog only on Angles & target and Plotter.
         self._update_controls()
@@ -1040,19 +1048,21 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         feedback = self.snapshot.motion if connected and self.have_state and self.snapshot else None
         moving = bool(feedback and feedback.moving)
         running = self.sequence is not None
-        self.self_collision_guard.setEnabled(not busy and not moving and not running)
+        running_any = running or self.self_motion.running  # Self-motion in Simulate has no sequence.
+        self.self_collision_guard.setEnabled(not busy and not moving and not running_any)
         # Applies to every move and plot; switched only with the arm still.
-        self.high_path_accuracy.setEnabled(not busy and not moving and not running)
+        self.high_path_accuracy.setEnabled(not busy and not moving and not running_any)
         # Path type, speed and acceleration apply to Angles & target and Points only.
         motion_tab = self.tabs.currentWidget() in (self.joint_page, getattr(self, "points_page", None))
-        self.path_type.setEnabled(motion_tab and not busy and not moving and not running)
-        self.speed.setEnabled(motion_tab)
-        self.acceleration.setEnabled(motion_tab)
+        self.path_type.setEnabled(motion_tab and not busy and not moving and not running_any)
+        on_self_motion = self.tabs.currentWidget() is self.self_motion
+        self.speed.setEnabled(motion_tab or on_self_motion)  # Self-motion uses them, always Linear.
+        self.acceleration.setEnabled(motion_tab or on_self_motion)
         live = self.live_mode.isChecked() and self.execute_mode.isChecked()
         executing = self.execute_mode.isChecked() and not live  # Jog sends target changes itself.
         self._show_execute_state(moving)
         self.copy_actual.setEnabled(self.have_state and not busy)
-        stopping = connected and (self.move_pending or moving or running)
+        stopping = connected and (self.move_pending or moving or running_any)
         collision_blocked = self.self_collision_guard.isChecked() and bool(
             self._collision_pairs or self._collision_check_error)
         # Point runs check each move's path in the worker, so the current target
@@ -1062,7 +1072,7 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         # Switching mode while anything runs or moves is not allowed (Stop first).
         plotting = hasattr(self, "plotter") and self.plotter.plotting
         for button in (self.simulate_mode, self.live_mode, self.execute_mode):
-            button.setEnabled(not (busy or moving or running or plotting))
+            button.setEnabled(not (busy or moving or running_any or plotting))
         if not (self.execute_mode.isChecked() and connected and self.have_state and self._live_tab()):
             self.live_mode.setEnabled(False)
         if self.live_mode.isChecked() and not (self.execute_mode.isChecked() and connected and self.have_state):
@@ -1076,6 +1086,12 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
             stopping = stopping or previewing
             enabled = plotter.can_plot()
             motion_tab = plotter.can_simulate() if simulating else enabled
+        if on_self_motion:
+            # The Motion box button starts or stops the self-motion (self_motion_tab.py).
+            previewing = self.self_motion.running
+            stopping = stopping or previewing
+            enabled = self.self_motion.can_start()
+            motion_tab = enabled
         self.execute.setText(self.tr("Stop") if stopping or previewing else
                              self.tr("Simulate") if simulating else self.tr("Execute"))
         self.execute.setEnabled(stopping or previewing or (motion_tab and (simulating or enabled)))
@@ -1090,12 +1106,13 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         self.points_tab.update_buttons(self._can_run, running, moving, connected, self.sequence)
         plotting_now = hasattr(self, "plotter") and self.plotter.plotting
         for button in getattr(self, "pose_buttons", ()):
-            button.setEnabled(bool(button.property("defined")) and not (running or plotting_now or busy or
+            button.setEnabled(bool(button.property("defined")) and not (running_any or plotting_now or busy or
                                                                        (executing and moving)))
         for button in self._pose_actual_buttons:
             button.setEnabled(self.have_state)
         if hasattr(self, "plotter"):
             self.plotter.refresh_buttons()  # Not _update_buttons: that calls back into this method.
+        self.self_motion.refresh_buttons()
         if hasattr(self, "test_tab"):
             self.test_tab._update_buttons()
         if hasattr(self, "pose_buttons"):
@@ -1108,6 +1125,7 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         buttons += [(b, {"radius": 3, "padding": "0px"}) for row in self.axis_rows for b in row.step_buttons]
         if hasattr(self, "plotter"):
             buttons.append((self.plotter.start_button, {"radius": 4}))
+        buttons += [(b, {"radius": 4}) for b in self.self_motion.move_buttons()]
         if hasattr(self, "test_tab"):
             buttons += [(b, {"radius": 4}) for b in self.test_tab.move_buttons()]
         return buttons
@@ -1158,5 +1176,6 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
             POINTS=[{"name": name, "x": x, "y": y, "z": z} for name, (x, y, z) in self.points()],
             PRESET_POSES=self.preset_poses(),
             **self.plotter.settings(),
+            **self.self_motion.settings(),
             **self.test_tab.settings(),
         )

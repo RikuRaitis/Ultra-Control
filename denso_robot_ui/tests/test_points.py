@@ -261,7 +261,7 @@ class PointsTests(unittest.TestCase):
         self.assertFalse(window.go_point.isEnabled())
         self.assertTrue(window.update_point.isEnabled())
         self.assertEqual([window.tabs.tabText(i) for i in range(window.tabs.count())],
-                         ["Angles && target", "Plotter", "Tool", "Points", "Poses", "Test"])
+                         ["Angles && target", "Plotter", "Tool", "Points", "Poses", "Self-motion", "Test"])
         self.assertIs(window.tabs.currentWidget(), window.joint_page)
 
 

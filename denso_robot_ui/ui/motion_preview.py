@@ -12,36 +12,38 @@ import math
 import numpy as np
 
 NAMES = [f"joint{i}" for i in range(1, 7)]
-LINEAR_STEP_MM = 2.0   # Samples along a linear move.
+LINEAR_STEP_MM = 2.0   # Samples along a linear move ...
+LINEAR_TURN_STEP_DEG = 2.0  # ... and along its turn.
 MIN_DURATION_S = 0.2
 
 
-def _linear_frames(model, a, b):
+def _linear_frames(model, a, b, turn_step_deg=LINEAR_TURN_STEP_DEG):
     """Joint poses along the flange's straight line from pose `a` to pose `b`."""
     from scipy.spatial.transform import Rotation, Slerp  # Imported here: scipy is slow to load.
     start, end = model.tcp_pose(dict(zip(NAMES, a))), model.tcp_pose(dict(zip(NAMES, b)))
     length_mm = float(np.linalg.norm(end[:3, 3] - start[:3, 3])) * 1000.0
     turn_deg = math.degrees((Rotation.from_matrix(start[:3, :3]).inv() *
                              Rotation.from_matrix(end[:3, :3])).magnitude())
-    count = max(2, int(math.ceil(max(length_mm / LINEAR_STEP_MM, turn_deg / 2.0))) + 1)
+    count = max(2, int(math.ceil(max(length_mm / LINEAR_STEP_MM, turn_deg / turn_step_deg))) + 1)
     turn = Slerp([0.0, 1.0], Rotation.from_matrix([start[:3, :3], end[:3, :3]]))
     frames, seed = [np.asarray(a, float)], np.asarray(a, float)
     for t in np.linspace(0.0, 1.0, count)[1:-1]:
         position = start[:3, 3] + (end[:3, 3] - start[:3, 3]) * t
-        seed, _, _ = model.solve_flange_pose(seed, position, turn([t]).as_matrix()[0])
+        # Tight tolerances: short legs of a Self-motion step keep the pen tip fixed within 0.01 mm.
+        seed, _, _ = model.solve_flange_pose(seed, position, turn([t]).as_matrix()[0], 25, 1e-6, 1e-5)
         seed = np.asarray(seed, float)
         frames.append(seed)
     frames.append(np.asarray(b, float))
     return np.array(frames), length_mm
 
 
-def plan(model, start, legs, joint_speed_deg_s, linear_speed_mm_s):
+def plan(model, start, legs, joint_speed_deg_s, linear_speed_mm_s, turn_step_deg=LINEAR_TURN_STEP_DEG):
     """[(frames K×6, duration s)] for `legs` [(joints, "joint" | "linear")] from `start`."""
     planned, current = [], np.asarray(start[:6], float)
     for joints, path in legs:
         target = np.asarray(joints[:6], float)
         if path == "linear":
-            frames, length = _linear_frames(model, current, target)
+            frames, length = _linear_frames(model, current, target, turn_step_deg)
             duration = length / max(linear_speed_mm_s, 1e-6)
         else:
             frames = np.array([current, target])

@@ -1,0 +1,343 @@
+"""The Self-motion tab: the pen tip (TCP) stays where it is while the joints move at random
+until Stop. Each step turns the tool to a random orientation inside a cone around "down", as
+a chain of short linear moves (a controller Move L keeps the flange, not the pen tip, on a
+straight line, so one long move would swing the tip). Simulate plays the chain on the target
+robot (ui/motion_preview.py); Execute sends it as continuous Move L moves through the window's
+run engine (run_engine.py). Planning is plan_step(); the widget only starts, chains and stops."""
+from __future__ import annotations
+import logging
+import math
+import numpy as np
+from PySide6.QtCore import QCoreApplication, QTimer
+from PySide6.QtWidgets import QComboBox, QDoubleSpinBox, QGridLayout, QGroupBox, QLabel, QPushButton, QVBoxLayout, QWidget
+from .. import config
+from . import motion_preview
+from ..plotter.timing import speed_mm_s
+from .robot_model import tool_pose
+
+LOG = logging.getLogger(__name__)
+translate = QCoreApplication.translate
+KIND = "Self-motion"
+NAMES = [f"joint{i}" for i in range(1, 7)]
+DEFAULT_TILT_LIMIT_DEG = 30.0
+LIMIT_MARGIN_DEG = 5.0        # Every joint stays this far inside its limits.
+J5_MIN_DEG = 10.0             # |J5| below this is too close to the wrist singularity.
+MAX_WAYPOINT_STEP_DEG = 6.0   # Largest joint change between two waypoints (a branch flip or a singularity).
+MAX_JOINT_CHANGE_DEG = 90.0   # Largest joint change of one step, from the seed to its target.
+LIVELY_JOINT_DEG = 5.0        # A joint that "moves noticeably" ...
+LIVELY_JOINTS = 2             # ... at least this many do ...
+LIVELY_MAX_DEG = 15.0         # ... and one of them at least this much.
+TWIST_RANGE_DEG = 90.0        # How far the tool may turn about its own axis, either way, in one step.
+MAX_DRAWS = 40                # Random orientations tried before giving up.
+TCP_TOLERANCE_MM = 0.005      # Largest distance of the pen tip from its point along a chain (chord error).
+MAX_LEG_DEG = 10.0            # Longest turn of one leg, whatever the tool offset.
+TILT_CHECK_DEG = 0.5          # The turn between targets may lean this much past the tilt limit.
+POSITION_TOLERANCE_M = 1e-6   # IK result: flange this close to the wanted point (m) ...
+ROTATION_TOLERANCE_RAD = 1e-5  # ... and this close to the wanted orientation.
+MAX_TURN_DEG = 60.0           # Largest turn of one step (more legs than are useful); a start outside the cone adds its lean.
+PREVIEW_TURN_STEP_DEG = 0.4   # Simulate frames: joints are interpolated between them, so they are close.
+MIN_STEP_S = 0.5              # Simulate: shortest time of one step.
+
+
+class SelfMotionError(ValueError):
+    """No valid step could be planned."""
+
+
+def random_orientation(rng, axis, tilt_limit_deg, current):
+    """A random orientation whose tool `axis` leans at most `tilt_limit_deg` from straight down
+    (uniform over the cone), with a random rotation about that axis: up to TWIST_RANGE_DEG either
+    way from the least turn that takes the `current` orientation (3x3) to that axis direction,
+    so a step is a turn of moderate size."""
+    from scipy.spatial.transform import Rotation
+    cos_tilt = rng.uniform(math.cos(math.radians(tilt_limit_deg)), 1.0)
+    sin_tilt, azimuth = math.sqrt(max(0.0, 1.0 - cos_tilt ** 2)), rng.uniform(0.0, 2 * math.pi)
+    direction = np.array((sin_tilt * math.cos(azimuth), sin_tilt * math.sin(azimuth), -cos_tilt))
+    pointing = current[:, axis]
+    cross = np.cross(pointing, direction)
+    if np.linalg.norm(cross) > 1e-9:
+        swing = Rotation.from_rotvec(cross / np.linalg.norm(cross) *
+                                     math.atan2(np.linalg.norm(cross), pointing @ direction))
+    elif pointing @ direction > 0:
+        swing = Rotation.identity()
+    else:  # Pointing straight up: half a turn about any axis across it.
+        across = np.cross(pointing, [1.0, 0.0, 0.0] if abs(pointing[0]) < 0.9 else [0.0, 1.0, 0.0])
+        swing = Rotation.from_rotvec(math.pi * across / np.linalg.norm(across))
+    twist = Rotation.from_rotvec(direction * math.radians(rng.uniform(-TWIST_RANGE_DEG, TWIST_RANGE_DEG)))
+    return (twist * swing).as_matrix() @ current
+
+
+def leg_count(turn_deg, offset_m):
+    """Legs a turn of `turn_deg` is cut into so the pen tip stays within TCP_TOLERANCE_MM of its
+    point: the flange runs a chord of the circle the tool offset describes around the tip."""
+    radius_mm = float(np.linalg.norm(offset_m)) * 1000.0
+    step = MAX_LEG_DEG if radius_mm < 1e-9 else min(MAX_LEG_DEG, math.degrees(
+        math.sqrt(8.0 * TCP_TOLERANCE_MM / radius_mm)))
+    return max(1, math.ceil(turn_deg / step))
+
+
+def tool_axis_tilt_deg(rotation, axis):
+    """Angle (°) between tool `axis` of a flange orientation and straight down."""
+    return math.degrees(math.acos(float(np.clip(-rotation[2, axis], -1.0, 1.0))))
+
+
+def waypoints(model, seed, tcp, offset, target_rotation, max_turn_deg=MAX_TURN_DEG):
+    """Joint waypoints from `seed` that turn the tool to `target_rotation` with the pen tip
+    fixed at `tcp` (metres, robot coordinates), each solved from the one before so the arm keeps
+    its posture. Raises SelfMotionError when the tip cannot stay put."""
+    from scipy.spatial.transform import Rotation, Slerp
+    seed = np.asarray(seed, float)[:6]
+    start = model.tcp_pose(dict(zip(NAMES, seed)))[:3, :3]
+    turn_deg = math.degrees((Rotation.from_matrix(start).inv() * Rotation.from_matrix(target_rotation)).magnitude())
+    if turn_deg > max_turn_deg:
+        raise SelfMotionError("the turn is too large")
+    count = leg_count(turn_deg, offset)
+    slerp = Slerp([0.0, 1.0], Rotation.from_matrix([start, target_rotation]))
+    points, q = [seed], seed
+    for t in np.linspace(0.0, 1.0, count + 1)[1:]:
+        rotation = slerp([t]).as_matrix()[0]
+        solved, position_error, rotation_error = model.solve_flange_pose(
+            q, np.asarray(tcp, float) - rotation @ np.asarray(offset, float), rotation, 60,
+            POSITION_TOLERANCE_M / 2, ROTATION_TOLERANCE_RAD / 2)
+        if position_error > POSITION_TOLERANCE_M or math.radians(rotation_error) > ROTATION_TOLERANCE_RAD:
+            raise SelfMotionError("the pen tip cannot stay in place")
+        if np.max(np.abs(solved - q)) > MAX_WAYPOINT_STEP_DEG:
+            raise SelfMotionError("near a singularity")
+        points.append(solved)
+        q = solved
+    return points
+
+
+def within_margins(joints, limits):
+    """Joint values clear of the joint limits and of the wrist singularity."""
+    return (all(low + LIMIT_MARGIN_DEG <= v <= high - LIMIT_MARGIN_DEG for v, (low, high) in zip(joints, limits))
+            and abs(joints[4]) >= J5_MIN_DEG)
+
+
+def is_lively(change):
+    return int(np.sum(change >= LIVELY_JOINT_DEG)) >= LIVELY_JOINTS and float(np.max(change)) >= LIVELY_MAX_DEG
+
+
+def plan_step(model, checker, seed, tcp, offset, axis, tilt_limit_deg, rng, limits,
+              joint_speed_deg_s=180.0, linear_speed_mm_s=10.0):
+    """Plan one step: a random target orientation inside the tilt cone and the legs to it.
+    Returns (waypoints, planned): the joint waypoints (the first is `seed`) and the Simulate
+    plan of linear moves between them (ui/motion_preview.plan). Raises SelfMotionError when
+    MAX_DRAWS random orientations all fail (no solution, joint-limit or J5 margin, a jump
+    between waypoints, too little joint change, self-collision)."""
+    seed = np.asarray(seed, float)[:6]
+    reasons = {}
+    current = model.tcp_pose(dict(zip(NAMES, seed)))[:3, :3]
+    lean = tool_axis_tilt_deg(current, axis)
+    max_turn = MAX_TURN_DEG + max(0.0, lean - tilt_limit_deg)  # A start outside the cone may need a long way in.
+    for _ in range(MAX_DRAWS):
+        target = random_orientation(rng, axis, tilt_limit_deg, current)
+        try:
+            points = waypoints(model, seed, tcp, offset, target, max_turn)
+        except SelfMotionError as exc:
+            reasons[str(exc)] = reasons.get(str(exc), 0) + 1
+            continue
+        tilts = [tool_axis_tilt_deg(model.tcp_pose(dict(zip(NAMES, q)))[:3, :3], axis) for q in points]
+        # The turn may start outside the cone (a pose set by hand); it must not lean further out.
+        change = np.abs(points[-1] - seed)
+        problem = ("the turn leaves the tilt limit" if max(tilts[1:]) > max(tilt_limit_deg, tilts[0]) + TILT_CHECK_DEG else
+                   "a joint limit or the wrist singularity is too close" if not all(
+                       within_margins(q, limits) for q in points[1:]) else
+                   "the move is too large" if np.max(change) > MAX_JOINT_CHANGE_DEG else
+                   "too little joint motion" if not is_lively(change) else None)
+        if problem is None:
+            planned = motion_preview.plan(model, seed, [(q, "linear") for q in points[1:]],
+                                          joint_speed_deg_s, linear_speed_mm_s, PREVIEW_TURN_STEP_DEG)
+            if any(checker.collisions(frame) for frames, _ in planned for frame in frames):
+                problem = "self-collision"
+        if problem is None:
+            return points, planned
+        reasons[problem] = reasons.get(problem, 0) + 1
+    raise SelfMotionError(f"no valid target after {MAX_DRAWS} draws ("
+                          + ", ".join(f"{text}: {count}" for text, count in sorted(reasons.items())) + ")")
+
+
+def one_move(planned, joint_speed_deg_s):
+    """The legs of `planned` as one planned move, so Simulate eases in and out once per step
+    (not per leg): [(frames, seconds)]."""
+    frames = np.vstack([planned[0][0]] + [leg[1:] for leg, _ in planned[1:]])
+    along = np.abs(np.diff(frames, axis=0)).sum(axis=0).max()
+    return [(frames, max(MIN_STEP_S, float(along) / max(joint_speed_deg_s, 1e-6)))]
+
+
+class SelfMotionTab(QWidget):
+    """Reads the tool offset, the joints and the run engine from `window`."""
+
+    def __init__(self, window):
+        super().__init__()
+        self.window = window
+        self.running = False
+        self.steps = 0
+        self.tcp = None       # Fixed pen tip point (m, robot coordinates) of the run.
+        self._exact = None    # Simulate: where the last step ended, unrounded (the joint spin boxes round to 0.01°).
+        self.rng = np.random.default_rng()
+        self.axis = 2
+        v = QVBoxLayout(self)
+        note = QLabel(self.tr("The pen tip stays in place while the joints move at random, until Stop. "
+                              "Starts from the target in Simulate and from the actual pose in Execute; "
+                              "Interpolation is always Linear, Speed and Acceleration are the Motion box's. "
+                              "The self-collision guard is always on."))
+        note.setWordWrap(True)
+        note.setStyleSheet("color:#777")
+        v.addWidget(note)
+        box = QGroupBox(self.tr("Self-motion")); g = QGridLayout(box); g.setColumnStretch(1, 1)
+        self.orientation = QComboBox()
+        for index in (1, 2, 3):  # Same terms and order as the Orientation on Angles & target, without Free.
+            self.orientation.addItem(window.axis_down.itemText(index), index)
+        saved = getattr(config, "SELF_MOTION_ORIENTATION", None)
+        jog = window.axis_down.currentIndex()
+        index = self.orientation.findData(saved if saved in (1, 2, 3) else jog if jog else 1)
+        self.orientation.setCurrentIndex(max(0, index))
+        self.orientation.setAccessibleName(self.tr("Orientation"))
+        self.orientation.setToolTip(self.tr("The tool axis that is kept within the tilt limit of straight down."))
+        self.tilt = QDoubleSpinBox(); self.tilt.setRange(0, 90); self.tilt.setDecimals(0); self.tilt.setSingleStep(5)
+        saved_tilt = getattr(config, "SELF_MOTION_TILT_LIMIT_DEG", DEFAULT_TILT_LIMIT_DEG)
+        self.tilt.setValue(float(saved_tilt) if isinstance(saved_tilt, (int, float)) else DEFAULT_TILT_LIMIT_DEG)
+        self.tilt.setAccessibleName(self.tr("Tilt limit (°)"))
+        self.tilt.setToolTip(self.tr("The largest angle the tool axis may lean from straight down: a cone around "
+                                     "down. 0 only turns the tool about its axis."))
+        g.addWidget(QLabel(self.tr("Orientation")), 0, 0); g.addWidget(self.orientation, 0, 1)
+        g.addWidget(QLabel(self.tr("Tilt limit (°)")), 1, 0); g.addWidget(self.tilt, 1, 1)
+        v.addWidget(box)
+        self.start_button = QPushButton()
+        self.start_button.clicked.connect(self.start_or_stop)
+        v.addWidget(self.start_button)
+        self.status = QLabel(); self.status.setWordWrap(True)
+        v.addWidget(self.status)
+        v.addStretch()
+        self.refresh_buttons()
+
+    # ----- Start and stop -----
+    def can_start(self):
+        window = self.window
+        simulating = window.simulate_mode.isChecked()
+        plotter = getattr(window, "plotter", None)  # Built after the tabs.
+        idle = window.sequence is None and window._preview_move is None and (plotter is None or plotter.sim is None)
+        return not self.running and idle and (simulating or getattr(window, "_can_run", False))
+
+    def start_or_stop(self):
+        self.stop() if self.running else self.start()
+
+    def start(self):
+        window = self.window
+        if not self.can_start():
+            return
+        checker = window.collision_checker()
+        if checker is None:
+            window.message(f"Self-motion not started: self-collision check unavailable "
+                           f"({window._collision_setup_error}); no move sent", logging.WARNING)
+            return
+        offset = window.robot_view.tool_offset
+        if window.simulate_mode.isChecked():
+            joints = [s.value() for s in window.joint_spins]
+        else:
+            joints = list(window.snapshot.joints[:6])
+        self.tcp = tool_pose(window.robot_view.model.tcp_pose(dict(zip(NAMES, joints))), offset)[:3, 3].copy()
+        self.axis = (None, 2, 0, 1)[self.orientation.currentData()]
+        self.running, self.steps, self._exact = True, 0, None
+        window.message(f"Self-motion started ({self.orientation.currentText()}, tilt limit "
+                       f"{self.tilt.value():g}°, {'Simulate' if window.simulate_mode.isChecked() else 'Execute'}): "
+                       f"pen tip at X {self.tcp[0] * 1000:.1f}, Y {self.tcp[1] * 1000:.1f}, "
+                       f"Z {self.tcp[2] * 1000:.1f} mm")
+        window._update_controls()
+        self._next_step()
+
+    def stop(self, reason="stopped by user"):
+        """End the run: the Motion box button or this tab's button, a mode change or an error."""
+        if not self.running:
+            return
+        window = self.window
+        self.running = False
+        if window._preview_move is not None:
+            window._stop_preview()
+        if window.sequence is not None and window.sequence["kind"] == KIND:
+            window.stop()  # Execute: halts the arm; the engine reports the end.
+        else:
+            window.message(f"{KIND} {reason}", logging.INFO if reason == "stopped by user" else logging.WARNING)
+        self.status.setText(f"{KIND} {reason}")
+        window._update_controls()
+
+    def run_ended(self, kind, reason, warning):
+        """The window's run engine ended a run (Execute): the next step after a step that
+        completed, otherwise the end of the self-motion (Stop, an error, a lost controller)."""
+        if kind != KIND or not self.running:
+            return
+        if not warning and reason.endswith("complete"):
+            QTimer.singleShot(0, self._next_step)  # After the engine has refreshed its state.
+        else:
+            self.running = False
+            self.status.setText(reason)
+            self.window._update_controls()
+
+    # ----- Steps -----
+    def _seed(self):
+        window = self.window
+        if window.simulate_mode.isChecked():
+            shown = [s.value() for s in window.joint_spins]
+            if self._exact is not None and np.max(np.abs(np.asarray(shown) - self._exact)) < 0.011:
+                return list(self._exact)
+            return shown
+        return list(window.snapshot.joints[:6])
+
+    def _next_step(self):
+        window = self.window
+        if not self.running or window.closing:
+            return
+        simulating = window.simulate_mode.isChecked()
+        if not simulating and (window.snapshot is None or not window._can_run):
+            self.stop("stopped: controller not ready")
+            return
+        speed = window.speed.value()
+        joint_speed = 180.0 * speed / 100.0
+        try:
+            points, planned = plan_step(
+                window.robot_view.model, window.collision_checker(), self._seed(), self.tcp,
+                window.robot_view.tool_offset, self.axis, self.tilt.value(), self.rng,
+                list(config.JOINT_LIMITS.values()), joint_speed, speed_mm_s(speed))
+        except (SelfMotionError, ValueError) as exc:
+            self.stop(f"stopped: {exc}")
+            return
+        self.steps += 1
+        self.status.setText(f"{KIND}: step {self.steps}, {len(points) - 1} moves")
+        if simulating:
+            window._start_preview(planned=one_move(planned, joint_speed), what=f"{KIND} step {self.steps}",
+                                  on_done=lambda end=points[-1]: self._step_done(end))
+        else:
+            count = len(points) - 1
+            window.start_moves(KIND, [f"step {self.steps}.{i + 1}" for i in range(count)],
+                               [list(q) for q in points[1:]], ["linear"] * count, self.status,
+                               blends=[True] * (count - 1) + [False], prechecked=True)
+            if window.sequence is None:  # Rejected: the engine said why.
+                self.running = False
+                self.status.setText(f"{KIND} stopped: the first move was not sent")
+                window._update_controls()
+
+    def _step_done(self, end):
+        """Simulate: a step's preview finished; the target is where it ended."""
+        if not self.running:
+            return
+        self._exact = np.asarray(end, float)
+        self.window._show_joint_target(list(end))
+        self._next_step()
+
+    # ----- Buttons and settings -----
+    def refresh_buttons(self):
+        stopping = translate("UltraWindow", "Stop")
+        self.start_button.setText(stopping if self.running else self.tr("Start"))
+        self.start_button.setToolTip(self.tr("Stop the self-motion.") if self.running else self.tr(
+            "Start the self-motion (also the Motion box button). Simulate moves the target; Execute moves the robot."))
+        self.start_button.setEnabled(self.running or self.can_start())
+        for widget in (self.orientation, self.tilt):
+            widget.setEnabled(not self.running)
+
+    def move_buttons(self):
+        """Buttons that move the arm (coloured red / green by the window)."""
+        return [self.start_button]
+
+    def settings(self):
+        return {"SELF_MOTION_ORIENTATION": self.orientation.currentData(),
+                "SELF_MOTION_TILT_LIMIT_DEG": self.tilt.value()}

@@ -99,6 +99,9 @@ usual one in robotics, CNC or plotting, propose the usual term (and why) before 
 | Connection and status: Simulate / Execute; Execute · Motors off, Execute · RobSlave stopped, Execute · Safety blocked, Execute · not connected (yellow) | Replaces the Motors, RobSlave and Safety controls: Execute connects, starts RobSlave and turns the motors on; the yellow text says what dropped. |
 | Connection and status: Jog (checkbox, with Execute) | Was the third mode button; "jog" stays the robot term for sending target changes straight away. |
 | Plotter: Calibrate box and Plot box removed (2026-12-10, later) | Paper height and Touch off are in Layout; plot speeds are in Toolpath, under its buttons. |
+| Self-motion (tab) | Requested as "Dance". Robotics term for joint motion that keeps the tool point in place (the self-motion of a redundant arm; also called null-space motion). Proposed: "Self-motion"; agreed with the user. |
+| Self-motion: Orientation (Tool Z down / Tool X down / Tool Y down) | Requested as "pen restriction". Same term and options as Orientation on Angles & target, without Free. |
+| Self-motion: Tilt limit (°) | Requested as "how many degrees the down rule can be broken". The largest angle the tool axis may lean from straight down: a cone around down (CNC and robot "tilt angle"). |
 
 ## Translations
 

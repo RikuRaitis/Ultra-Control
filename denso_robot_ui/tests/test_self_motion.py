@@ -1,0 +1,280 @@
+import os
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication
+
+from denso_robot_ui import config
+from denso_robot_ui.robot.collision import SelfCollisionChecker
+from denso_robot_ui.robot.mock_client import MockRobotClient
+from denso_robot_ui.ui import motion_preview, self_motion_tab as sm
+from denso_robot_ui.ui.robot_model import VP6242Model, tool_pose
+from denso_robot_ui.ui.ultra_window import UltraWindow, tool_axis_error
+from denso_robot_ui.ui.view_panel import default_styles
+
+OFFSET = np.array([0.05, 0.0, 0.01])
+LIMITS = list(config.JOINT_LIMITS.values())
+TOLERANCE_MM = 0.01
+
+
+def tip(model, joints, offset=OFFSET):
+    return tool_pose(model.tcp_pose(dict(zip(sm.NAMES, [float(v) for v in joints]))), offset)[:3, 3]
+
+
+class PlanningTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.model = VP6242Model(Path(__file__).resolve().parents[1] / "model" / "vp6242.urdf")
+        cls.checker = SelfCollisionChecker(cls.model)
+
+    def seed(self, axis, xyz=(0.30, 0.0, 0.20)):
+        """A pose with tool `axis` straight down, the tip at `xyz`."""
+        solution = self.model.solve_tcp_ik(np.asarray(xyz), {f"joint{i}": v for i, v in enumerate(
+            (0, 30, 90, 0, 60, 0), 1)}, down_axis=axis, tool_offset=OFFSET)
+        self.assertTrue(solution.converged)
+        return [solution.joint_deg[name] for name in sm.NAMES]
+
+    def check_step(self, seed, axis, tilt, rng):
+        tcp = tip(self.model, seed)
+        points, planned = sm.plan_step(self.model, self.checker, seed, tcp, OFFSET, axis, tilt, rng, LIMITS)
+        self.assertTrue(np.allclose(points[0], seed))
+        # The pen tip stays put at every waypoint and every frame of the Simulate path.
+        frames = np.vstack([frames for frames, _ in planned])
+        for joints in (*points, *frames):
+            self.assertLess(np.linalg.norm(tip(self.model, joints) - tcp) * 1000, TOLERANCE_MM)
+        # ... and at the poses between frames that Simulate shows (one eased move over all legs).
+        move = sm.one_move(planned, 180.0)
+        for elapsed in np.linspace(0, motion_preview.total_s(move), 120):
+            self.assertLess(np.linalg.norm(tip(self.model, motion_preview.pose_at(move, elapsed)) - tcp) * 1000,
+                            TOLERANCE_MM)
+        # The tool axis ends inside the cone; the joints keep clear of their limits and of J5 = 0.
+        self.assertLessEqual(tool_axis_error(self.model, points[-1], axis), tilt + 0.01)
+        for joints in points[1:]:
+            for value, (low, high) in zip(joints, LIMITS):
+                self.assertTrue(low + sm.LIMIT_MARGIN_DEG <= value <= high - sm.LIMIT_MARGIN_DEG)
+            self.assertGreaterEqual(abs(joints[4]), sm.J5_MIN_DEG)
+        self.assertTrue(sm.is_lively(np.abs(points[-1] - np.asarray(seed))))
+        return points
+
+    def test_tip_fixed_and_tool_axis_in_cone_for_every_orientation_and_limit(self):
+        for axis in (2, 0, 1):
+            for tilt in (0.0, 30.0, 90.0):
+                rng = np.random.default_rng(7 + axis)
+                seed = self.seed(axis)
+                for _ in range(3):  # Steps chain: each starts where the last ended.
+                    seed = self.check_step(seed, axis, tilt, rng)[-1]
+
+    def test_zero_tilt_only_turns_the_tool_about_its_axis(self):
+        seed = self.seed(2)
+        points = self.check_step(seed, 2, 0.0, np.random.default_rng(3))
+        for joints in points:
+            self.assertLess(tool_axis_error(self.model, joints, 2), 0.01)
+
+    def test_start_outside_the_cone_comes_back_in(self):
+        seed = self.seed(2)
+        tilted = [seed[0], seed[1], seed[2], seed[3], seed[4] + 25.0, seed[5]]  # About 25° off down.
+        self.assertGreater(tool_axis_error(self.model, tilted, 2), 15.0)
+        rng = np.random.default_rng(4)
+        points = self.check_step(tilted, 2, 10.0, rng)
+        self.assertLessEqual(tool_axis_error(self.model, points[-1], 2), 10.01)
+
+    def test_gives_up_with_a_reason_when_no_target_is_valid(self):
+        seed = self.seed(2)
+        with patch.object(sm, "is_lively", return_value=False):
+            with self.assertRaises(sm.SelfMotionError) as raised:
+                sm.plan_step(self.model, self.checker, seed, tip(self.model, seed), OFFSET, 2, 30.0,
+                             np.random.default_rng(1), LIMITS)
+        self.assertIn(f"no valid target after {sm.MAX_DRAWS} draws", str(raised.exception))
+        self.assertIn("too little joint motion", str(raised.exception))
+
+    def test_collisions_and_limit_margins_reject_a_draw(self):
+        seed = self.seed(2)
+        tcp = tip(self.model, seed)
+        with patch.object(self.checker, "collisions", return_value=(("link1", "link4"),)):
+            with self.assertRaises(sm.SelfMotionError) as raised:
+                sm.plan_step(self.model, self.checker, seed, tcp, OFFSET, 2, 30.0, np.random.default_rng(1), LIMITS)
+        self.assertIn("self-collision", str(raised.exception))
+        tight = [(-3.0, 3.0)] * 6  # Margins leave no room.
+        with self.assertRaises(sm.SelfMotionError) as raised:
+            sm.plan_step(self.model, self.checker, seed, tcp, OFFSET, 2, 30.0, np.random.default_rng(1), tight)
+        self.assertIn("joint limit", str(raised.exception))
+
+    def test_legs_are_short_enough_for_the_tolerance(self):
+        for turn in (1.0, 20.0, 60.0):
+            legs = sm.leg_count(turn, OFFSET)
+            radius_mm = np.linalg.norm(OFFSET) * 1000
+            self.assertLessEqual(radius_mm * (1 - np.cos(np.radians(turn / legs / 2))), sm.TCP_TOLERANCE_MM)
+        self.assertEqual(sm.leg_count(40.0, np.zeros(3)), 4)  # No offset: the flange does not move.
+
+
+class SelfMotionWindowTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+        cls.app.setQuitOnLastWindowClosed(False)
+
+    def setUp(self):
+        with patch.object(config, "POINTS", [], create=True), \
+                patch.object(config, "VIEW_ITEMS", default_styles(), create=True), \
+                patch.object(config, "TOOL_OFFSET_MM", list(OFFSET * 1000)), \
+                patch.object(config, "SELF_MOTION_ORIENTATION", None, create=True):
+            self.client = MockRobotClient()
+            self.window = UltraWindow(self.client, mock=True)
+        self.window.speed.setValue(100)
+        self.tab = self.window.self_motion
+        self.tab.rng = np.random.default_rng(5)
+        self.client._joints = [0.0, 30.0, 90.0, 0.0, 60.0, 0.0]  # The mock's tool points down.
+        self.window.preview_rate = 4.0  # Play the previews quickly.
+        self.window.tabs.setCurrentWidget(self.tab)
+
+    def tearDown(self):
+        self.window.close()
+        self.wait_for(lambda: not self.window.thread.isRunning())
+        self.app.processEvents()
+
+    def wait_for(self, condition, timeout=20):
+        deadline = time.monotonic() + timeout
+        while not condition() and time.monotonic() < deadline:
+            QTest.qWait(10)
+        self.assertTrue(condition(), "Timed out waiting for Qt condition; messages: " + " | ".join(self.window.recent_messages))
+
+    def connect_with_motors(self):
+        window = self.window
+        window.execute_mode.click()
+        self.wait_for(lambda: window.have_state and window._robot_step is None and window.client._motors_on)
+
+    def tip(self, joints):
+        return tip(self.window.robot_view.model, joints)
+
+    def test_tab_defaults_and_terms(self):
+        window, tab = self.window, self.tab
+        self.assertEqual(window.tabs.tabText(window.tabs.indexOf(tab)), "Self-motion")
+        self.assertEqual([tab.orientation.itemText(i) for i in range(tab.orientation.count())],
+                         ["Tool Z down", "Tool X down", "Tool Y down"])
+        self.assertEqual((tab.orientation.currentText(), tab.tilt.value()), ("Tool Z down", 30))
+        self.assertEqual((tab.tilt.minimum(), tab.tilt.maximum()), (0, 90))
+        self.assertIn((tab.start_button, {"radius": 4}), window.move_buttons())
+
+    def test_orientation_defaults_to_the_jog_tab_unless_it_is_free(self):
+        window = self.window
+        window.axis_down.setCurrentIndex(3)  # Tool Y down.
+        with patch.object(config, "SELF_MOTION_ORIENTATION", None, create=True):
+            tab = type(self.tab)(window)
+            self.assertEqual(tab.orientation.currentText(), "Tool Y down")
+        window.axis_down.setCurrentIndex(0)  # Free.
+        with patch.object(config, "SELF_MOTION_ORIENTATION", None, create=True):
+            tab = type(self.tab)(window)
+            self.assertEqual(tab.orientation.currentText(), "Tool Z down")
+
+    def test_settings_are_saved_and_loaded(self):
+        self.tab.orientation.setCurrentIndex(1)
+        self.tab.tilt.setValue(12)
+        self.assertEqual(self.tab.settings(), {"SELF_MOTION_ORIENTATION": 2, "SELF_MOTION_TILT_LIMIT_DEG": 12})
+        with patch.object(config, "SELF_MOTION_ORIENTATION", 3, create=True), \
+                patch.object(config, "SELF_MOTION_TILT_LIMIT_DEG", 55, create=True):
+            loaded = type(self.tab)(self.window)
+        self.assertEqual((loaded.orientation.currentText(), loaded.tilt.value()), ("Tool Y down", 55))
+
+    def test_simulate_keeps_the_tip_fixed_until_stop(self):
+        window, tab = self.window, self.tab
+        window._copy_joint_targets([0, 30, 90, 0, 60, 0])
+        tcp = self.tip([s.value() for s in window.joint_spins])
+        shown = []
+        original = window.robot_view.set_target
+        window.robot_view.set_target = lambda joints: (shown.append(list(joints)), original(joints))[1]
+        self.assertTrue(window.execute.isEnabled())
+        self.assertEqual(window.execute.text(), "Simulate")
+        window.execute.click()  # The Motion box button starts it.
+        self.assertTrue(tab.running)
+        self.assertEqual(window.execute.text(), "Stop")
+        self.wait_for(lambda: tab.steps >= 3)
+        self.assertEqual(window.execute.text(), "Stop")
+        shown_before_stop = len(shown)
+        window.execute.click()  # Stop.
+        self.assertFalse(tab.running)
+        self.assertIsNone(window._preview_move)
+        self.assertEqual(window.execute.text(), "Simulate")
+        steps = tab.steps
+        QTest.qWait(300)
+        self.assertEqual(tab.steps, steps)  # Nothing goes on after Stop.
+        self.assertGreater(shown_before_stop, 6)
+        # The joint boxes round to 0.01° (about 0.04 mm at the tip) where a step ends; the steps
+        # themselves are planned from unrounded joints (PlanningTests: 0.01 mm).
+        for joints in shown:
+            self.assertLess(np.linalg.norm(self.tip(joints) - tcp) * 1000, 0.05)
+        spins = [s.value() for s in window.joint_spins]
+        self.assertLess(np.linalg.norm(self.tip(spins) - tcp) * 1000, 0.05)
+        self.assertLessEqual(tool_axis_error(window.robot_view.model, spins, 2), 30.0 + 0.01)
+        self.assertTrue(any("Self-motion started" in text for text in window.recent_messages))
+        self.assertIn("Self-motion stopped by user", window.status_message.text())
+
+    def test_simulate_stops_with_a_message_when_no_target_is_found(self):
+        window, tab = self.window, self.tab
+        window._copy_joint_targets([0, 30, 90, 0, 60, 0])
+        with patch.object(sm, "plan_step", side_effect=sm.SelfMotionError("no valid target after 40 draws (test)")):
+            tab.start()
+        self.assertFalse(tab.running)
+        self.assertIn("Self-motion stopped: no valid target after 40 draws", window.status_message.text())
+
+    def test_leaving_the_tab_stops_it(self):
+        window, tab = self.window, self.tab
+        window._copy_joint_targets([0, 30, 90, 0, 60, 0])
+        tab.start()
+        self.assertTrue(tab.running)
+        window.tabs.setCurrentWidget(window.joint_page)
+        self.assertFalse(tab.running)
+        self.assertIsNone(window._preview_move)
+
+    def test_execute_sends_linear_moves_with_the_tip_fixed_until_stop(self):
+        window, tab, client = self.window, self.tab, self.client
+        self.connect_with_motors()
+        sent = []
+        for name in ("move_joints", "queue_move"):
+            original = getattr(client, name)
+
+            def record(*args, _original=original, **kwargs):
+                sent.append((list(args[0]), kwargs.get("path", "joint")))
+                return _original(*args, **kwargs)
+            setattr(client, name, record)
+        start = tip(window.robot_view.model, window.snapshot.joints[:6])
+        self.wait_for(lambda: window.execute.isEnabled())
+        self.assertEqual(window.execute.text(), "Execute")
+        self.assertIn("#b3261e", window.execute.styleSheet())  # Red: the real arm moves.
+        self.assertIn("#b3261e", tab.start_button.styleSheet())
+        window.execute.click()
+        self.assertTrue(tab.running, " | ".join(window.recent_messages))
+        self.wait_for(lambda: len(sent) >= 8 and tab.steps >= 2, timeout=60)
+        self.assertEqual(window.execute.text(), "Stop")
+        window.execute.click()  # Stop.
+        self.assertFalse(tab.running)
+        self.wait_for(lambda: window.sequence is None and not window.move_pending)
+        self.assertEqual({path for _, path in sent}, {"linear"})
+        for joints, _ in sent:
+            self.assertLess(np.linalg.norm(self.tip(joints) - start) * 1000, TOLERANCE_MM)
+            self.assertLessEqual(tool_axis_error(window.robot_view.model, joints, 2), 30.0 + 0.5)
+        self.assertTrue(any(p for p in client.passes))  # Continuous: legs pass into each other.
+        count = len(sent)
+        QTest.qWait(300)
+        self.assertEqual(len(sent), count)  # Nothing is sent after Stop.
+        self.assertTrue(any("Self-motion stopped by user" in text for text in window.recent_messages))
+
+    def test_execute_ends_when_the_controller_is_lost(self):
+        window, tab = self.window, self.tab
+        self.connect_with_motors()
+        self.wait_for(lambda: window.execute.isEnabled())
+        tab.start()
+        self.assertTrue(tab.running)
+        self.wait_for(lambda: window.sequence is not None)
+        window.set_status("Error")
+        self.assertFalse(tab.running)
+        self.assertIsNone(window.sequence)
+
+
+if __name__ == "__main__":
+    unittest.main()

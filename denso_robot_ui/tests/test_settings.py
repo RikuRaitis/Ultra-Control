@@ -73,6 +73,8 @@ class SettingsTests(unittest.TestCase):
                     window.plotter.travel_speed.setValue(720)
                     window.plotter.plot_acceleration.setValue(2000)
                     window.plotter.place_spins["rz"].setValue(30)
+                    window.self_motion.orientation.setCurrentIndex(2)  # Tool Y down.
+                    window.self_motion.tilt.setValue(45)
                     window.set_cartesian_at_tool(False)
                     window.path_type.setCurrentIndex(window.path_type.findData("linear"))
                     while window.points_table.rowCount():
@@ -119,6 +121,7 @@ class SettingsTests(unittest.TestCase):
                 self.assertFalse(saved["CARTESIAN_TARGET_AT_TOOL"])
                 self.assertEqual(saved["TOOL_OFFSET_MM"], [5.0, -20.0, 75.0])
                 self.assertEqual(saved["PATH_TYPE"], "linear")
+                self.assertEqual((saved["SELF_MOTION_ORIENTATION"], saved["SELF_MOTION_TILT_LIMIT_DEG"]), (3, 45))
                 self.assertEqual(saved["POINTS"], [{"name": "Home", "x": 250.0, "y": -10.5, "z": 300.0},
                                                    {"name": "B", "x": 200.0, "y": 50.0, "z": 150.0}])
                 self.assertEqual(saved["JOINT_LIMITS"],
@@ -170,6 +173,7 @@ assert restored.plotter.file_label.text().startswith("square.svg: 1 lines, "), r
 assert not restored.cartesian_at_tool()
 assert restored.tool_offset_mm() == [5.0, -20.0, 75.0]
 assert restored.path_type.currentData() == 'linear'
+assert restored.self_motion.orientation.currentText() == 'Tool Y down' and restored.self_motion.tilt.value() == 45
 assert restored.points() == [('Home', [250.0, -10.5, 300.0]), ('B', [200.0, 50.0, 150.0])], restored.points()
 assert restored.robot_view.cartesian_offset() is None
 assert not restored.robot_view.tool_axis_items[0].visible() and not restored.robot_view.tool_link_items[0].visible()
