@@ -257,6 +257,29 @@ class SplineClientTests(unittest.TestCase):
         self.wire.robot_move.assert_not_called()
         self.assertFalse(self.client._motion_active)
 
+    def test_definition_yields_to_feedback_between_points_and_stop_ends_it(self):
+        steps = []
+        self.client.between_steps = lambda: steps.append(len(self.commands()))
+        self.client.prepare_spline(self.points)
+        self.assertEqual(len(steps), len(self.points))  # One yield per point, T0 free each time.
+        # Stop (here from the yield, as the GUI does from its own thread) ends it at the next point.
+        before = len(self.commands())
+        self.client.between_steps = self.client.request_stop
+        following = [(np.array(p) + [0.8, 0.4, 0, 0, 0, 0]).tolist() for p in self.points]
+        with self.assertRaisesRegex(MotionRejected, "Stopped while defining"):
+            self.client.prepare_spline(following)
+        self.assertEqual(len(self.commands()), before + 2)  # Clear and the first point only.
+        self.assertFalse(self.client._motion_uncertain)
+
+    def test_cancelled_flag_ends_definition_between_points(self):
+        calls = []
+        def cancelled():
+            calls.append(1)
+            return len(calls) > 3
+        with self.assertRaisesRegex(MotionRejected, "Stopped while defining"):
+            self.client.prepare_spline(self.points, cancelled=cancelled)
+        self.assertLess(len(self.commands()), len(self.points))
+
     def test_robslave_that_stops_taking_commands_is_uncertain(self):
         self.robslave.hold = True  # Like a controller error: RobSlave no longer takes commands.
         self.client.QUEUE_WAIT_S = 0.05

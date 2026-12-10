@@ -9,7 +9,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
 
-from denso_robot_ui.plotter.track import (arc_point, arc_tangents, build_track, fit_segments, robot_moves,
+from denso_robot_ui.plotter.track import (_circle, arc_point, smooth_points, arc_tangents, build_track, fit_segments, robot_moves,
                                           TrackSolution)
 from denso_robot_ui.robot.denso_client import DensoRobotClient
 from denso_robot_ui.robot.motion import MotionRejected, MotionUncertain
@@ -30,6 +30,26 @@ def fitted(points, segments, samples=200):
             out += [arc_point(previous, via, end, f) for f in np.linspace(0, 1, samples)[1:]]
         previous = end
     return np.array(out)
+
+
+class CollinearArcTests(unittest.TestCase):
+    def test_circle_is_none_for_collinear_points(self):
+        a, b, c = (np.array([x, 0.0, 0.0]) for x in (0.0, 5.0, 10.0))
+        self.assertIsNone(_circle(a, b, c))
+
+    def test_collinear_arc_piece_is_drawn_as_a_line(self):
+        piece = np.c_[np.linspace(0, 20, 41), np.zeros(41), np.zeros(41)]
+        track = build_track(None, [0, 0, 1], 5, 5, splines=True, paths3d=[[("arc", piece)]])
+        self.assertEqual(track.via.max(), -1)  # No arc: nothing to pass through.
+        drawn = track.points[track.down]
+        np.testing.assert_allclose(drawn[-1], piece[-1], atol=1e-9)
+        self.assertLess(np.abs(drawn[:, 1:]).max(), 1e-9)
+
+    def test_smooth_points_arc_follows_the_circle(self):
+        points = circle_points(10, 9, turns=0.5)
+        dense, _ = smooth_points("arc", points)
+        np.testing.assert_allclose(np.linalg.norm(dense[:, :2], axis=1), 10, atol=1e-9)
+        np.testing.assert_allclose(dense[-1], points[-1], atol=1e-9)
 
 
 class FitTests(unittest.TestCase):

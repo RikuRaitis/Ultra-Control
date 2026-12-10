@@ -1,0 +1,360 @@
+"""The run engine of the main window: point runs, plotter runs (start_moves), Stop, and the
+Simulate preview of a move. Mixed into UltraWindow; its state (sequence, move_pending, ...) stays
+on the window, which tests and the tabs read."""
+from __future__ import annotations
+import logging
+import time
+import numpy as np
+from PySide6.QtCore import Slot
+from . import motion_preview
+from ..plotter.timing import speed_mm_s
+
+LOG = logging.getLogger(__name__)
+SEQUENCE_REACHED_DEG = 0.1  # Every joint within this of the point before moving on.
+# MotionComp can report completion while the servos are still settling; the next
+# move is only sent once two consecutive samples agree within SEQUENCE_STILL_DEG.
+SEQUENCE_STILL_DEG = 0.01
+SEQUENCE_SETTLE_S = 2.0
+# Settling needs two samples after MotionComp; polling fast during runs keeps the
+# robot from standing still between moves. The Polling setting applies again after.
+RUN_POLL_HZ = 20
+CONTINUOUS_LOOKAHEAD = 2  # Continuous motion: one move waiting at the RC7, the next being sent.
+# Simulate preview of Move: joint speed at 100% (an estimate for the animation, not the
+# controller's documented joint speed).
+PREVIEW_JOINT_SPEED_DEG_S = 180.0
+
+
+class RunEngineMixin:
+    # ----- Runs over points and plotter moves -----
+    def start_sequence(self, selected_only=False, repeat=False):
+        if self.sequence is not None or not self._can_run:
+            return
+        points = self.points()
+        if selected_only:
+            row = self._selected_point_row()
+            if row is None:
+                self.message("Select a point first")
+                return
+            points = [points[row]]
+        if not points:
+            self.message("Add points first")
+            return
+        try:
+            joints = self._solve_points(points, self._run_seed())
+        except ValueError as exc:
+            self.message(f"Run rejected: {exc}; no move sent")
+            return
+        self._schedule_points_view()  # Redraw from the same start pose as this run.
+        self.plotter.stop_simulation()
+        kind = "Cycle" if repeat else "Run" if len(points) > 1 else "Go to"
+        self.sequence = {"names": [name for name, _ in points], "joints": joints, "index": 0,
+                         "repeat": repeat, "cycle": 1, "phase": "idle", "kind": kind, "moved": False}
+        self.message(f"{kind}: {', '.join(self.sequence['names'])} "
+                     f"({self.path_type.currentText()}, {self.speed.value():g}%)")
+        self._send_sequence_move()
+
+    def start_moves(self, kind, names, joints, paths, status_label, on_move=None, blends=None,
+                    prechecked=False, trust_motion_complete=False, vias=None, speed=None,
+                    acceleration=None, shares=None, aheads=None):
+        """Run joint targets in order, each with its own path type (used by the plotter).
+        Path "arc" moves need vias[i]: the joint position the arc passes through. Path
+        "spline" moves (Move S) need vias[i]: the joint points of the free curve, from
+        the previous target to this one; the next curve is defined while a move runs.
+
+        speed (%) and acceleration (%, 0 = automatic) replace the Speed limit and
+        Acceleration settings for this run only. shares[i] (%, linear and arc moves)
+        slows move i to speed x share / 100 (None = full speed).
+
+        Uses the same engine as point runs: every move waits until the robot has
+        settled on its target, and Stop, a rejected move or lost feedback ends the run.
+        on_move(index) is called when the robot starts each move.
+
+        prechecked: the path through moves 1.. was self-collision checked in advance
+        (the first move, from the live pose, is still checked by the worker).
+        trust_motion_complete: advance as soon as the controller reports the move
+        complete (MotionComp), without waiting for the reported pose to settle; the
+        pose feedback lags the controller by about 70 ms.
+
+        blends[i] (continuous motion) lets move i pass into move i + 1: the next move
+        is sent while move i runs, and at most one move waits behind the running one.
+        A chain of blended moves ends with a normal move that settles on its target.
+        aheads[i]: move i stops on its target, but move i + 1 is sent while it runs, so
+        the arm starts it without waiting for the app.
+        """
+        if self.sequence is not None or not self._can_run:
+            self.message(f"{kind} rejected: controller not ready or another run is active")
+            return False
+        if not joints:
+            return False
+        self.plotter.stop_simulation()
+        self.sequence = {"names": list(names), "joints": [list(j) for j in joints], "paths": list(paths),
+                         "index": 0, "repeat": False, "cycle": 1, "phase": "idle", "kind": kind,
+                         "moved": False, "noun": "", "status": status_label, "on_move": on_move,
+                         "blends": list(blends) if blends and any(blends) else None,
+                         "aheads": list(aheads) if aheads and any(aheads) else None,
+                         "trust_comp": trust_motion_complete, "prechecked": prechecked,
+                         "vias": list(vias) if vias else [None] * len(joints),
+                         "speed": float(speed) if speed is not None else self.speed.value(),
+                         "shares": list(shares) if shares and any(v is not None for v in shares) else None,
+                         "restore_acceleration": acceleration is not None}
+        if acceleration is not None:
+            self.acceleration_requested.emit(float(acceleration) if acceleration else None)
+        if prechecked:
+            self.prechecked_requested.emit([tuple(j) for j in joints[1:]])
+        continuous = ", continuous" if self.sequence["blends"] else ""
+        self.message(f"{kind}: {len(joints)} moves ({self.sequence['speed']:g}%{continuous})")
+        self._send_sequence_move()
+        return True
+
+    @staticmethod
+    def _step_name(seq):
+        return f"{seq.get('noun', 'point ')}{seq['names'][seq['index']]}"
+
+    def _send_sequence_move(self):
+        seq = self.sequence
+        joints = seq["joints"][seq["index"]]
+        if seq.get("on_move"):
+            seq["on_move"](seq["index"])
+        self._show_joint_target(joints)
+        # Already at this point (duplicate point, Go to the current point, one-point
+        # cycle): the controller would reject a zero-length move, so count it as reached.
+        # A closed free curve ends where it starts but is not a zero-length move.
+        closed_curve = (seq.get("paths") or [None] * (seq["index"] + 1))[seq["index"]] == "spline"
+        at_target = bool(self.snapshot) and max(
+            abs(a - b) for a, b in zip(self.snapshot.joints[:6], joints)) < 0.01
+        if not closed_curve and at_target:
+            self._advance_sequence()
+            return
+        if not self._can_run:
+            self.stop_sequence(f"stopped before {self._step_name(seq)}: controller not ready "
+                               f"({self.readiness.text()})")
+            return
+        if not seq.get("fast_poll") and self.rate.value() < RUN_POLL_HZ:
+            seq["fast_poll"] = True
+            self.rate_requested.emit(RUN_POLL_HZ)
+        seq["phase"] = "sent"
+        seq["moved"] = True
+        seq["last_joints"] = None
+        seq["sent"] = seq["index"]
+        self._update_sequence_status()
+        self.move_pending = True; self._update_controls()
+        path = seq["paths"][seq["index"]] if "paths" in seq else self.path_type.currentData()
+        blend = self._blends_after(seq, seq["index"])
+        share = self._share(seq, seq["index"])
+        speed = seq.get("speed", self.speed.value())
+        if blend or path in ("arc", "spline") or share is not None:
+            self.blend_move_requested.emit(tuple(joints), speed, path, blend,
+                                           self._via(seq, seq["index"]), share)
+        else:
+            self.move_requested.emit(tuple(joints), speed, path)
+        self._prepare_next_spline(seq, seq["index"])
+
+    def _prepare_next_spline(self, seq, sent):
+        """After move `sent` went out, define the next free curve while the arm runs, so
+        it is ready when its move is sent. One curve ahead at most: the controller keeps
+        three curves, and one may still be running while the next waits behind it."""
+        paths = seq.get("paths") or ()
+        following = next((i for i in range(sent + 1, len(paths)) if paths[i] == "spline"), None)
+        if following is not None and following > seq.get("prepared", -1):
+            seq["prepared"] = following
+            self.spline_prepare_requested.emit(self._via(seq, following))
+
+    @staticmethod
+    def _via(seq, index):
+        via = seq.get("vias", [None] * (index + 1))[index]
+        if via is None:
+            return None
+        if (seq.get("paths") or [None] * (index + 1))[index] == "spline":
+            return [tuple(point) for point in via]
+        return tuple(via)
+
+    @staticmethod
+    def _share(seq, index):
+        shares = seq.get("shares")
+        return shares[index] if shares else None
+
+    @staticmethod
+    def _blends_after(seq, index):
+        blends = seq.get("blends")
+        return bool(blends and blends[index] and index + 1 < len(seq["joints"]))
+
+    @classmethod
+    def _queues_after(cls, seq, index):
+        """Move index + 1 is sent while move `index` runs (blended or sent ahead)."""
+        aheads = seq.get("aheads")
+        return cls._blends_after(seq, index) or bool(aheads and aheads[index] and index + 1 < len(seq["joints"]))
+
+    def _continue_chain(self):
+        """Continuous motion: send the next move while the current one runs."""
+        seq = self.sequence
+        if seq is None or seq["phase"] not in ("moving", "settling") or self.move_pending:
+            return
+        sent = seq["sent"]
+        # The RC7 holds one move behind the running one. The next is handed to the worker
+        # already, which resends it while the controller is busy, so it goes out the
+        # moment there is room, without waiting for a poll.
+        if sent - seq["index"] >= CONTINUOUS_LOOKAHEAD or not self._queues_after(seq, sent):
+            return
+        following = sent + 1
+        seq["sent"] = following
+        seq["queue"] = "sending"
+        self.move_pending = True; self._update_controls()
+        self.queue_move_requested.emit(tuple(seq["joints"][following]), tuple(seq["joints"][sent]),
+                                       seq.get("speed", self.speed.value()), seq["paths"][following],
+                                       self._blends_after(seq, following), self._via(seq, following),
+                                       self._share(seq, following))
+        self._prepare_next_spline(seq, following)
+
+    def _track_chain(self, joints):
+        """Follow the robot through queued moves: it has started the next move once it
+        is no farther from that move's target than the previous target is."""
+        seq = self.sequence
+        while seq["index"] < seq["sent"]:
+            here, following = (np.asarray(seq["joints"][i][:6], float) for i in (seq["index"], seq["index"] + 1))
+            if np.linalg.norm(np.asarray(joints[:6], float) - following) > np.linalg.norm(following - here) + 0.05:
+                break
+            seq["index"] += 1
+            if seq.get("on_move"):
+                seq["on_move"](seq["index"])
+            self._show_joint_target(seq["joints"][seq["index"]])
+            self._update_sequence_status()
+
+    @Slot(bool)
+    def move_result(self, accepted):
+        seq = self.sequence
+        if seq is None:
+            return
+        if seq.get("queue") == "sending":
+            seq["queue"] = None
+            if not accepted:
+                # The running move still ends on its own target.
+                self.stop_sequence(f"continuous move to {seq['names'][seq['sent']]} was rejected")
+            return
+        if seq["phase"] != "sent":
+            return
+        if accepted:
+            seq["phase"] = "moving"
+        else:
+            self.stop_sequence(f"move to {self._step_name(seq)} was rejected")
+
+    def _sequence_feedback(self, joints):
+        """Advance once the robot has settled on the point after MotionComp."""
+        seq = self.sequence
+        if seq.get("trust_comp"):
+            self._advance_sequence()  # MotionComp is the controller's completion signal.
+            return
+        target = seq["joints"][seq["index"]]
+        error = max(abs(a - b) for a, b in zip(joints[:6], target))
+        last, seq["last_joints"] = seq.get("last_joints"), tuple(joints[:6])
+        still = last is not None and max(abs(a - b) for a, b in zip(joints[:6], last)) < SEQUENCE_STILL_DEG
+        if error <= SEQUENCE_REACHED_DEG and still:
+            self._advance_sequence()
+            return
+        if seq["phase"] == "moving":
+            seq["phase"] = "settling"
+            seq["settle_deadline"] = time.monotonic() + SEQUENCE_SETTLE_S
+        elif time.monotonic() >= seq["settle_deadline"]:
+            state = "still moving" if not still else f"off by {error:.2f}°"
+            self.stop_sequence(f"{self._step_name(seq)} was not reached ({state})")
+
+    def _advance_sequence(self):
+        seq = self.sequence
+        seq["index"] += 1
+        if seq["index"] >= len(seq["joints"]):
+            if not seq["repeat"]:
+                self.stop_sequence("complete", warning=False)
+                return
+            if not seq["moved"]:
+                # Every point equals the current pose: cycling would never move.
+                self.stop_sequence("stopped: all points are at the current position")
+                return
+            seq["index"] = 0
+            seq["cycle"] += 1
+            seq["moved"] = False
+        self._send_sequence_move()
+
+    def stop_sequence(self, reason, warning=True):
+        seq, self.sequence = self.sequence, None
+        if seq is not None:
+            if seq.get("fast_poll"):
+                self.rate_requested.emit(self.rate.value())
+            if seq.get("prechecked"):
+                self.prechecked_requested.emit(None)
+            if seq.get("restore_acceleration"):
+                self._acceleration_changed(self.acceleration.value())
+            text = f"{seq['kind']} {reason}"
+            seq.get("status", self.sequence_status).setText(text)
+            self.message(text, logging.WARNING if warning else logging.INFO)
+            if hasattr(self, "plotter"):
+                self.plotter.run_ended(seq["kind"], text, warning and reason != "stopped by user")
+        self._update_controls()
+
+    def _update_sequence_status(self):
+        seq = self.sequence
+        cycle = f", cycle {seq['cycle']}" if seq["repeat"] else ""
+        seq.get("status", self.sequence_status).setText(
+            f"{seq['kind']}: moving to {seq['names'][seq['index']]} "
+            f"({seq['index'] + 1}/{len(seq['names'])}{cycle})")
+
+    def _run_feedback(self, state, motion):
+        """Controller feedback during a run: follow queued moves, send the next one, or advance."""
+        seq = self.sequence
+        if seq is None or seq["phase"] not in ("moving", "settling") or not motion:
+            return
+        if seq["index"] < seq.get("sent", seq["index"]):
+            self._track_chain(state.joints)
+        if not motion.moving and not self.move_pending:
+            if seq["index"] < seq.get("sent", seq["index"]):
+                # Stopped with moves sent: every sent move has finished.
+                while seq["index"] < seq["sent"]:
+                    seq["index"] += 1
+                    if seq.get("on_move"):
+                        seq["on_move"](seq["index"])
+            self._sequence_feedback(state.joints)
+        else:
+            self._continue_chain()
+
+    # ----- Simulate preview -----
+    def _start_preview(self, legs=None, start=None, speed=None, what="the move"):
+        """Simulate: the target robot plays moves along the real arm's path (joint moves in
+        joint space, linear moves straight; ui/motion_preview.py). Nothing is sent.
+        Default: from the robot's pose (live, or the last known one) to the target, with the
+        Interpolation and Speed of the Motion box. `legs`: [(joints, "joint" | "linear")]."""
+        names = [f"joint{i}" for i in range(1, 7)]
+        if start is None:
+            start = [self.robot_view.current[n] for n in names]
+        if legs is None:
+            legs = [([s.value() for s in self.joint_spins], self.path_type.currentData())]
+        speed = self.speed.value() if speed is None else speed
+        try:
+            planned = motion_preview.plan(self.robot_view.model, start, legs,
+                                          PREVIEW_JOINT_SPEED_DEG_S * speed / 100.0, speed_mm_s(speed))
+        except Exception as exc:  # A preview only: never stop the UI for it.
+            LOG.warning("Preview of %s failed: %s", what, exc)
+            return
+        self._preview_move = {"planned": planned, "t0": time.monotonic(),
+                              "duration": motion_preview.total_s(planned)}
+        self._preview_timer.start()
+        self.message(f"Simulating {what}: about {self._preview_move['duration']:.1f} s")
+        self._update_controls()
+
+    def _preview_step(self):
+        move = self._preview_move
+        if move is None:
+            return
+        elapsed = (time.monotonic() - move["t0"]) * getattr(self, "preview_rate", 1.0)
+        self.robot_view.set_target(motion_preview.pose_at(move["planned"], elapsed))
+        if elapsed >= move["duration"]:
+            self._stop_preview()
+
+    def _stop_preview(self):
+        self._preview_timer.stop()
+        self._preview_move = None
+        self.robot_view.set_target([s.value() for s in self.joint_spins])
+        self._update_controls()
+
+    def cycle_or_stop(self):
+        if self.sequence is not None and self.sequence["repeat"]:
+            self.stop()
+        else:
+            self.start_sequence(repeat=True)

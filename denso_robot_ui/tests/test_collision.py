@@ -206,10 +206,13 @@ class CollisionGuiTests(unittest.TestCase):
     def setUp(self):
         self.client = MockRobotClient()
         guard = checker()
+        # The window builds its checker on first use, so the patch stays until the test ends.
+        patcher = patch("denso_robot_ui.robot.collision.SelfCollisionChecker", return_value=guard)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         with patch("denso_robot_ui.config.SELF_COLLISION_GUARD_ENABLED", False), \
                 patch("denso_robot_ui.config.PATH_TYPE", "joint", create=True), \
-                patch("denso_robot_ui.ui.robot_view.VP6242Model", return_value=guard.model), \
-                patch("denso_robot_ui.ui.ultra_window.SelfCollisionChecker", return_value=guard):
+                patch("denso_robot_ui.ui.robot_view.VP6242Model", return_value=guard.model):
             self.window = UltraWindow(self.client, mock=True)
             self.window.execute_mode.setChecked(True)  # Tests drive the mock robot.
 
@@ -231,6 +234,7 @@ class CollisionGuiTests(unittest.TestCase):
         window.snapshot = SimpleNamespace(motion=MotionStatus(True, "ready", False, True, True, True))
         window.self_collision_guard.setChecked(True)
         window._copy_joint_targets(COLLIDING)
+        window._flush_collision_preview()  # The preview follows target changes after at most 50 ms.
         self.assertFalse(window.execute.isEnabled())
         self.assertIn("possible self-collision", window.collision_status.text())
         window.robot_view.set_target_opacity(0.3)

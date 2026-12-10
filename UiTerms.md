@@ -100,9 +100,6 @@ usual one in robotics, CNC or plotting, propose the usual term (and why) before 
 | Connection and status: Jog (checkbox, with Execute) | Was the third mode button; "jog" stays the robot term for sending target changes straight away. |
 | Plotter: Calibrate box and Plot box removed (2026-12-10, later) | Paper height and Touch off are in Layout; plot speeds are in Toolpath, under its buttons. |
 
-The old main window (`ui/main_window.py`: "Motion Control", "Move Targets", "Robot State")
-is only used by `test_gui`. It can be removed rather than renamed.
-
 ## Translations
 
 UI texts are English in the code, marked with `self.tr("…")` (or `QT_TRANSLATE_NOOP` for

@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections import namedtuple
 import copy
 
-from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import (QColorDialog, QComboBox, QDoubleSpinBox, QFrame, QGridLayout, QHBoxLayout, QLabel,
                                QMenu, QPushButton, QScrollArea, QSlider, QToolButton, QVBoxLayout, QWidget,
@@ -708,7 +708,6 @@ class ViewPanel(QFrame):
         top = PANEL_MARGIN + (self.top_left_offset if corner == "top_left" else 0)
         available = max(80, parent.height() - top - PANEL_MARGIN)
         self.body.adjustSize()
-        hint = self.layout().sizeHint()
         content = self.header.sizeHint().height() + 14
         if not self.state["collapsed"]:
             content += self.body.sizeHint().height() + 4

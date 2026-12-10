@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 import math
+import os
 from pathlib import Path
+import tempfile
 import xml.etree.ElementTree as ET
 
 import numpy as np
@@ -52,10 +55,6 @@ def transform(xyz=(0.0, 0.0, 0.0), rpy=(0.0, 0.0, 0.0), rot: np.ndarray | None =
     return t
 
 
-def transformed_points(points: np.ndarray, t: np.ndarray) -> np.ndarray:
-    return points @ t[:3, :3].T + t[:3, 3]
-
-
 def tool_pose(flange: np.ndarray, tool_offset=None) -> np.ndarray:
     """Translate a flange pose by a tool offset (metres) given in the flange frame."""
     if tool_offset is None:
@@ -63,21 +62,6 @@ def tool_pose(flange: np.ndarray, tool_offset=None) -> np.ndarray:
     pose = np.array(flange, dtype=float, copy=True)
     pose[:3, 3] = flange[:3, 3] + flange[:3, :3] @ np.asarray(tool_offset, dtype=float)
     return pose
-
-
-def rotation_to_rpy_deg(r: np.ndarray) -> tuple[float, float, float]:
-    # Same convention as rpy_matrix: R = Rz(yaw) Ry(pitch) Rx(roll)
-    sy = math.hypot(r[0, 0], r[1, 0])
-    singular = sy < 1e-9
-    if not singular:
-        roll = math.atan2(r[2, 1], r[2, 2])
-        pitch = math.atan2(-r[2, 0], sy)
-        yaw = math.atan2(r[1, 0], r[0, 0])
-    else:
-        roll = math.atan2(-r[1, 2], r[1, 1])
-        pitch = math.atan2(-r[2, 0], sy)
-        yaw = 0.0
-    return tuple(math.degrees(v) for v in (roll, pitch, yaw))
 
 
 @dataclass
@@ -188,7 +172,9 @@ def _cluster_mesh_arrays(vertices: np.ndarray, faces: np.ndarray, cells: int) ->
 
     cell_size = max_extent / max(1, cells)
     grid = np.floor((vertices - mins) / cell_size).astype(np.int64)
-    _, inverse = np.unique(grid, axis=0, return_inverse=True)
+    # One int64 key per cell (row-major, so the order equals np.unique(axis=0)): much faster than row uniqueness.
+    key = (grid[:, 0] * (grid[:, 1].max() + 1) + grid[:, 1]) * (grid[:, 2].max() + 1) + grid[:, 2]
+    _, inverse = np.unique(key, return_inverse=True)
 
     counts = np.bincount(inverse).astype(float)
     clustered_vertices = np.zeros((len(counts), 3), dtype=float)
@@ -254,14 +240,134 @@ def _simplify_mesh_arrays(vertices: np.ndarray, faces: np.ndarray) -> tuple[np.n
     return _face_sample_mesh_arrays(vertices, faces, target_faces)
 
 
-def _simplify_visual(visual: Visual) -> Visual:
-    vertices, faces = _simplify_mesh_arrays(visual.vertices, visual.faces)
-    return Visual(visual.link, vertices, faces, visual.origin.copy())
+# The simplified meshes depend only on the URDF, its mesh files and the simplification itself;
+# bump the version when _simplify_mesh_arrays changes. They are kept in this process (by digest)
+# and in an .npz per digest in a git-ignored folder, so a start after the first one skips the ~1-3 s.
+SIMPLIFY_VERSION = 1
+MESH_CACHE_DIR = Path(__file__).resolve().parents[2] / ".cache" / "robot_mesh"
+_SIMPLIFIED: dict[str, list[tuple[np.ndarray, np.ndarray]]] = {}
+
+
+def _simplification_digest(urdf_path: Path, mesh_files: list[Path]) -> str:
+    digest = hashlib.sha256(f"{SIMPLIFY_VERSION}|{trimesh.__version__}|{np.__version__}".encode())
+    for path in [urdf_path, *mesh_files]:
+        digest.update(path.read_bytes())
+    return digest.hexdigest()
+
+
+def _load_cached_meshes(path: Path, count: int) -> list[tuple[np.ndarray, np.ndarray]] | None:
+    """The cached (vertices, faces) per visual, or None when missing or invalid."""
+    try:
+        with open(path, "rb") as file, np.load(file, allow_pickle=False) as data:
+            if int(data["count"]) != count:
+                return None
+            meshes = []
+            for index in range(count):
+                vertices, faces = data[f"v{index}"], data[f"f{index}"]
+                if (vertices.dtype != np.float64 or faces.dtype != np.int32 or vertices.ndim != 2
+                        or vertices.shape[1] != 3 or faces.ndim != 2 or faces.shape[1] != 3
+                        or (len(faces) and (faces.min() < 0 or faces.max() >= len(vertices)))):
+                    return None
+                meshes.append((vertices, faces))
+            return meshes
+    except Exception:  # Missing, truncated or corrupt: rebuild.
+        return None
+
+
+def _store_cached_meshes(path: Path, meshes: list[tuple[np.ndarray, np.ndarray]]) -> None:
+    arrays = {"count": np.array(len(meshes))}
+    for index, (vertices, faces) in enumerate(meshes):
+        arrays[f"v{index}"], arrays[f"f{index}"] = vertices, faces
+    handle, temporary = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
+    try:
+        with os.fdopen(handle, "wb") as file:
+            np.savez(file, **arrays)
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+
+
+def _simplified_meshes(visuals: list[Visual], digest: str, cache_dir: Path | None):
+    meshes = _SIMPLIFIED.get(digest)
+    if meshes is None:
+        path = None if cache_dir is None else Path(cache_dir) / f"{digest}.npz"
+        meshes = None if path is None else _load_cached_meshes(path, len(visuals))
+        if meshes is None:
+            meshes = [_simplify_mesh_arrays(visual.vertices, visual.faces) for visual in visuals]
+            if path is not None:
+                try:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    _store_cached_meshes(path, meshes)
+                except Exception:  # A cache that cannot be written only costs the next start its rebuild.
+                    pass
+        _SIMPLIFIED.clear()  # One URDF is in use at a time.
+        _SIMPLIFIED[digest] = meshes
+    return [(vertices.copy(), faces.copy()) for vertices, faces in meshes]
+
+
+class ArmKinematics:
+    """Lean forward kinematics of the arm chain (base to tool0) for a batch of joint vectors.
+
+    Fixed joints are folded into the next revolute joint's constant transform, and the
+    flange transform into the last one. Each joint's 4x4 transform is then linear in
+    (cos q, sin q, 1), so one product with a precomputed table gives all of them and the
+    chain is a short tree of 4x4 products.
+    """
+
+    def __init__(self, chain: list[Joint], joint_names: list[str]):
+        indices, tables = [], []
+        pending = np.eye(4)
+        for joint in chain:
+            pending = pending @ joint.origin
+            if joint.name not in joint_names:
+                continue
+            axis = joint.axis / np.linalg.norm(joint.axis)
+            x, y, z = axis
+            skew = np.array([[0, -z, y], [z, 0, -x], [-y, x, 0]], dtype=float)
+            outer = np.outer(axis, axis)
+            # Rotation about the axis: cos q * (I - outer) + outer + sin q * skew.
+            table = []
+            for rotation, corner in ((np.eye(3) - outer, 0.0), (skew, 0.0), (outer, 1.0)):
+                part = np.zeros((4, 4))
+                part[:3, :3] = rotation
+                part[3, 3] = corner
+                table.append(pending @ part)
+            tables.append(table)
+            indices.append(joint_names.index(joint.name))
+            pending = np.eye(4)
+        self.indices = np.asarray(indices)
+        self.identity_order = bool(np.array_equal(self.indices, np.arange(len(indices))))
+        self.tail = pending  # Fixed transform from the last joint to the flange.
+        table = np.asarray(tables)  # (J, 3, 4, 4): coefficients of cos, sin and 1.
+        table[-1] = table[-1] @ self.tail
+        self.table = table.reshape(len(indices), 3, 16)
+
+    def forward(self, q: np.ndarray, tool_offset=None) -> np.ndarray:
+        """Flange poses (N, 4, 4) for joint values `q` (N, 6, radians), the tool point moved by
+        `tool_offset` (metres, flange frame)."""
+        angles = q if self.identity_order else q[:, self.indices]
+        coefficients = np.ones(angles.shape + (3,))
+        np.cos(angles, out=coefficients[..., 0])
+        np.sin(angles, out=coefficients[..., 1])
+        links = (coefficients[:, :, None, :] @ self.table).reshape(len(q), -1, 4, 4)
+        while links.shape[1] > 1:
+            half = links.shape[1] // 2
+            paired = links[:, 0:2 * half:2] @ links[:, 1:2 * half:2]
+            links = paired if links.shape[1] % 2 == 0 else np.concatenate((paired, links[:, -1:]), axis=1)
+        pose = links[:, 0]
+        if tool_offset is not None:
+            pose[:, :3, 3] += pose[:, :3, :3] @ np.asarray(tool_offset, dtype=float)
+        return pose
 
 
 class VP6242Model:
-    def __init__(self, urdf_path: str | Path):
+    def __init__(self, urdf_path: str | Path, cache_dir: Path | None = MESH_CACHE_DIR):
         self.urdf_path = Path(urdf_path).resolve()
+        self._mesh_files: list[Path] = []
         self.package_root = self.urdf_path.parent
         self.links: set[str] = set()
         self.joints: list[Joint] = []
@@ -269,7 +375,11 @@ class VP6242Model:
         self.visuals: list[Visual] = []
         self.simplified_visuals: list[Visual] = []
         self._parse()
-        self.simplified_visuals = [_simplify_visual(visual) for visual in self.visuals]
+        digest = _simplification_digest(self.urdf_path, self._mesh_files)
+        self.simplified_visuals = [
+            Visual(visual.link, vertices, faces, visual.origin.copy())
+            for visual, (vertices, faces) in zip(self.visuals, _simplified_meshes(self.visuals, digest, cache_dir))
+        ]
 
         child_links = {j.child for j in self.joints}
         roots = sorted(self.links - child_links)
@@ -277,6 +387,17 @@ class VP6242Model:
         self.children: dict[str, list[Joint]] = {}
         for joint in self.joints:
             self.children.setdefault(joint.parent, []).append(joint)
+        self._arm_names = [joint.name for joint in self.arm_joints]
+        self.kinematics = ArmKinematics(self._chain_to("tool0" if "tool0" in self.links else "link6"),
+                                        self._arm_names)
+
+    def _chain_to(self, link: str) -> list[Joint]:
+        parents = {joint.child: joint for joint in self.joints}
+        chain = []
+        while link in parents:
+            chain.append(parents[link])
+            link = parents[link].parent
+        return chain[::-1]
 
     def _resolve_mesh(self, filename: str) -> Path:
         prefix = "package://vp6242_description/"
@@ -309,6 +430,7 @@ class VP6242Model:
 
                 if mesh_elem is not None:
                     mesh_path = self._resolve_mesh(mesh_elem.attrib["filename"])
+                    self._mesh_files.append(mesh_path)
                     mesh = _load_trimesh(mesh_path)
                     vertices = np.asarray(mesh.vertices, dtype=float).copy()
                     scale = _vec(mesh_elem.attrib.get("scale"), default=(1.0, 1.0, 1.0))
@@ -385,22 +507,27 @@ class VP6242Model:
         walk(self.root_link)
         return poses
 
-    def joint_frame_poses(self, joint_deg: dict[str, float]) -> dict[str, np.ndarray]:
-        link_poses = self.forward_kinematics(joint_deg)
-        out: dict[str, np.ndarray] = {}
-        for joint in self.arm_joints:
-            # Joint frame before applying its own rotation; origin is relative to parent link.
-            out[joint.name] = link_poses[joint.parent] @ joint.origin
-        return out
-
     def tcp_pose(self, joint_deg: dict[str, float], tool_offset=None) -> np.ndarray:
         """J6 flange (tool0) pose, optionally moved by a tool offset in metres.
 
         The offset is expressed in the flange frame and only translates the
         point; the tool frame keeps the flange orientation.
         """
-        poses = self.forward_kinematics(joint_deg)
-        return tool_pose(poses.get("tool0", poses.get("link6", np.eye(4))), tool_offset)
+        values = np.radians([float(joint_deg.get(name, 0.0)) for name in self._arm_names])
+        return self.kinematics.forward(values[None, :], tool_offset)[0]
+
+    def _flange_residuals(self, values_deg, position, rotation):
+        """Pose error (position, then rotation vector) of each row of `values_deg` against the target."""
+        poses = self.kinematics.forward(np.radians(values_deg))
+        rot = poses[:, :3, :3]
+        error = np.einsum("ij,nkj->nik", rotation, rot)
+        trace = error[:, 0, 0] + error[:, 1, 1] + error[:, 2, 2]
+        angle = np.arccos(np.clip((trace - 1) / 2, -1, 1))
+        axis = np.stack((error[:, 2, 1] - error[:, 1, 2], error[:, 0, 2] - error[:, 2, 0],
+                         error[:, 1, 0] - error[:, 0, 1]), axis=1)
+        big = angle > 1e-9
+        scale = np.where(big, angle / (2 * np.sin(np.where(big, angle, 1.0))), 0.5)
+        return np.concatenate((position - poses[:, :3, 3], axis * scale[:, None]), axis=1)
 
     def solve_flange_pose(self, seed_deg, position, rotation, iterations=25):
         """Full-pose damped least-squares IK for the J6 flange.
@@ -408,35 +535,28 @@ class VP6242Model:
         seed_deg: six joint values (degrees); position in metres; rotation 3x3.
         Returns (joint values, position error in m, orientation error in degrees).
         """
-        names = [f"joint{i}" for i in range(1, 7)]
         q = np.asarray(seed_deg, dtype=float)[:6].copy()
-
-        def residual(values):
-            pose = self.tcp_pose(dict(zip(names, values)))
-            error = rotation @ pose[:3, :3].T
-            angle = np.arccos(np.clip((np.trace(error) - 1) / 2, -1, 1))
-            axis = np.array([error[2, 1] - error[1, 2], error[0, 2] - error[2, 0], error[1, 0] - error[0, 1]])
-            rotvec = axis * (angle / (2 * np.sin(angle))) if angle > 1e-9 else axis / 2
-            return np.concatenate((position - pose[:3, 3], rotvec))
-
+        position = np.asarray(position, dtype=float)
+        rotation = np.asarray(rotation, dtype=float)
+        steps = np.eye(6) * 1e-3
+        error = None
         for _ in range(iterations):
-            error = residual(q)
+            # One batch: the current pose and the six pose changes for a 1e-3 degree step of each joint.
+            residuals = self._flange_residuals(np.vstack((q, q + steps)), position, rotation)
+            error = residuals[0]
             if np.linalg.norm(error[:3]) < 1e-5 and np.linalg.norm(error[3:]) < 1e-4:
                 break
-            jacobian = np.empty((6, 6))
-            for column in range(6):
-                stepped = q.copy()
-                stepped[column] += 1e-3
-                jacobian[:, column] = (residual(stepped) - error) / -1e-3
+            jacobian = ((residuals[1:] - error) / -1e-3).T
             q += jacobian.T @ np.linalg.solve(jacobian @ jacobian.T + 1e-6 * np.eye(6), error)
-        error = residual(q)
+            error = None
+        if error is None:
+            error = self._flange_residuals(q[None, :], position, rotation)[0]
         return q, float(np.linalg.norm(error[:3])), float(np.degrees(np.linalg.norm(error[3:])))
 
     def solve_tcp_ik(
         self,
         target_xyz: np.ndarray,
         start_deg: dict[str, float],
-        keep_z_down: bool = False,
         down_axis: int | None = None,
         max_iterations: int = 80,
         tool_offset=None,
@@ -447,31 +567,40 @@ class VP6242Model:
         q = self._arm_angle_array(start_deg)
         target_down = np.asarray((0.0, 0.0, -1.0) if down_vector is None else down_vector, dtype=float)
         target_down = target_down / np.linalg.norm(target_down)
-        orientation_axis = 2 if down_axis is None and keep_z_down else down_axis
+        orientation_axis = down_axis
         orientation_weight = 0.20
         step_deg = 0.05
         damping = 0.002
+        lower = np.asarray([joint.lower_deg for joint in self.arm_joints], dtype=float)
+        upper = np.asarray([joint.upper_deg for joint in self.arm_joints], dtype=float)
 
-        def residual(values: np.ndarray) -> np.ndarray:
-            tcp = self.tcp_pose(self._arm_angle_dict(values), tool_offset)
-            position_error = target_xyz - tcp[:3, 3]
+        def residuals(rows: np.ndarray) -> np.ndarray:
+            """Residual of each row of joint values (degrees)."""
+            tcp = self.kinematics.forward(np.radians(rows), tool_offset)
+            position_error = target_xyz - tcp[:, :3, 3]
             if orientation_axis is None:
                 return position_error
-
-            tool_axis = tcp[:3, orientation_axis]
-            axis_norm = np.linalg.norm(tool_axis)
-            if axis_norm > 0:
-                tool_axis = tool_axis / axis_norm
-            orientation_error = (target_down - tool_axis) * orientation_weight
-            return np.concatenate((position_error, orientation_error))
-
-        def score(values: np.ndarray) -> float:
-            return float(np.linalg.norm(residual(values)))
+            tool_axis = tcp[:, :3, orientation_axis]
+            norms = np.linalg.norm(tool_axis, axis=1)
+            tool_axis = np.where(norms[:, None] > 0, tool_axis / np.where(norms > 0, norms, 1.0)[:, None], tool_axis)
+            return np.concatenate((position_error, (target_down - tool_axis) * orientation_weight), axis=1)
 
         converged = False
         iterations = 0
         for iterations in range(1, max_iterations + 1):
-            base_residual = residual(q)
+            # One batch: the current pose and each joint stepped by `step_deg` (the other way at a limit).
+            stepped = np.tile(q, (6, 1))
+            actual = np.zeros(6)
+            for column in range(6):
+                forward = np.clip(q[column] + step_deg, lower[column], upper[column])
+                actual[column] = forward - q[column]
+                if abs(actual[column]) < 1e-9:
+                    forward = np.clip(q[column] - step_deg, lower[column], upper[column])
+                    actual[column] = forward - q[column]
+                stepped[column, column] = forward
+            moved = np.abs(actual) >= 1e-9
+            batch = residuals(np.vstack((q, stepped)))
+            base_residual = batch[0]
             position_error = float(np.linalg.norm(base_residual[:3]))
             orientation_error = float(np.linalg.norm(base_residual[3:]) / orientation_weight) if orientation_axis is not None else 0.0
             if position_error < 0.001 and (orientation_axis is None or orientation_error < math.sin(math.radians(1.0))):
@@ -479,24 +608,8 @@ class VP6242Model:
                 break
 
             jacobian = np.zeros((len(base_residual), len(q)), dtype=float)
-            for column in range(len(q)):
-                stepped = q.copy()
-                stepped[column] = np.clip(
-                    stepped[column] + step_deg,
-                    self.arm_joints[column].lower_deg,
-                    self.arm_joints[column].upper_deg,
-                )
-                actual_step = stepped[column] - q[column]
-                if abs(actual_step) < 1e-9:
-                    stepped[column] = np.clip(
-                        q[column] - step_deg,
-                        self.arm_joints[column].lower_deg,
-                        self.arm_joints[column].upper_deg,
-                    )
-                    actual_step = stepped[column] - q[column]
-                if abs(actual_step) < 1e-9:
-                    continue
-                jacobian[:, column] = (residual(stepped) - base_residual) / actual_step
+            for column in np.flatnonzero(moved):
+                jacobian[:, column] = (batch[1 + column] - base_residual) / actual[column]
 
             try:
                 lhs = jacobian @ jacobian.T + (damping**2) * np.eye(len(base_residual))
@@ -508,15 +621,15 @@ class VP6242Model:
             if max_step > 8.0:
                 delta *= 8.0 / max_step
 
-            base_score = score(q)
+            base_score = float(np.linalg.norm(base_residual))
             best_q = q
             best_score = base_score
-            for alpha in (1.0, 0.5, 0.25, 0.1):
-                candidate = self._clamp_arm_angle_array(q + delta * alpha)
-                candidate_score = score(candidate)
+            candidates = np.clip(q + delta * np.array((1.0, 0.5, 0.25, 0.1))[:, None], lower, upper)
+            scores = np.linalg.norm(residuals(candidates), axis=1)
+            for candidate, candidate_score in zip(candidates, scores):
                 if candidate_score < best_score:
                     best_q = candidate
-                    best_score = candidate_score
+                    best_score = float(candidate_score)
 
             if best_score >= base_score - 1e-9:
                 break

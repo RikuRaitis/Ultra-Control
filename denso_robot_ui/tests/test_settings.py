@@ -13,7 +13,6 @@ from PySide6.QtCore import QTimer
 from PySide6.QtGui import QFont, QFontDatabase
 from PySide6.QtWidgets import QApplication
 from denso_robot_ui import config, main
-from denso_robot_ui.robot.mock_client import MockRobotClient
 from denso_robot_ui.ui.ultra_window import UltraWindow
 from denso_robot_ui.ui.view_panel import default_styles
 
@@ -31,11 +30,12 @@ class SettingsTests(unittest.TestCase):
             settings = Path(directory) / "settings.json"
             start = json.loads(original.read_text(encoding="utf-8"))
             start["VIEW_MODE"] = "3d"  # The robot opacities below are the 3D ones.
+            start["PLOTTER_SPEED_UNITS"] = "mm/s"  # The speeds below are set in mm/s, whatever the user saved.
             settings.write_text(json.dumps(start), encoding="utf-8")
             drawing = Path(directory) / "square.svg"
             drawing.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="20mm" height="10mm" '
                                'viewBox="0 0 20 10"><rect width="20" height="10"/></svg>', encoding="utf-8")
-            with patch.object(config, "SETTINGS_PATH", settings), patch.object(config, "VIEW_MODE", "3d", create=True):
+            with patch.object(config, "SETTINGS_PATH", settings), patch.object(config, "VIEW_MODE", "3d", create=True),                     patch.object(config, "PLOTTER_SPEED_UNITS", "mm/s", create=True):
                 windows = []
 
                 def make_window(*args, **kwargs):
@@ -139,6 +139,7 @@ class PreviewWindow(UltraWindow):
     def _start_worker(self):
         pass
 restored = PreviewWindow(MockRobotClient(), mock=True)
+app.processEvents()  # The saved drawing loads once the window runs (after_show).
 assert restored.ip.text() == '192.0.2.42'
 assert restored.port.value() == 5010
 assert restored.rate.value() == 7

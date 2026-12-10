@@ -2,7 +2,6 @@
 import math
 
 import numpy as np
-from scipy.spatial.transform import Rotation, Slerp
 
 JOINT_STEP_DEG = 2.0
 LINEAR_STEP_MM = 5.0
@@ -27,6 +26,7 @@ def tool_path_mm(model, start, end, tool_offset, path="joint"):
         return np.array([model.tcp_pose(_joint_dict(start + (end - start) * t), offset)[:3, 3]
                          for t in np.linspace(0.0, 1.0, count)]) * 1000.0
     if path == "linear":
+        from scipy.spatial.transform import Rotation, Slerp  # Imported here: scipy is slow to load.
         first, last = model.tcp_pose(_joint_dict(start)), model.tcp_pose(_joint_dict(end))
         rotations = Rotation.from_matrix([first[:3, :3], last[:3, :3]])
         turn_deg = math.degrees((rotations[0].inv() * rotations[1]).magnitude())

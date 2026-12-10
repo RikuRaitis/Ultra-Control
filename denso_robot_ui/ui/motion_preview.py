@@ -10,7 +10,6 @@ from __future__ import annotations
 import math
 
 import numpy as np
-from scipy.spatial.transform import Rotation, Slerp
 
 NAMES = [f"joint{i}" for i in range(1, 7)]
 LINEAR_STEP_MM = 2.0   # Samples along a linear move.
@@ -19,6 +18,7 @@ MIN_DURATION_S = 0.2
 
 def _linear_frames(model, a, b):
     """Joint poses along the flange's straight line from pose `a` to pose `b`."""
+    from scipy.spatial.transform import Rotation, Slerp  # Imported here: scipy is slow to load.
     start, end = model.tcp_pose(dict(zip(NAMES, a))), model.tcp_pose(dict(zip(NAMES, b)))
     length_mm = float(np.linalg.norm(end[:3, 3] - start[:3, 3])) * 1000.0
     turn_deg = math.degrees((Rotation.from_matrix(start[:3, :3]).inv() *

@@ -18,7 +18,13 @@ class DensoRobotClient:
         self._pose = self._joints = None
         self._connected = False
         self._robot = self._controller = self._task = self._task_status = None
-        self._variables = {}
+        self._variables = {}  # Variable handles of this connection (released on disconnect).
+        self._slow = None     # (RobSlave @STATUS, @MODE, @AUTO_ENABLE, @PROTECTIVE_STOP) and when read.
+        self._slow_at = 0.0
+        # Called between steps of long loops (free-curve definition, queued sends) so the
+        # owner can keep feedback flowing; set by the worker. Must not raise unless the run
+        # should stop.
+        self.between_steps = None
         self._motion_active = False
         self._motion_uncertain = False
         self._stop_requested = False
@@ -45,7 +51,6 @@ class DensoRobotClient:
         try:
             LOG.info("Connecting via TCP to %s:%s", ip, port)
             c = self._client = RC7Client(ip, port, config.TIMEOUT_SECONDS)
-            c._sock.settimeout(config.TIMEOUT_SECONDS)
             c.service_start()
             self._cleanup.append((c.service_stop, ()))
             controller = c.controller_connect("", "", "", "")
@@ -84,16 +89,26 @@ class DensoRobotClient:
         # Disconnect is not a physical E-stop. Request MotionSkip for our own
         # in-flight move before releasing the session; never start any task.
         stop_error = None
+        # After a b-CAP timeout the stream may be out of step and every request waits the
+        # full timeout again: releasing handles one by one can take minutes. Just close.
+        timed_out = self._client is not None and getattr(self._client, "timed_out", False) is True
         if self._motion_active and self._client is not None:
-            try:
-                self.halt()
-            except Exception as exc:
-                stop_error = exc
-                LOG.exception("Unable to confirm stop request before disconnect; use physical stop")
+            if timed_out:
+                stop_error = TimeoutError("b-CAP timed out; MotionSkip could not be sent")
+                LOG.error("b-CAP timed out; stop request before disconnect not sent; use physical stop")
+            else:
+                try:
+                    self.halt()
+                except Exception as exc:
+                    stop_error = exc
+                    LOG.exception("Unable to confirm stop request before disconnect; use physical stop")
         self._connected = False
         errors = [stop_error] if stop_error is not None else []
         try:
-            for operation, args in reversed(self._cleanup):
+            if timed_out:
+                LOG.warning("b-CAP timed out: closing the socket without releasing %d handle(s) one by one",
+                            len(self._cleanup))
+            for operation, args in ([] if timed_out else reversed(self._cleanup)):
                 try:
                     operation(*args)
                 except Exception as exc:
@@ -106,6 +121,7 @@ class DensoRobotClient:
             self._client = self._pose = self._joints = None
             self._robot = self._controller = self._task = self._task_status = None
             self._variables.clear()
+            self._slow = None
             self._motion_active = self._motion_uncertain = self._continuous = False
             self._stop_requested = False
             self._skips = 0
@@ -133,21 +149,25 @@ class DensoRobotClient:
         self._require_connection()
         return numeric_values(self._client.variable_getvalue(self._joints), 6, "@CURRENT_ANGLE")
 
-    def _robot_value(self, name):
-        if name not in self._variables:
-            handle = self._client.robot_getvariable(self._robot, name, "")
-            self._variables[name] = handle
+    def _cached_handle(self, key, getter, owner, name):
+        """Variable handle, fetched once per connection and released on disconnect."""
+        if key not in self._variables:
+            handle = getter(owner, name, "")
+            self._variables[key] = handle
             self._cleanup.append((self._client.variable_release, (handle,)))
-        return self._client.variable_getvalue(self._variables[name])
+        return self._variables[key]
+
+    def _robot_value(self, name):
+        return self._client.variable_getvalue(
+            self._cached_handle(name, self._client.robot_getvariable, self._robot, name))
+
+    def _controller_handle(self, name):
+        return self._cached_handle(f"controller:{name}", self._client.controller_getvariable,
+                                   self._controller, name)
 
     def _controller_value(self, name):
         """Read a controller system variable used as a motion prerequisite."""
-        key = f"controller:{name}"
-        if key not in self._variables:
-            handle = self._client.controller_getvariable(self._controller, name, "")
-            self._variables[key] = handle
-            self._cleanup.append((self._client.variable_release, (handle,)))
-        return self._client.variable_getvalue(self._variables[key])
+        return self._client.variable_getvalue(self._controller_handle(name))
 
     def _task_state(self):
         if self._task is None:
@@ -157,6 +177,17 @@ class DensoRobotClient:
             self._task_status = self._client.task_getvariable(self._task, "@STATUS", "")
             self._cleanup.append((self._client.variable_release, (self._task_status,)))
         return self._client.variable_getvalue(self._task_status)
+
+    def _wait_for_task(self, wanted, timeout_s):
+        """Poll RobSlave's @STATUS every 50 ms until it is in `wanted`; returns (reached, last state)."""
+        deadline = time.monotonic() + timeout_s
+        while True:
+            state = self._task_state()
+            if state in wanted:
+                return True, state
+            if time.monotonic() >= deadline:
+                return False, state
+            time.sleep(0.05)
 
     def start_robs_slave(self):
         """Start the installed RobSlave task only; never enable motors or move."""
@@ -184,17 +215,12 @@ class DensoRobotClient:
                     "Ethernet; 2288 means set Client IP to this PC's active Ethernet address. Then retry in External Auto."
                 ) from exc
             raise
-        deadline = time.monotonic() + config.ROBSLAVE_START_TIMEOUT_SECONDS
-        while True:
-            state = self._task_state()
-            if state in (3, 4):
-                break
-            if time.monotonic() >= deadline:
-                raise MotionRejected(
-                    f"RobSlave remained READY for {config.ROBSLAVE_START_TIMEOUT_SECONDS:g} seconds after Task_Start "
-                    f"(@STATUS={state}). Check the controller error log and the installed RobSlave PAC package; do not retry blindly."
-                )
-            time.sleep(0.05)
+        reached, state = self._wait_for_task((3, 4), config.ROBSLAVE_START_TIMEOUT_SECONDS)
+        if not reached:
+            raise MotionRejected(
+                f"RobSlave remained READY for {config.ROBSLAVE_START_TIMEOUT_SECONDS:g} seconds after Task_Start "
+                f"(@STATUS={state}). Check the controller error log and the installed RobSlave PAC package; do not retry blindly."
+            )
         return f"RobSlave started (@STATUS={state}); motors remain unchanged"
 
     def stop_robs_slave(self):
@@ -210,11 +236,8 @@ class DensoRobotClient:
         # DENSO RC7 b-CAP Guide section 6.4.5: mode 4 resets this task.
         # Mode 5 affects all tasks and must never be used here.
         self._client.task_stop(self._task, 4, "")
-        deadline = time.monotonic() + config.ROBSLAVE_STOP_TIMEOUT_SECONDS
-        while self._task_state() not in (1, 2):
-            if time.monotonic() >= deadline:
-                raise MotionUncertain("RobSlave stop not confirmed; check controller state")
-            time.sleep(0.05)
+        if not self._wait_for_task((1, 2), config.ROBSLAVE_STOP_TIMEOUT_SECONDS)[0]:
+            raise MotionUncertain("RobSlave stop not confirmed; check controller state")
         return "RobSlave stopped; motors remain OFF"
 
     def set_motors(self, enabled):
@@ -253,14 +276,29 @@ class DensoRobotClient:
             )
         return f"Motors {'ON' if enabled else 'OFF'} confirmed by controller"
 
-    def motion_status(self):
+    # The feedback poll reads the slow-changing prerequisites (RobSlave, mode, safety inputs)
+    # at most this often; motors and motion completion are read on every poll.
+    SLOW_READ_S = 0.25
+
+    def poll_motion_status(self):
+        """motion_status for the feedback poll: the slow prerequisites may be up to SLOW_READ_S old."""
+        return self.motion_status(self.SLOW_READ_S)
+
+    def _slow_prerequisites(self, max_age):
+        now = time.monotonic()
+        if self._slow is None or now - self._slow_at >= max_age:
+            self._slow = (self._task_state(), self._controller_value("@MODE"),
+                          self._controller_value("@AUTO_ENABLE"), self._controller_value("@PROTECTIVE_STOP"))
+            self._slow_at = now
+        return self._slow
+
+    def motion_status(self, max_age=0.0):
+        """Readiness and motion state. Commands use the default (every value read now); the
+        feedback poll passes `max_age` for the slow prerequisites (see poll_motion_status)."""
         self._require_connection()
         try:
             servo = self._robot_value("@SERVO_ON")
-            task = self._task_state()
-            mode = self._controller_value("@MODE")
-            auto_enable = self._controller_value("@AUTO_ENABLE")
-            protective_stop = self._controller_value("@PROTECTIVE_STOP")
+            task, mode, auto_enable, protective_stop = self._slow_prerequisites(max_age)
         except Exception as exc:
             # Server-reported unavailable task/variable must not break read-only
             # use. Transport failures still propagate and close the session.
@@ -300,6 +338,13 @@ class DensoRobotClient:
         if self._motion_active:
             if self._motion_uncertain:
                 return status(False, "Command outcome uncertain: stop and reconnect; use physical controls if needed", True)
+            # MotionComp race (Code_review.md 4, unverified on the robot): the controller might
+            # briefly report 1 between a move that ended and a queued one that has not started.
+            # That would clear _motion_active early, and the next send would then go without the
+            # busy handling. No logged failure has been traced to it (the 346-move frog plot of
+            # 2026-12-10 completed), and a busy reply to a send made this way is reported as
+            # uncertain, never resent. Probe: poll MotionComp at 1 ms across a queued @0 move
+            # (PenPlotterPlan.md, "To check on the robot").
             complete = self._client.robot_execute(self._robot, "MotionComp")
             if complete not in (0, 1):
                 raise MotionUncertain(f"Unexpected MotionComp response: {complete!r}")
@@ -440,15 +485,26 @@ class DensoRobotClient:
                 elif time.monotonic() >= deadline:
                     raise MotionRejected(f"Controller stayed busy for {self.QUEUE_WAIT_S:g} s after the arm "
                                          "stopped; continuous move not sent") from exc
+            self._yield_to_feedback()
             time.sleep(self.BUSY_RETRY_S)
 
     def _rbs_variable(self, name):
-        key = f"rbs:{name}"
-        if key not in self._variables:
-            handle = self._client.controller_getvariable(self._controller, name, "")
-            self._variables[key] = handle
-            self._cleanup.append((self._client.variable_release, (handle,)))
-        return self._variables[key]
+        return self._controller_handle(name)
+
+    def _yield_to_feedback(self):
+        if self.between_steps is not None:
+            self.between_steps()
+
+    def _rbs_result(self):
+        """RobSlave's result I0 for the command it took (2 done, -1 refused). It clears T0
+        just before it sets I0, so a 1 is read again for up to 40 ms."""
+        state = self._client.variable_getvalue(self._rbs_variable("I0"))
+        for _ in range(20):
+            if state != 1:
+                break
+            time.sleep(0.002)
+            state = self._client.variable_getvalue(self._rbs_variable("I0"))
+        return state
 
     def _rbs_command_pending(self):
         return self._client.variable_getvalue(self._rbs_variable("T0"))[0] > 0
@@ -490,13 +546,7 @@ class DensoRobotClient:
                 self._withdraw_arc()
                 raise MotionUncertain("RobSlave stopped taking commands (controller error?); check the pendant")
             time.sleep(0.001)
-        state = self._client.variable_getvalue(self._rbs_variable("I0"))
-        for _ in range(20):  # RobSlave clears T0 just before it sets I0.
-            if state != 1:
-                break
-            time.sleep(0.002)
-            state = self._client.variable_getvalue(self._rbs_variable("I0"))
-        if state == -1:
+        if self._rbs_result() == -1:
             raise MotionRejected(f"RobSlave refused free curve command {int(command[0])}")
 
     def prepare_spline(self, points, cancelled=lambda: False):
@@ -519,9 +569,12 @@ class DensoRobotClient:
         try:
             self._rbs_run([self.RBS_CLR_SPLINE, curve] + [0] * 7 + [-1], cancelled)
             for point in points:
+                if cancelled() or self._stop_requested:  # Stop ends a long definition between points.
+                    raise MotionRejected("Stopped while defining a free curve")
                 self._rbs_put(f"J{self.RBS_SPLINE_POINT}", point)
                 self._rbs_run([self.RBS_SET_SPLINE, curve, self.RBS_POSE_J, self.RBS_SPLINE_POINT]
                               + [0] * 5 + [-1], cancelled)
+                self._yield_to_feedback()  # T0 is free again: a feedback poll is safe here.
         except MotionUncertain:
             self._motion_uncertain = True
             raise
@@ -638,12 +691,7 @@ class DensoRobotClient:
                         raise MotionUncertain("RobSlave neither took nor released the move; "
                                               "use Stop/physical controls")
                 time.sleep(self.BUSY_RETRY_S)
-            state = self._client.variable_getvalue(self._rbs_variable("I0"))
-            for _ in range(20):  # RobSlave clears T0 just before it sets I0.
-                if state != 1:
-                    break
-                time.sleep(0.002)
-                state = self._client.variable_getvalue(self._rbs_variable("I0"))
+            state = self._rbs_result()
         except MotionRejected:
             if not self._continuous:
                 self._motion_active = False  # Nothing was taken and nothing else runs.
@@ -967,6 +1015,12 @@ class DensoRobotClient:
                     self._motion_active = was_active
                     raise MotionRejected("Controller stayed busy or Stop was requested; move not sent") from exc
             time.sleep(self.BUSY_RETRY_S)
+
+    def request_stop(self):
+        """Ask running loops (free-curve definition, queued sends) to end at their next step.
+        Safe from any thread: the GUI calls it at once, while the worker is still inside the
+        loop; the MotionSkip itself is sent by halt() when the worker is free again."""
+        self._stop_requested = True
 
     def halt(self):
         self._require_connection()

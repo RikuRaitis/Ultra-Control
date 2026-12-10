@@ -39,6 +39,11 @@ class RobotWorker(QObject):
         # (monotonic time, joints, pose) per state read while recording.
         self._recording = None
         self._recording_lock = Lock()
+        self._last_poll = 0.0
+        # Long client loops (free-curve definition, queued sends) call this between steps,
+        # so feedback keeps flowing while they run on this thread.
+        if hasattr(client, "between_steps"):
+            client.between_steps = self._poll_between_steps
 
     def start_recording(self):
         """Keep every state read from now on (called from the GUI thread)."""
@@ -72,6 +77,10 @@ class RobotWorker(QObject):
         # Called directly from the GUI thread; Event is thread-safe and interrupts
         # geometric preflight even while the worker's Qt event queue is occupied.
         self._move_cancelled.set()
+        # Also ends the client's own loops at their next step; the MotionSkip follows in halt().
+        request_stop = getattr(self.client, "request_stop", None)
+        if request_stop is not None:
+            request_stop()
 
     def _check_move_cancelled(self):
         if self._move_cancelled.is_set():
@@ -81,7 +90,10 @@ class RobotWorker(QObject):
     def set_collision_guard(self, enabled):
         self.collision_guard_enabled = enabled
 
-    def _validate_collision_path(self, current, targets, path="joint"):
+    def _validate_collision_path(self, current, targets, path="joint", recheck_pose=True):
+        """Self-collision check of the path from `current`. With `recheck_pose` the live pose
+        must still be `current` afterwards; continuous moves start from the previous target
+        while the arm is moving, so they skip that."""
         if not self.collision_guard_enabled or self._is_prechecked(targets):
             return
         if self.collision_checker is None:
@@ -94,10 +106,11 @@ class RobotWorker(QObject):
             if path != "joint":
                 options["path"] = path
             self.collision_checker.validate_path(current, targets, **options)
-            self._check_move_cancelled()
-            fresh = self.client.get_joint_positions()
-            if len(fresh) < 6 or not all(abs(a - b) <= 0.01 for a, b in zip(current[:6], fresh[:6])):
-                raise MotionRejected("Robot moved during self-collision check; no move sent")
+            if recheck_pose:
+                self._check_move_cancelled()
+                fresh = self.client.get_joint_positions()
+                if len(fresh) < 6 or not all(abs(a - b) <= 0.01 for a, b in zip(current[:6], fresh[:6])):
+                    raise MotionRejected("Robot moved during self-collision check; no move sent")
         except MotionRejected:
             raise
         except Exception as exc:
@@ -128,11 +141,14 @@ class RobotWorker(QObject):
         except Exception as exc:
             self.fail("Connection failed", exc)
 
-    def read_state(self):
-        before = time.monotonic()
+    def read_state(self, polling=False):
+        """One snapshot. `polling`: the feedback poll, which reads the slow-changing
+        prerequisites at a lower rate (clients without that option read everything)."""
+        before = self._last_poll = time.monotonic()
         pose, joints = self.client.get_pose(), self.client.get_joint_positions()
         read_at = (before + time.monotonic()) / 2  # Between the two reads.
-        result = RobotState(pose, joints, self.client.motion_status())
+        status = getattr(self.client, "poll_motion_status", None) if polling else None
+        result = RobotState(pose, joints, (status or self.client.motion_status)())
         LOG.debug("Robot state: %s", result)
         with self._recording_lock:
             if self._recording is not None:
@@ -142,11 +158,18 @@ class RobotWorker(QObject):
     @Slot()
     def poll(self):
         try:
-            self.state.emit(self.read_state())
+            self.state.emit(self.read_state(polling=True))
         except Exception as exc:
             # A timeout may leave an unmatched packet in the TCP stream.
             # Close conservatively instead of retrying on that session.
             self.fail("Read failed", exc)
+
+    def _poll_between_steps(self):
+        """Emit a snapshot from inside a long client loop when one is due. A failure ends the
+        loop and reaches the calling slot's error handling like any other read failure."""
+        interval = (self.timer.interval() / 1000) if self.timer is not None else 1 / MAX_POLL_HZ
+        if time.monotonic() - self._last_poll >= interval:
+            self.state.emit(self.read_state(polling=True))
 
     @staticmethod
     def stop_reason(exc):
@@ -257,21 +280,7 @@ class RobotWorker(QObject):
                 raise MotionRejected("robot disconnected")
             self._check_move_cancelled()
             validate_move(targets, start, speed, allow_same=path == "spline")
-            if self.collision_guard_enabled and not self._is_prechecked(targets):
-                if self.collision_checker is None:
-                    raise MotionRejected("Self-collision guard unavailable; no move sent")
-                if path in ("arc", "spline"):
-                    raise MotionRejected("The self-collision guard checks arc and free-curve moves only "
-                                         "as part of a track checked in advance; no move sent")
-                options = {"cancelled": self._move_cancelled.is_set}
-                if path != "joint":
-                    options["path"] = path
-                try:
-                    self.collision_checker.validate_path(start, targets, **options)
-                except MotionRejected:
-                    raise
-                except Exception as exc:
-                    raise MotionRejected(f"Self-collision check failed; no move sent: {exc}") from exc
+            self._validate_collision_path(start, targets, path, recheck_pose=False)
             self._check_move_cancelled()
             options = {"via": via} if path in ("arc", "spline") else {}
             if share is not None:

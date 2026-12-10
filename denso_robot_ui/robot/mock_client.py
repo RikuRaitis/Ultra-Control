@@ -66,6 +66,12 @@ class MockRobotClient:
             return status(False, "MOCK: motors OFF")
         return status(self._target is None, "MOCK: moving" if self._target else "MOCK: ready", self._target is not None)
 
+    def poll_motion_status(self):
+        return self.motion_status()
+
+    def request_stop(self):
+        """Real client: ends its long loops early. The simulation has none."""
+
     def stop_robs_slave(self):
         if not self._connected:
             raise ConnectionError("Mock disconnected")

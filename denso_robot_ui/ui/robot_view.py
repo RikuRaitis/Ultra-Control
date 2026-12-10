@@ -26,7 +26,6 @@ AXIS_COLORS = ((1.0, 0.2, 0.2), (0.2, 1.0, 0.2), (0.3, 0.5, 1.0))
 POINT_COLOR = (1.0, 0.62, 0.1, 1.0)
 POINT_UNREACHABLE_COLOR = (1.0, 0.25, 0.25, 1.0)
 POINT_PATH_COLOR = (1.0, 0.45, 0.85, 0.9)
-DRAWING_COLOR = (0.55, 1.0, 0.45, 0.95)
 DRAWING_OUTLINE_COLOR = (0.55, 1.0, 0.45, 0.35)
 TRACK_DOWN_COLOR = (1.0, 0.85, 0.2, 1.0)
 TRACK_UP_COLOR = (0.6, 0.65, 0.7, 0.7)
@@ -37,12 +36,6 @@ MOVE_COLORS = {
     "linear": ((1.0, 0.8, 0.0, 1.0), (1.0, 0.94, 0.6, 1.0)),     # Move L: bright / light yellow.
     "arc": ((1.0, 0.2, 0.85, 1.0), (1.0, 0.72, 0.96, 1.0)),      # Move C: bright / light pink.
     "spline": ((0.0, 0.7, 1.0, 1.0), (0.62, 0.9, 1.0, 1.0)),     # Move S: bright / light blue.
-}
-# Drawing segments (SVG / DXF) by type, a bright and a light shade each, alternating like the moves.
-DRAWING_COLORS = {
-    "line": ((0.4, 1.0, 0.3, 0.95), (0.76, 1.0, 0.7, 0.95)),       # Straight line: bright / light green.
-    "arc": ((0.1, 0.85, 0.77, 0.95), (0.64, 0.96, 0.93, 0.95)),    # Circular arc: bright / light teal.
-    "curve": ((0.48, 0.61, 1.0, 0.95), (0.78, 0.83, 1.0, 0.95)),   # Other curve: bright / light periwinkle.
 }
 DRAWING_DISPLAY_STRIDE = 5  # Curve samples are 0.02 mm apart; every 5th (0.1 mm) is plenty on screen.
 JOIN_COLOR = (0.65, 0.65, 0.7, 1.0)  # Where one move flows into the next without stopping.
@@ -423,10 +416,10 @@ class RobotView(QWidget):
         self.model = VP6242Model(model_file)
         self.current = {j.name: max(j.lower_deg, min(j.upper_deg, 0.0)) for j in self.model.arm_joints}
         self.target = dict(self.current)
+        self._fk_cache = {}  # Link poses by joint values: a feedback with unchanged joints costs no kinematics.
+        self._poses_drawn = False
         self.view = ScaledGLViewWidget()
         self.view.setBackgroundColor((24, 26, 28))
-        self.reach_surface_item = None
-        self.reach_points_item = None
         self._target_collision_links = set()
         self.view_mode = "3d"
         self.view.compass_clicked = self.fit_2d
@@ -789,25 +782,6 @@ class RobotView(QWidget):
                      LINK_COLORS.get(visual.link, (0.75, 0.77, 0.79, 1.0)))
             item.setColor((*color[:3], item.opts["color"][3]))
 
-    def clear_reach_surface(self):
-        for item in (self.reach_surface_item, self.reach_points_item):
-            if item is not None:
-                self.view.removeItem(item)
-        self.reach_surface_item = self.reach_points_item = None
-
-    def set_reach_surface(self, surface):
-        self.clear_reach_surface()
-        if len(surface.faces):
-            self.reach_surface_item = gl.GLMeshItem(
-                vertexes=surface.vertices, faces=surface.faces, smooth=False,
-                color=(0.1, 0.75, 0.95, 0.4), drawEdges=False, glOptions="translucent")
-            self.view.addItem(self.reach_surface_item)
-        if surface.reachable.any():
-            self.reach_points_item = gl.GLScatterPlotItem(
-                pos=surface.vertices[surface.reachable], color=(0.2, 0.85, 1., 0.65),
-                size=2, pxMode=True, glOptions="translucent")
-            self.view.addItem(self.reach_points_item)
-
     def set_points(self, points_mm, names, reachable, paths_mm):
         """Show point markers with name labels and the path segments between them (mm)."""
         for item in self.point_label_items:
@@ -999,16 +973,38 @@ class RobotView(QWidget):
         self.view.update()
 
     def set_current(self, joints):
-        self.current = {f"joint{i + 1}": float(v) for i, v in enumerate(joints[:6])}
+        values = {f"joint{i + 1}": float(v) for i, v in enumerate(joints[:6])}
+        if values == self.current and self._poses_drawn:
+            return  # Feedback repeats the same pose while the arm stands still.
+        self.current = values
         self.update_poses()
 
     def set_target(self, joints):
-        self.target = {f"joint{i + 1}": float(v) for i, v in enumerate(joints[:6])}
+        values = {f"joint{i + 1}": float(v) for i, v in enumerate(joints[:6])}
+        if values == self.target and self._poses_drawn:
+            return
+        self.target = values
         self.update_poses()
 
+    def link_poses(self, joints):
+        """Forward kinematics of a joint dict, cached by its values (do not modify the result)."""
+        key = tuple(joints.values())
+        poses = self._fk_cache.get(key)
+        if poses is None:
+            if len(self._fk_cache) >= 8:
+                self._fk_cache.clear()
+            poses = self._fk_cache[key] = self.model.forward_kinematics(joints)
+        return poses
+
+    def current_pose(self, offset=None):
+        """The live robot's J6 flange pose, moved by a tool offset (metres) if given."""
+        poses = self.link_poses(self.current)
+        return tool_pose(poses.get("tool0", poses.get("link6", np.eye(4))), offset)
+
     def update_poses(self):
-        current = self.model.forward_kinematics(self.current)
-        target = self.model.forward_kinematics(self.target)
+        current = self.link_poses(self.current)
+        target = self.link_poses(self.target)
+        self._poses_drawn = True
         for visual, item in self.solid_items:
             item.setTransform(pg.Transform3D(np.asarray(current[visual.link] @ visual.origin, dtype=float)))
         for visual, item in self.target_items:
@@ -1039,7 +1035,7 @@ class RobotView(QWidget):
 
     def current_tcp_mm(self):
         """The live robot's Cartesian point (tool head or flange, as for targets), mm."""
-        return self.model.tcp_pose(self.current, self.cartesian_offset())[:3, 3] * 1000.0
+        return self.current_pose(self.cartesian_offset())[:3, 3] * 1000.0
 
     def target_tcp_mm(self):
         return self.model.tcp_pose(self.target, self.cartesian_offset())[:3, 3] * 1000.0

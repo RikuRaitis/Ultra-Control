@@ -10,34 +10,26 @@ from PySide6.QtGui import QDesktopServices
 import numpy as np
 from PySide6.QtWidgets import (QMainWindow, QWidget, QHBoxLayout, QVBoxLayout, QGridLayout,
     QGroupBox, QLabel, QLineEdit, QSpinBox, QDoubleSpinBox, QPushButton, QCheckBox,
-    QComboBox, QSlider, QSplitter, QToolButton, QTableWidget,
-    QTableWidgetItem, QHeaderView, QAbstractItemView, QButtonGroup)
+    QComboBox, QSplitter, QToolButton, QButtonGroup)
 from .. import config
 from ..logging_setup import LOG_FILE
 from ..robot.robot_worker import MAX_POLL_HZ, RobotWorker
-from ..robot.collision import SelfCollisionChecker
 from .axis_row import JOG_STEPS, AxisHeader, AxisRow
 from .flow_layout import FlowLayout, labelled
 from .scroll_tabs import ScrollTabs
 from .robot_view import RobotView
 from .view_panel import load_panel, load_styles
-from .point_paths import tool_path_mm
 from .plotter_tab import PlotterTab
 from .test_tab import TestTab
-from . import motion_preview, wheel_guard
-from ..plotter.timing import speed_mm_s
+from . import wheel_guard
+from .button_styles import mode_button_style, move_button_style
+from .execute_state import ExecuteStateMixin
+from .points_tab import PointsTab
+from .run_engine import RunEngineMixin
 
 LOG = logging.getLogger(__name__)
 STATUS_HISTORY = 10
-SEQUENCE_REACHED_DEG = 0.1  # Every joint within this of the point before moving on.
-# MotionComp can report completion while the servos are still settling; the next
-# move is only sent once two consecutive samples agree within SEQUENCE_STILL_DEG.
-SEQUENCE_STILL_DEG = 0.01
-SEQUENCE_SETTLE_S = 2.0
-# Settling needs two samples after MotionComp; polling fast during runs keeps the
-# robot from standing still between moves. The Polling setting applies again after.
-RUN_POLL_HZ = 20
-CONTINUOUS_LOOKAHEAD = 2  # Continuous motion: one move waiting at the RC7, the next being sent.
+COLLISION_PREVIEW_MS = 50  # Collision preview after the last target change in this time.
 WARNING_WORDS = re.compile(r"reject|fail|error|blocked|uncertain|unavailable|cancel|lost", re.IGNORECASE)
 # Interpolation choices (label marked for translation, value).
 PATH_TYPES = ((QT_TRANSLATE_NOOP("UltraWindow", "PTP (joint)"), "joint"),
@@ -46,9 +38,6 @@ ORIENTATIONS = (QT_TRANSLATE_NOOP("UltraWindow", "Free"), QT_TRANSLATE_NOOP("Ult
                 QT_TRANSLATE_NOOP("UltraWindow", "Tool X down"), QT_TRANSLATE_NOOP("UltraWindow", "Tool Y down"))
 
 
-# Simulate preview of Move: joint speed at 100% (an estimate for the animation, not the
-# controller's documented joint speed).
-PREVIEW_JOINT_SPEED_DEG_S = 180.0
 RESTRICTION_TOLERANCE_DEG = 0.5  # The wrist must keep the restricted tool axis this close to down.
 
 
@@ -77,37 +66,16 @@ def keep_axis_down(model, joints_deg, axis, wrist_limits, down=(0.0, 0.0, -1.0))
     high = np.array([limit[1] for limit in wrist_limits], dtype=float)
     start = np.clip(joints[3:6], low + 1e-6, high - 1e-6)
     result = least_squares(residual, start, bounds=(low, high), xtol=1e-10, ftol=1e-10)
-    pose = model.tcp_pose(dict(zip(names, [*joints[:3], *result.x])))[:3, :3]
-    error = math.degrees(math.acos(float(np.clip(pose[:, axis] @ target_down, -1.0, 1.0))))
-    return result.x, error
+    wrist = result.x
+    return wrist, tool_axis_error(model, [*joints[:3], *wrist], axis, down)
 
 
-# Buttons that move the arm: green when the move is only simulated, red when the real arm
-# moves (Execute). The same colours as the Simulate / Execute mode buttons (2026-12-10).
-MOVE_COLORS = {"simulate": ("#247c42", "#2e9452", "#1c6334"), "execute": ("#b3261e", "#c9372c", "#8c1d17")}
-
-
-def move_button_style(kind, radius=10, padding="6px 10px"):
-    """Style of a button that moves the arm: "simulate" (green) or "execute" (red)."""
-    background, hover, pressed = MOVE_COLORS[kind]
-    return (f"QPushButton, QToolButton {{ padding: {padding}; border-radius: {radius}px; "
-            f"border: 1px solid {pressed}; background: {background}; color: white; }} "
-            f"QPushButton:hover, QToolButton:hover {{ background: {hover}; }} "
-            f"QPushButton:pressed, QToolButton:pressed {{ background: {pressed}; }} "
-            "QPushButton:disabled, QToolButton:disabled { background: #555; border-color: #555; color: #999; }")
-
-
-def mode_button_style(kind):
-    """Simulate (green) / Execute (red) mode button: plain until checked."""
-    background = MOVE_COLORS[kind][0]
-    return ("QPushButton { padding: 6px 10px; border-radius: 10px; border: 1px solid #777; } "
-            f"QPushButton:checked {{ background: {background}; color: white; }} "
-            "QPushButton:disabled { color: #888; }")
-
-
-EXECUTE_STYLE = mode_button_style("execute")
-# Execute is on but the robot cannot take commands (or is being switched on).
-EXECUTE_WARNING_STYLE = " QPushButton:checked { background: #e0a000; color: black; }"
+def tool_axis_error(model, joints_deg, axis, down=(0.0, 0.0, -1.0)):
+    """Angle (°) between tool `axis` (0/1/2 = X/Y/Z) and `down` for these joints."""
+    names = [f"joint{i}" for i in range(1, 7)]
+    pose = model.tcp_pose(dict(zip(names, [float(v) for v in joints_deg])))[:3, :3]
+    target_down = np.asarray(down, dtype=float) / np.linalg.norm(down)
+    return math.degrees(math.acos(float(np.clip(pose[:, axis] @ target_down, -1.0, 1.0))))
 
 
 class ModeButton(QPushButton):
@@ -123,14 +91,19 @@ JOG_HELP = ("\nSimulate: only the target moves. Jog: the robot follows straight 
             "moves from its actual pose (unsent target changes are dropped).")
 
 
-class UltraWindow(QMainWindow):
-    connect_requested = Signal(str, int, int); disconnect_requested = Signal(); rate_requested = Signal(int)
-    robs_slave_requested = Signal(bool); motor_requested = Signal(bool)
+class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
+    connect_requested = Signal(str, int, int)
+    disconnect_requested = Signal()
+    rate_requested = Signal(int)
+    robs_slave_requested = Signal(bool)
+    motor_requested = Signal(bool)
     # Continuous motion: first move of a chain; also every arc move (last value: via joints or None).
     blend_move_requested = Signal(object, float, str, bool, object, object)  # ..., via, speed share
     # Continuous motion: following moves (target, previous target, speed, path, blend, via).
     queue_move_requested = Signal(object, object, float, str, bool, object, object)
-    move_requested = Signal(object, float, str); halt_requested = Signal(); shutdown_requested = Signal()
+    move_requested = Signal(object, float, str)
+    halt_requested = Signal()
+    shutdown_requested = Signal()
     collision_guard_requested = Signal(bool)
     acceleration_requested = Signal(object)  # Percent, or None for automatic.
     path_accuracy_requested = Signal(object)  # DENSO high path accuracy on (True) or off.
@@ -141,8 +114,13 @@ class UltraWindow(QMainWindow):
         super().__init__(); self.client = client; self.mock = mock
         self.state = "Disconnected"; self.snapshot = None; self.have_state = False; self.move_pending = False
         self.start_pending = False; self.motor_pending = False; self.closing = False; self.editing_xyz = False; self.targets_initialized = False
-        self._collision_checker = None
+        self._collision_checker = None  # Built on first use (collision_checker()).
         self._collision_setup_error = ""
+        # Slider ticks coalesce into one collision preview (_schedule_collision_preview).
+        self._collision_timer = QTimer(self)
+        self._collision_timer.setSingleShot(True)
+        self._collision_timer.setInterval(COLLISION_PREVIEW_MS)
+        self._collision_timer.timeout.connect(self._collision_preview_due)
         self._collision_check_error = ""
         self._collision_pairs = ()
         self.sequence = None  # Active point run: joints, names, index, repeat, phase.
@@ -159,7 +137,6 @@ class UltraWindow(QMainWindow):
         self.tabs.setCurrentWidget(self.joint_page)
         self.tabs.currentChanged.connect(self._tab_changed)
         self._show_last_pose()
-        self._fit_side_width()
         self.set_status("Disconnected")
 
     def _last_pose(self):
@@ -182,21 +159,12 @@ class UltraWindow(QMainWindow):
             self.robot_view.set_current(joints)
             self._copy_joint_targets(joints)
 
-    def _fit_side_width(self):
-        """The right panel's narrowest width follows from its parts: each tab page's scroll
-        area asks for the page's minimum width (ScrollTabs), so no tab scrolls sideways."""
-        self.side.setMinimumWidth(0)
-
     def _build(self):
         root = QWidget(); layout = QHBoxLayout(root); layout.setContentsMargins(8, 8, 8, 8); self.setCentralWidget(root)
         # Movable divider between the 3D view and the right-hand panel (saved as MAIN_SPLITTER_SIZES).
         self.splitter = QSplitter(Qt.Horizontal); self.splitter.setChildrenCollapsible(False)
         self.splitter.setHandleWidth(6); layout.addWidget(self.splitter)
         self.robot_view = RobotView(); self.splitter.addWidget(self.robot_view)
-        try:
-            self._collision_checker = SelfCollisionChecker(self.robot_view.model)
-        except Exception as exc:
-            self._collision_setup_error = str(exc)
         side = QWidget(); side_layout = self.side_layout = QVBoxLayout(side); side_layout.setContentsMargins(0, 0, 0, 0)
         self.side = side; self.splitter.addWidget(side)
         self.splitter.setStretchFactor(0, 3); self.splitter.setStretchFactor(1, 2)
@@ -213,8 +181,15 @@ class UltraWindow(QMainWindow):
         # Built last: it reports through the status bar while restoring the saved drawing.
         self.plotter = PlotterTab(self)
         self.tabs.addTab(self.plotter, "Plotter")
-        # After the window is laid out, so a 2D fit uses the view's real size and the restored drawing.
-        QTimer.singleShot(0, lambda: self.robot_view.set_view_mode(getattr(config, "VIEW_MODE", "3d")))
+        QTimer.singleShot(0, self._after_show)
+
+    def _after_show(self):
+        """Once the window is shown: restore the saved drawing and toolpath, then the view mode, so a
+        2D fit uses the view's real size and the restored drawing."""
+        if self.closing:
+            return  # Closed before the first event loop pass: nothing to restore, no worker to start.
+        self.plotter.restore_saved()
+        self.robot_view.set_view_mode(getattr(config, "VIEW_MODE", "3d"))
 
     def _status_bar(self):
         """Latest message on the left; controller state and log access on the right."""
@@ -331,9 +306,6 @@ class UltraWindow(QMainWindow):
     def set_cartesian_at_tool(self, at_tool):
         self.cartesian_reference.setCurrentIndex(0 if at_tool else 1)
 
-    def _cartesian_reference(self):
-        return self.tr("TCP") if self.cartesian_at_tool() else self.tr("flange")
-
     def _tool_changed(self, *_):
         # Keep the joint target; only the Cartesian reference point moves.
         self.robot_view.set_tool(self.tool_offset_mm(), self.cartesian_at_tool())
@@ -373,7 +345,7 @@ class UltraWindow(QMainWindow):
         self.tabs.addTab(box, self.tr("Angles && target"))
         self.robot_view.set_target([spin.value() for spin in self.joint_spins])
         self._sync_xyz_from_target()
-        self._refresh_collision_preview()
+        self._schedule_collision_preview()  # After the window is shown: builds the checker on first use.
 
     def _motion_box(self):
         """Motion settings shared by the Angles & target and Points tabs."""
@@ -434,70 +406,18 @@ class UltraWindow(QMainWindow):
         self.execute.clicked.connect(self.move_or_stop)
 
     def _points_box(self):
-        # Coalesce edits (typing, add/delete, tool or restriction changes) into one redraw.
-        self.points_view_timer = QTimer(self); self.points_view_timer.setSingleShot(True)
-        self.points_view_timer.setInterval(80)
-        self.points_view_timer.timeout.connect(self.refresh_points_view)
-        page=QWidget(); v=QVBoxLayout(page)
-        note=QLabel("Tool-head positions in robot coordinates (mm). Orientation follows the "
-                    "Restrictions setting on the Angles & target tab.")
-        note.setWordWrap(True); note.setStyleSheet("color:#777"); v.addWidget(note)
-        self.points_table=QTableWidget(0, 4)
-        self.points_table.setHorizontalHeaderLabels(["Name", "X (mm)", "Y (mm)", "Z (mm)"])
-        self.points_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
-        self.points_table.horizontalHeader().setMinimumSectionSize(40)
-        self.points_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Interactive)
-        self.points_table.setColumnWidth(0, 70)
-        self.points_table.verticalHeader().setVisible(False)
-        self.points_table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.points_table.setSelectionMode(QAbstractItemView.SingleSelection)
-        self.points_table.setMinimumHeight(170)
-        v.addWidget(self.points_table)
-        edit=QGridLayout(); v.addLayout(edit)
-        self.add_point=QPushButton("Add from target"); self.add_point.setToolTip(
-            "Add the current target's tool-head position as a new point.")
-        self.update_point=QPushButton("Set selected from target")
-        self.preview_point=QPushButton("Show selected as target"); self.preview_point.setToolTip(
-            "Solve the selected point with inverse kinematics and show it as the target (no motion).")
-        self.delete_point=QPushButton("Delete")
-        self.point_up=QPushButton("Move up"); self.point_down=QPushButton("Move down")
-        for i, button in enumerate((self.add_point, self.update_point, self.preview_point,
-                                    self.delete_point, self.point_up, self.point_down)):
-            edit.addWidget(button, i // 2, i % 2)
-        run=QGroupBox("Move to points"); r=QGridLayout(run); v.addWidget(run)
-        self.go_point=QPushButton("Go to selected")
-        self.run_points=QPushButton(self.tr("Run once"))
-        self.cycle_points=QPushButton(self.tr("Repeat"))
-        self.cycle_points.setToolTip("Repeat all points in order until Stop.")
-        run_buttons = FlowLayout()
-        for button in (self.go_point, self.run_points, self.cycle_points):
-            run_buttons.addWidget(button)
-        r.addLayout(run_buttons,0,0,1,3)
-        self.sequence_status=QLabel("Path type and speed are set under Execute. Stop ends a run.")
-        self.sequence_status.setWordWrap(True)
-        r.addWidget(self.sequence_status,1,0,1,3)
-        v.addStretch()
-        self.points_page = page
-        self.tabs.addTab(page, self.tr("Points"))
-        for point in getattr(config, "POINTS", []) or []:
-            try:
-                self._append_point(str(point["name"]), [float(point[k]) for k in ("x", "y", "z")])
-            except (KeyError, TypeError, ValueError):
-                LOG.warning("Ignoring invalid saved point: %r", point)
-        self.add_point.clicked.connect(self.add_point_from_target)
-        self.update_point.clicked.connect(self.update_point_from_target)
-        self.preview_point.clicked.connect(self.preview_selected_point)
-        self.delete_point.clicked.connect(self.delete_selected_point)
-        self.point_up.clicked.connect(lambda: self.move_selected_point(-1))
-        self.point_down.clicked.connect(lambda: self.move_selected_point(1))
-        self.go_point.clicked.connect(lambda: self.start_sequence(selected_only=True))
-        self.run_points.clicked.connect(lambda: self.start_sequence())
-        self.cycle_points.clicked.connect(self.cycle_or_stop)
-        self.points_table.itemSelectionChanged.connect(self._update_controls)
-        self.points_table.itemChanged.connect(self._schedule_points_view)  # Renamed point.
-        self.points_table.model().rowsRemoved.connect(self._schedule_points_view)
-        self.path_type.currentIndexChanged.connect(self._schedule_points_view)
-        self.axis_down.currentIndexChanged.connect(self._schedule_points_view)
+        """The Points tab (points_tab.py). The widgets tests and the run engine use are also
+        attributes of the window."""
+        tab = self.points_tab = PointsTab(self)
+        self.points_page = tab
+        self.points_table = tab.table
+        self.points_view_timer = tab.view_timer
+        self.add_point, self.update_point = tab.add_button, tab.update_button
+        self.preview_point, self.delete_point = tab.preview_button, tab.delete_button
+        self.point_up, self.point_down = tab.up_button, tab.down_button
+        self.go_point, self.run_points, self.cycle_points = tab.go_button, tab.run_button, tab.cycle_button
+        self.sequence_status = tab.status
+        self.tabs.addTab(tab, self.tr("Points"))
 
     def _poses_box(self):
         """Poses tab: four named joint poses, each set from the target or the actual pose.
@@ -509,6 +429,7 @@ class UltraWindow(QMainWindow):
         saved = getattr(config, "PRESET_POSES", None)
         saved = saved if isinstance(saved, list) else []
         self.pose_names, self.pose_spins, self.pose_buttons = [], [], []
+        self._pose_actual_buttons = []
         buttons = QHBoxLayout()
         for index in range(PRESET_POSE_COUNT):
             entry = saved[index] if index < len(saved) and isinstance(saved[index], dict) else {}
@@ -524,7 +445,7 @@ class UltraWindow(QMainWindow):
             from_target.setToolTip(self.tr("Set this pose to the target's joint angles."))
             from_actual = QPushButton(self.tr("From actual"))
             from_actual.setToolTip(self.tr("Set this pose to the robot's actual joint angles."))
-            self._pose_actual_buttons = getattr(self, "_pose_actual_buttons", []) + [from_actual]
+            self._pose_actual_buttons.append(from_actual)
             g.addWidget(QLabel(self.tr("Name")), 0, 0); g.addWidget(name, 0, 1, 1, 3)
             g.addWidget(from_target, 0, 4); g.addWidget(from_actual, 0, 5)
             spins = []
@@ -590,150 +511,40 @@ class UltraWindow(QMainWindow):
             return
         self.move_to_joints([s.value() for s in self.pose_spins[index]], f"Pose {self.pose_buttons[index].text()}")
 
-    # ----- Points -----
-    def _append_point(self, name, xyz, row=None):
-        table = self.points_table
-        row = table.rowCount() if row is None else row
-        table.insertRow(row)
-        table.setItem(row, 0, QTableWidgetItem(name))
-        for column, value in enumerate(xyz, 1):
-            spin = QDoubleSpinBox(); spin.setRange(-650, 900); spin.setDecimals(1)
-            spin.setFrame(False); spin.setValue(value)
-            spin.setButtonSymbols(QDoubleSpinBox.NoButtons)  # Numbers stay readable in narrow columns.
-            spin.setAccessibleName(f"Point {name} {'XYZ'[column - 1]}")
-            spin.valueChanged.connect(self._schedule_points_view)
-            table.setCellWidget(row, column, spin)
-        self._schedule_points_view()
-        return row
-
+    # ----- Points: the tab does the work (points_tab.py) -----
     def points(self):
-        """[(name, [x, y, z] mm)] in table order."""
-        table = self.points_table
-        result = []
-        for row in range(table.rowCount()):
-            item = table.item(row, 0)
-            result.append(((item.text().strip() if item else "") or f"#{row + 1}",
-                           [table.cellWidget(row, c).value() for c in (1, 2, 3)]))
-        return result
+        return self.points_tab.points()
 
-    def _next_point_name(self):
-        used = {name for name, _ in self.points()}
-        for index in range(1, 10_000):
-            name, n = "", index
-            while n:
-                n, rest = divmod(n - 1, 26)
-                name = chr(65 + rest) + name
-            if name not in used:
-                return name
-        return f"P{len(used) + 1}"
-
-    def _target_tool_xyz_mm(self):
-        pose = self.robot_view.model.tcp_pose(self.robot_view.target, self.robot_view.tool_offset)
-        return [round(float(v), 1) for v in pose[:3, 3] * 1000.0]
+    def _append_point(self, name, xyz, row=None):
+        return self.points_tab.append_point(name, xyz, row)
 
     def _selected_point_row(self):
-        rows = self.points_table.selectionModel().selectedRows()
-        return rows[0].row() if rows else None
+        return self.points_tab.selected_row()
 
     def add_point_from_target(self):
-        name = self._next_point_name()
-        row = self._append_point(name, self._target_tool_xyz_mm())
-        self.points_table.selectRow(row)
-        self.message(f"Point {name} added at {self._target_tool_xyz_mm()} mm")
-
-    def update_point_from_target(self):
-        row = self._selected_point_row()
-        if row is None:
-            return
-        for column, value in enumerate(self._target_tool_xyz_mm(), 1):
-            self.points_table.cellWidget(row, column).setValue(value)
-        self.message(f"Point {self.points()[row][0]} set to {self._target_tool_xyz_mm()} mm")
+        self.points_tab.add_from_target()
 
     def delete_selected_point(self):
-        row = self._selected_point_row()
-        if row is not None:
-            name = self.points()[row][0]
-            self.points_table.removeRow(row)
-            self.message(f"Point {name} deleted")
+        self.points_tab.delete_selected()
 
     def move_selected_point(self, step):
-        row = self._selected_point_row()
-        if row is None or not 0 <= row + step < self.points_table.rowCount():
-            return
-        name, xyz = self.points()[row]
-        self.points_table.removeRow(row)
-        self.points_table.selectRow(self._append_point(name, xyz, row + step))
-
-    def _solve_point(self, name, xyz, start):
-        """(joint values, joint dict) for one tool-head point; ValueError if unreachable."""
-        solution = self.robot_view.model.solve_tcp_ik(
-            np.asarray(xyz, dtype=float) / 1000.0, start,
-            down_axis=self.selected_down_axis(), tool_offset=self.robot_view.tool_offset)
-        if not solution.converged:
-            raise ValueError(f"point {name} is not reachable with '{self.axis_down.currentText()}' "
-                             f"({solution.position_error * 1000:.1f} mm, "
-                             f"{solution.orientation_error_deg:.1f}° off)")
-        values = [solution.joint_deg[f"joint{i}"] for i in range(1, 7)]
-        for i, value in enumerate(values, 1):
-            low, high = config.JOINT_LIMITS[f"J{i}"]
-            if not low <= value <= high:
-                raise ValueError(f"point {name} needs J{i} = {value:.1f}° outside [{low:g}, {high:g}]")
-        return values, solution.joint_deg
-
-    def _solve_points(self, points, seed):
-        """Joint targets for tool-head points; raises ValueError naming an unreachable point."""
-        joints, start = [], {f"joint{i}": float(v) for i, v in enumerate(seed[:6], 1)}
-        for name, xyz in points:
-            values, start = self._solve_point(name, xyz, start)
-            joints.append(values)
-        return joints
-
-    def _run_seed(self):
-        """Start pose for solving points: live feedback, else the target."""
-        return self.snapshot.joints if self.snapshot else [s.value() for s in self.joint_spins]
-
-    def _schedule_points_view(self, *_):
-        if hasattr(self, "points_view_timer"):
-            self.points_view_timer.start()
-
-    def refresh_points_view(self):
-        """Draw the points and the model's estimate of the path between consecutive ones.
-
-        Points are solved the same way as a run (same seed chain and restriction); an
-        unreachable point is drawn red and the segments to and from it are left out.
-        """
-        points = self.points()
-        start = {f"joint{i}": float(v) for i, v in enumerate(self._run_seed()[:6], 1)}
-        solved = []
-        for name, xyz in points:
-            try:
-                values, start = self._solve_point(name, xyz, start)
-            except ValueError:
-                values = None
-            solved.append(values)
-        path = self.path_type.currentData()
-        segments = []
-        for a, b in zip(solved, solved[1:]):
-            if a is not None and b is not None:
-                try:
-                    segments.append(tool_path_mm(self.robot_view.model, a, b, self.robot_view.tool_offset, path))
-                except ValueError as exc:
-                    LOG.warning("Point path not drawn: %s", exc)
-        self.robot_view.set_points([xyz for _, xyz in points], [name for name, _ in points],
-                                   [values is not None for values in solved], segments)
+        self.points_tab.move_selected(step)
 
     def preview_selected_point(self):
-        row = self._selected_point_row()
-        if row is None:
-            return
-        point = self.points()[row]
-        try:
-            joints = self._solve_points([point], [s.value() for s in self.joint_spins])[0]
-        except ValueError as exc:
-            self.message(f"Preview rejected: {exc}")
-            return
-        self._show_joint_target(joints)
-        self.message(f"Target set to point {point[0]} (preview only)")
+        self.points_tab.preview_selected()
+
+    def _solve_points(self, points, seed):
+        return self.points_tab.solve_points(points, seed)
+
+    def _run_seed(self):
+        return self.points_tab.run_seed()
+
+    def _schedule_points_view(self, *_):
+        if hasattr(self, "points_tab"):
+            self.points_tab.schedule_view()
+
+    def refresh_points_view(self):
+        self.points_tab.refresh_view()
 
     def _show_joint_target(self, joints):
         """Show joint targets without changing the selected restriction."""
@@ -743,277 +554,9 @@ class UltraWindow(QMainWindow):
             self._sync_slider(slider, spin.value())
         self.robot_view.set_target([s.value() for s in self.joint_spins])
         self._sync_xyz_from_target()
-        self._refresh_collision_preview()
+        self._schedule_collision_preview()
         self._update_controls()
         self._live_sync()
-
-    def start_sequence(self, selected_only=False, repeat=False):
-        if self.sequence is not None or not self._can_run:
-            return
-        points = self.points()
-        if selected_only:
-            row = self._selected_point_row()
-            if row is None:
-                self.message("Select a point first")
-                return
-            points = [points[row]]
-        if not points:
-            self.message("Add points first")
-            return
-        try:
-            joints = self._solve_points(points, self._run_seed())
-        except ValueError as exc:
-            self.message(f"Run rejected: {exc}; no move sent")
-            return
-        self._schedule_points_view()  # Redraw from the same start pose as this run.
-        self.plotter.stop_simulation()
-        kind = "Cycle" if repeat else "Run" if len(points) > 1 else "Go to"
-        self.sequence = {"names": [name for name, _ in points], "joints": joints, "index": 0,
-                         "repeat": repeat, "cycle": 1, "phase": "idle", "kind": kind, "moved": False}
-        self.message(f"{kind}: {', '.join(self.sequence['names'])} "
-                     f"({self.path_type.currentText()}, {self.speed.value():g}%)")
-        self._send_sequence_move()
-
-    def start_moves(self, kind, names, joints, paths, status_label, on_move=None, blends=None,
-                    prechecked=False, trust_motion_complete=False, vias=None, speed=None,
-                    acceleration=None, shares=None, aheads=None):
-        """Run joint targets in order, each with its own path type (used by the plotter).
-        Path "arc" moves need vias[i]: the joint position the arc passes through. Path
-        "spline" moves (Move S) need vias[i]: the joint points of the free curve, from
-        the previous target to this one; the next curve is defined while a move runs.
-
-        speed (%) and acceleration (%, 0 = automatic) replace the Speed limit and
-        Acceleration settings for this run only. shares[i] (%, linear and arc moves)
-        slows move i to speed x share / 100 (None = full speed).
-
-        Uses the same engine as point runs: every move waits until the robot has
-        settled on its target, and Stop, a rejected move or lost feedback ends the run.
-        on_move(index) is called when the robot starts each move.
-
-        prechecked: the path through moves 1.. was self-collision checked in advance
-        (the first move, from the live pose, is still checked by the worker).
-        trust_motion_complete: advance as soon as the controller reports the move
-        complete (MotionComp), without waiting for the reported pose to settle; the
-        pose feedback lags the controller by about 70 ms.
-
-        blends[i] (continuous motion) lets move i pass into move i + 1: the next move
-        is sent while move i runs, and at most one move waits behind the running one.
-        A chain of blended moves ends with a normal move that settles on its target.
-        aheads[i]: move i stops on its target, but move i + 1 is sent while it runs, so
-        the arm starts it without waiting for the app.
-        """
-        if self.sequence is not None or not self._can_run:
-            self.message(f"{kind} rejected: controller not ready or another run is active")
-            return False
-        if not joints:
-            return False
-        self.plotter.stop_simulation()
-        self.sequence = {"names": list(names), "joints": [list(j) for j in joints], "paths": list(paths),
-                         "index": 0, "repeat": False, "cycle": 1, "phase": "idle", "kind": kind,
-                         "moved": False, "noun": "", "status": status_label, "on_move": on_move,
-                         "blends": list(blends) if blends and any(blends) else None,
-                         "aheads": list(aheads) if aheads and any(aheads) else None,
-                         "trust_comp": trust_motion_complete, "prechecked": prechecked,
-                         "vias": list(vias) if vias else [None] * len(joints),
-                         "speed": float(speed) if speed is not None else self.speed.value(),
-                         "shares": list(shares) if shares and any(v is not None for v in shares) else None,
-                         "restore_acceleration": acceleration is not None}
-        if acceleration is not None:
-            self.acceleration_requested.emit(float(acceleration) if acceleration else None)
-        if prechecked:
-            self.prechecked_requested.emit([tuple(j) for j in joints[1:]])
-        continuous = ", continuous" if self.sequence["blends"] else ""
-        self.message(f"{kind}: {len(joints)} moves ({self.sequence['speed']:g}%{continuous})")
-        self._send_sequence_move()
-        return True
-
-    @staticmethod
-    def _step_name(seq):
-        return f"{seq.get('noun', 'point ')}{seq['names'][seq['index']]}"
-
-    def _send_sequence_move(self):
-        seq = self.sequence
-        joints = seq["joints"][seq["index"]]
-        if seq.get("on_move"):
-            seq["on_move"](seq["index"])
-        self._show_joint_target(joints)
-        # Already at this point (duplicate point, Go to the current point, one-point
-        # cycle): the controller would reject a zero-length move, so count it as reached.
-        # A closed free curve ends where it starts but is not a zero-length move.
-        closed_curve = (seq.get("paths") or [None] * (seq["index"] + 1))[seq["index"]] == "spline"
-        if not closed_curve and self.snapshot and                 max(abs(a - b) for a, b in zip(self.snapshot.joints[:6], joints)) < 0.01:
-            self._advance_sequence()
-            return
-        if not self._can_run:
-            self.stop_sequence(f"stopped before {self._step_name(seq)}: controller not ready "
-                               f"({self.readiness.text()})")
-            return
-        if not seq.get("fast_poll") and self.rate.value() < RUN_POLL_HZ:
-            seq["fast_poll"] = True
-            self.rate_requested.emit(RUN_POLL_HZ)
-        seq["phase"] = "sent"
-        seq["moved"] = True
-        seq["last_joints"] = None
-        seq["sent"] = seq["index"]
-        self._update_sequence_status()
-        self.move_pending = True; self._update_controls()
-        path = seq["paths"][seq["index"]] if "paths" in seq else self.path_type.currentData()
-        blend = self._blends_after(seq, seq["index"])
-        share = self._share(seq, seq["index"])
-        speed = seq.get("speed", self.speed.value())
-        if blend or path in ("arc", "spline") or share is not None:
-            self.blend_move_requested.emit(tuple(joints), speed, path, blend,
-                                           self._via(seq, seq["index"]), share)
-        else:
-            self.move_requested.emit(tuple(joints), speed, path)
-        self._prepare_next_spline(seq, seq["index"])
-
-    def _prepare_next_spline(self, seq, sent):
-        """After move `sent` went out, define the next free curve while the arm runs, so
-        it is ready when its move is sent. One curve ahead at most: the controller keeps
-        three curves, and one may still be running while the next waits behind it."""
-        paths = seq.get("paths") or ()
-        following = next((i for i in range(sent + 1, len(paths)) if paths[i] == "spline"), None)
-        if following is not None and following > seq.get("prepared", -1):
-            seq["prepared"] = following
-            self.spline_prepare_requested.emit(self._via(seq, following))
-
-    @staticmethod
-    def _via(seq, index):
-        via = seq.get("vias", [None] * (index + 1))[index]
-        if via is None:
-            return None
-        if (seq.get("paths") or [None] * (index + 1))[index] == "spline":
-            return [tuple(point) for point in via]
-        return tuple(via)
-
-    @staticmethod
-    def _share(seq, index):
-        shares = seq.get("shares")
-        return shares[index] if shares else None
-
-    @staticmethod
-    def _blends_after(seq, index):
-        blends = seq.get("blends")
-        return bool(blends and blends[index] and index + 1 < len(seq["joints"]))
-
-    @classmethod
-    def _queues_after(cls, seq, index):
-        """Move index + 1 is sent while move `index` runs (blended or sent ahead)."""
-        aheads = seq.get("aheads")
-        return cls._blends_after(seq, index) or bool(aheads and aheads[index] and index + 1 < len(seq["joints"]))
-
-    def _continue_chain(self):
-        """Continuous motion: send the next move while the current one runs."""
-        seq = self.sequence
-        if seq is None or seq["phase"] not in ("moving", "settling") or self.move_pending:
-            return
-        sent = seq["sent"]
-        # The RC7 holds one move behind the running one. The next is handed to the worker
-        # already, which resends it while the controller is busy, so it goes out the
-        # moment there is room, without waiting for a poll.
-        if sent - seq["index"] >= CONTINUOUS_LOOKAHEAD or not self._queues_after(seq, sent):
-            return
-        following = sent + 1
-        seq["sent"] = following
-        seq["queue"] = "sending"
-        self.move_pending = True; self._update_controls()
-        self.queue_move_requested.emit(tuple(seq["joints"][following]), tuple(seq["joints"][sent]),
-                                       seq.get("speed", self.speed.value()), seq["paths"][following],
-                                       self._blends_after(seq, following), self._via(seq, following),
-                                       self._share(seq, following))
-        self._prepare_next_spline(seq, following)
-
-    def _track_chain(self, joints):
-        """Follow the robot through queued moves: it has started the next move once it
-        is no farther from that move's target than the previous target is."""
-        seq = self.sequence
-        while seq["index"] < seq["sent"]:
-            here, following = (np.asarray(seq["joints"][i][:6], float) for i in (seq["index"], seq["index"] + 1))
-            if np.linalg.norm(np.asarray(joints[:6], float) - following) > np.linalg.norm(following - here) + 0.05:
-                break
-            seq["index"] += 1
-            if seq.get("on_move"):
-                seq["on_move"](seq["index"])
-            self._show_joint_target(seq["joints"][seq["index"]])
-            self._update_sequence_status()
-
-    @Slot(bool)
-    def move_result(self, accepted):
-        seq = self.sequence
-        if seq is None:
-            return
-        if seq.get("queue") == "sending":
-            seq["queue"] = None
-            if not accepted:
-                # The running move still ends on its own target.
-                self.stop_sequence(f"continuous move to {seq['names'][seq['sent']]} was rejected")
-            return
-        if seq["phase"] != "sent":
-            return
-        if accepted:
-            seq["phase"] = "moving"
-        else:
-            self.stop_sequence(f"move to {self._step_name(seq)} was rejected")
-
-    def _sequence_feedback(self, joints):
-        """Advance once the robot has settled on the point after MotionComp."""
-        seq = self.sequence
-        if seq.get("trust_comp"):
-            self._advance_sequence()  # MotionComp is the controller's completion signal.
-            return
-        target = seq["joints"][seq["index"]]
-        error = max(abs(a - b) for a, b in zip(joints[:6], target))
-        last, seq["last_joints"] = seq.get("last_joints"), tuple(joints[:6])
-        still = last is not None and max(abs(a - b) for a, b in zip(joints[:6], last)) < SEQUENCE_STILL_DEG
-        if error <= SEQUENCE_REACHED_DEG and still:
-            self._advance_sequence()
-            return
-        if seq["phase"] == "moving":
-            seq["phase"] = "settling"
-            seq["settle_deadline"] = time.monotonic() + SEQUENCE_SETTLE_S
-        elif time.monotonic() >= seq["settle_deadline"]:
-            state = "still moving" if not still else f"off by {error:.2f}°"
-            self.stop_sequence(f"{self._step_name(seq)} was not reached ({state})")
-
-    def _advance_sequence(self):
-        seq = self.sequence
-        seq["index"] += 1
-        if seq["index"] >= len(seq["joints"]):
-            if not seq["repeat"]:
-                self.stop_sequence("complete", warning=False)
-                return
-            if not seq["moved"]:
-                # Every point equals the current pose: cycling would never move.
-                self.stop_sequence("stopped: all points are at the current position")
-                return
-            seq["index"] = 0
-            seq["cycle"] += 1
-            seq["moved"] = False
-        self._send_sequence_move()
-
-    def stop_sequence(self, reason, warning=True):
-        seq, self.sequence = self.sequence, None
-        if seq is not None:
-            if seq.get("fast_poll"):
-                self.rate_requested.emit(self.rate.value())
-            if seq.get("prechecked"):
-                self.prechecked_requested.emit(None)
-            if seq.get("restore_acceleration"):
-                self._acceleration_changed(self.acceleration.value())
-            text = f"{seq['kind']} {reason}"
-            seq.get("status", self.sequence_status).setText(text)
-            self.message(text, logging.WARNING if warning else logging.INFO)
-            if hasattr(self, "plotter"):
-                self.plotter.run_ended(seq["kind"], text, warning and reason != "stopped by user")
-        self._update_controls()
-
-    def _update_sequence_status(self):
-        seq = self.sequence
-        cycle = f", cycle {seq['cycle']}" if seq["repeat"] else ""
-        seq.get("status", self.sequence_status).setText(
-            f"{seq['kind']}: moving to {seq['names'][seq['index']]} "
-            f"({seq['index'] + 1}/{len(seq['names'])}{cycle})")
 
     def _collision_guard_changed(self, enabled):
         LOG.info("Self-collision guard %s", "on" if enabled else "off")
@@ -1023,15 +566,46 @@ class UltraWindow(QMainWindow):
         self.collision_guard_requested.emit(enabled)
         self._update_controls()
 
+    def collision_checker(self):
+        """The self-collision checker, built on first use (setup takes about 0.4 s); None, with
+        the reason in _collision_setup_error, when its geometry is unavailable."""
+        if self._collision_checker is None and not self._collision_setup_error:
+            from ..robot.collision import SelfCollisionChecker
+            try:
+                self._collision_checker = SelfCollisionChecker(self.robot_view.model)
+            except Exception as exc:
+                self._collision_setup_error = str(exc)
+            else:
+                self.worker.collision_checker = self._collision_checker
+        return self._collision_checker
+
+    def _schedule_collision_preview(self):
+        """Target changes (slider drags) refresh the collision preview at most every 50 ms."""
+        if not self._collision_timer.isActive():
+            self._collision_timer.start()
+
+    def _flush_collision_preview(self):
+        """Bring the preview up to date before anything that depends on it (sending a move)."""
+        if self._collision_timer.isActive():
+            self._refresh_collision_preview()
+            self._update_controls()
+
+    def _collision_preview_due(self):
+        if self.closing:
+            return
+        self._refresh_collision_preview()
+        self._update_controls()
+
     def _refresh_collision_preview(self):
+        self._collision_timer.stop()
         self._collision_pairs = ()
         self._collision_check_error = ""
         if self.self_collision_guard.isChecked():
             try:
-                if self._collision_checker is None:
+                checker = self.collision_checker()
+                if checker is None:
                     raise ValueError(self._collision_setup_error or "Collision geometry unavailable")
-                self._collision_pairs = self._collision_checker.collisions(
-                    [spin.value() for spin in self.joint_spins])
+                self._collision_pairs = checker.collisions([spin.value() for spin in self.joint_spins])
             except Exception as exc:
                 self._collision_check_error = str(exc)
             if self._collision_check_error:
@@ -1114,8 +688,27 @@ class UltraWindow(QMainWindow):
         self.queue_move_requested.connect(self.worker.queue_move)
         self.halt_requested.connect(self.worker.cancel_pending_move, Qt.DirectConnection)
         self.shutdown_requested.connect(self.worker.cancel_pending_move, Qt.DirectConnection)
-        self.connect_requested.connect(self.worker.connect_robot); self.disconnect_requested.connect(self.worker.disconnect_robot); self.rate_requested.connect(self.worker.set_poll_hz); self.robs_slave_requested.connect(self.worker.set_robs_slave); self.motor_requested.connect(self.worker.set_motors); self.move_requested.connect(self.worker.move); self.halt_requested.connect(self.worker.halt); self.shutdown_requested.connect(self.worker.shutdown)
-        self.worker.status.connect(self.set_status);self.worker.state.connect(self.show_state);self.worker.stale.connect(self.clear_state);self.worker.message.connect(self.message);self.worker.request_finished.connect(self.move_done);self.worker.move_result.connect(self.move_result);self.worker.robs_slave_finished.connect(self.slave_done);self.worker.motor_finished.connect(self.motor_done);self.thread.finished.connect(self.worker.deleteLater);self.thread.start()
+        worker = self.worker
+        self.connect_requested.connect(worker.connect_robot)
+        self.disconnect_requested.connect(worker.disconnect_robot)
+        self.rate_requested.connect(worker.set_poll_hz)
+        self.robs_slave_requested.connect(worker.set_robs_slave)
+        self.motor_requested.connect(worker.set_motors)
+        self.move_requested.connect(worker.move)
+        self.halt_requested.connect(worker.halt)
+        self.shutdown_requested.connect(worker.shutdown)
+        worker.status.connect(self.set_status)
+        worker.state.connect(self.show_state)
+        worker.stale.connect(self.clear_state)
+        worker.message.connect(self.message)
+        worker.request_finished.connect(self.move_done)
+        worker.move_result.connect(self.move_result)
+        worker.robs_slave_finished.connect(self.slave_done)
+        worker.motor_finished.connect(self.motor_done)
+        # No finished -> worker.deleteLater: it destroys the Python-wrapped worker on the worker
+        # thread, which can deadlock against the GUI thread (Qt's signal lock vs the GIL). The
+        # window keeps the worker; it is freed on the GUI thread with the window.
+        self.thread.start()
 
     def _show_actual_rows(self):
         """The live robot's joints and Cartesian point in the rows (actual box, slider mark)."""
@@ -1126,8 +719,8 @@ class UltraWindow(QMainWindow):
         for index, row in enumerate(self.xyz_rows):
             row.set_actual(None if point is None else point[index])
         if hasattr(self, "plotter"):
-            tip = None if joints is None else self.robot_view.model.tcp_pose(
-                self.robot_view.current, self.robot_view.tool_offset)[2, 3] * 1000.0
+            tip = None if joints is None else self.robot_view.current_pose(
+                self.robot_view.tool_offset)[2, 3] * 1000.0
             self.plotter.z_row.set_actual(tip)
 
     def _sync_slider(self, slider, value):
@@ -1143,10 +736,18 @@ class UltraWindow(QMainWindow):
             self.editing_xyz = False
 
     def target_changed(self, joint=None):
-        """A joint target changed (`joint`: 0-based index of the edited joint, None for all).
-        With a restriction, J1–J3 edits turn the wrist to keep it; other edits turn it off."""
+        """A joint target changed (`joint`: 0-based index of the edited joint, None when the
+        targets were copied from the robot or a pose).
+        With a restriction, J1–J3 edits turn the wrist to keep it; other edits turn it off.
+        Copied targets keep the restriction when their pose already satisfies it."""
         axis = self.selected_down_axis()
-        if axis is not None and joint is not None and joint < 3:
+        if axis is not None and joint is None:
+            error = tool_axis_error(self.robot_view.model, [s.value() for s in self.joint_spins], axis)
+            if error > RESTRICTION_TOLERANCE_DEG:
+                self.message(f"{self.axis_down.currentText()} does not hold for the copied pose "
+                             f"({error:.1f}° off); orientation set to Free")
+                axis = None
+        elif axis is not None and joint < 3:
             wrist, error = keep_axis_down(self.robot_view.model, [s.value() for s in self.joint_spins], axis,
                                           [config.JOINT_LIMITS[f"J{i}"] for i in (4, 5, 6)])
             if error <= RESTRICTION_TOLERANCE_DEG:
@@ -1165,7 +766,7 @@ class UltraWindow(QMainWindow):
                 self.axis_down.setCurrentIndex(0)
         self.robot_view.set_target([s.value() for s in self.joint_spins])
         self._sync_xyz_from_target()
-        self._refresh_collision_preview()
+        self._schedule_collision_preview()
         self._update_controls()
         self._live_sync()
 
@@ -1183,8 +784,9 @@ class UltraWindow(QMainWindow):
             with QSignalBlocker(spin):spin.setValue(value)
             self._sync_slider(slider, spin.value())
         # Frequent while dragging sliders: shown in the status bar, kept out of the log file.
-        if not solution.converged:self.message(f"Closest IK target: {solution.position_error*1000:.1f} mm residual", logging.DEBUG)
-        self._refresh_collision_preview()
+        if not solution.converged:
+            self.message(f"Closest IK target: {solution.position_error*1000:.1f} mm residual", logging.DEBUG)
+        self._schedule_collision_preview()
         self._update_controls()
         self._live_sync()
     def toggle_connection(self):
@@ -1199,6 +801,7 @@ class UltraWindow(QMainWindow):
     def request_motor(self,on):
         self.motor_pending=True;self._update_controls();self.motor_requested.emit(on)
     def move_or_stop(self):
+        self._flush_collision_preview()
         plotter = getattr(self, "plotter", None)
         if plotter is not None and self.tabs.currentWidget() is plotter:
             moving = bool(self.snapshot and self.snapshot.motion and self.snapshot.motion.moving)
@@ -1223,50 +826,6 @@ class UltraWindow(QMainWindow):
             self._start_preview()
         else:
             self.execute_target()
-
-    def _start_preview(self, legs=None, start=None, speed=None, what="the move"):
-        """Simulate: the target robot plays moves along the real arm's path (joint moves in
-        joint space, linear moves straight; ui/motion_preview.py). Nothing is sent.
-        Default: from the robot's pose (live, or the last known one) to the target, with the
-        Interpolation and Speed of the Motion box. `legs`: [(joints, "joint" | "linear")]."""
-        names = [f"joint{i}" for i in range(1, 7)]
-        if start is None:
-            start = [self.robot_view.current[n] for n in names]
-        if legs is None:
-            legs = [([s.value() for s in self.joint_spins], self.path_type.currentData())]
-        speed = self.speed.value() if speed is None else speed
-        try:
-            planned = motion_preview.plan(self.robot_view.model, start, legs,
-                                          PREVIEW_JOINT_SPEED_DEG_S * speed / 100.0, speed_mm_s(speed))
-        except Exception as exc:  # A preview only: never stop the UI for it.
-            LOG.warning("Preview of %s failed: %s", what, exc)
-            return
-        self._preview_move = {"planned": planned, "t0": time.monotonic(),
-                              "duration": motion_preview.total_s(planned)}
-        self._preview_timer.start()
-        self.message(f"Simulating {what}: about {self._preview_move['duration']:.1f} s")
-        self._update_controls()
-
-    def _preview_step(self):
-        move = self._preview_move
-        if move is None:
-            return
-        elapsed = (time.monotonic() - move["t0"]) * getattr(self, "preview_rate", 1.0)
-        self.robot_view.set_target(motion_preview.pose_at(move["planned"], elapsed))
-        if elapsed >= move["duration"]:
-            self._stop_preview()
-
-    def _stop_preview(self):
-        self._preview_timer.stop()
-        self._preview_move = None
-        self.robot_view.set_target([s.value() for s in self.joint_spins])
-        self._update_controls()
-
-    def cycle_or_stop(self):
-        if self.sequence is not None and self.sequence["repeat"]:
-            self.stop()
-        else:
-            self.start_sequence(repeat=True)
 
     def jog_step(self, row, step):
         """A jog step button (+10, +1, −1, −10 mm or °) on a joint or X/Y/Z row.
@@ -1320,21 +879,23 @@ class UltraWindow(QMainWindow):
         return True
 
     def _send_target(self, what):
+        self._flush_collision_preview()
         if self.self_collision_guard.isChecked() and (self._collision_pairs or self._collision_check_error):
             self.message(f"{what} not sent: {self.collision_status.text()}")
             return
-        joints = tuple(s.value() for s in self.joint_spins)
+        self._request_move(tuple(s.value() for s in self.joint_spins), what)
+
+    def _request_move(self, joints, what):
+        """Send a joint move to the robot with the Motion box's Interpolation and Speed."""
         LOG.info("%s: target %s, %s, speed %g%%", what, [round(j, 2) for j in joints],
                  self.path_type.currentData(), self.speed.value())
-        self.move_pending = True; self._update_controls()
+        self.move_pending = True
+        self._update_controls()
         self.move_requested.emit(joints, self.speed.value(), self.path_type.currentData())
 
     def execute_target(self):
         if self.execute.isEnabled():
-            joints=tuple(s.value() for s in self.joint_spins)
-            LOG.info("Move requested: target %s, %s, speed %g%%", [round(j, 2) for j in joints],
-                     self.path_type.currentData(), self.speed.value())
-            self.move_pending=True;self._update_controls();self.move_requested.emit(joints,self.speed.value(),self.path_type.currentData())
+            self._request_move(tuple(s.value() for s in self.joint_spins), "Move requested")
     def stop(self):
         self.stop_sequence("stopped by user")
         LOG.info("Stop requested by user")
@@ -1366,20 +927,7 @@ class UltraWindow(QMainWindow):
         self._live_sync()
         self.readiness.setToolTip(self.readiness.text())
         self.readiness.setVisible(not (m and (m.can_execute or m.moving)))
-        seq=self.sequence
-        if seq is not None and seq["phase"] in ("moving", "settling") and m:
-            if seq["index"] < seq.get("sent", seq["index"]):
-                self._track_chain(state.joints)
-            if not m.moving and not self.move_pending:
-                if seq["index"] < seq.get("sent", seq["index"]):
-                    # Stopped with moves sent: every sent move has finished.
-                    while seq["index"] < seq["sent"]:
-                        seq["index"] += 1
-                        if seq.get("on_move"):
-                            seq["on_move"](seq["index"])
-                self._sequence_feedback(state.joints)
-            else:
-                self._continue_chain()
+        self._run_feedback(state, m)
     @Slot(str)
     def clear_state(self, reason="controller feedback lost"):
         self.stop_sequence(f"stopped: {reason}")
@@ -1437,110 +985,6 @@ class UltraWindow(QMainWindow):
             self.message("Jog: target changes are sent to the robot straight away")
         self._update_controls()
 
-    # ----- Execute: connect, RobSlave, motors -----
-    ROBOT_STEP_S = 10.0  # Each step (connect, RobSlave, motors) must be confirmed within this.
-
-    def enable_robot(self):
-        """Execute pressed (also when yellow): connect if needed, start RobSlave, turn the
-        motors on, each confirmed by controller feedback (_advance_robot_step)."""
-        self._robot_step = ("on", None, time.monotonic())
-        LOG.info("Execute: enabling the robot")
-        if self.state in ("Disconnected", "Error"):
-            self.connect_robot()
-        self._advance_robot_step()
-
-    def disable_robot(self):
-        """Simulate pressed: motors off, then RobSlave stop (the controller's order). The
-        connection stays, for the actual pose."""
-        if self.state != "Connected" or not self.have_state:
-            self._robot_step = None
-            self._update_controls()
-            return
-        self._robot_step = ("off", None, time.monotonic())
-        LOG.info("Simulate: turning the motors off and stopping RobSlave")
-        self._advance_robot_step()
-
-    def _robot_problems(self):
-        """Why the robot cannot take commands in Execute, short texts ([] when ready)."""
-        if self.state != "Connected":
-            return [self.tr("connecting…") if self.state == "Connecting" else self.tr("not connected")]
-        m = self.snapshot.motion if self.have_state and self.snapshot else None
-        if m is None:
-            return [self.tr("no feedback")]
-        problems = []
-        if m.robs_slave_running is None or m.motors_on is None:
-            problems.append(self.tr("state unknown"))
-        if m.safety_ok is False:
-            problems.append(self.tr("Safety blocked"))
-        if m.robs_slave_running is False:
-            problems.append(self.tr("RobSlave stopped"))
-        if m.motors_on is False:
-            problems.append(self.tr("Motors off"))
-        return problems
-
-    def _advance_robot_step(self):
-        """Next step of an Execute / Simulate switch, from the latest feedback."""
-        step = self._robot_step
-        if step is None:
-            return
-        direction, requested, started = step
-        if self.start_pending or self.motor_pending:
-            return  # Wait for the request to finish.
-        m = self.snapshot.motion if self.state == "Connected" and self.have_state and self.snapshot else None
-        if time.monotonic() - started > self.ROBOT_STEP_S * 3:
-            self._robot_step = None
-            self.message(f"{'Execute' if direction == 'on' else 'Simulate'}: the robot did not confirm "
-                         f"({requested or 'connection'}); check the controller and the pendant", logging.WARNING)
-            self._update_controls()
-            return
-        if m is None:  # Not connected (yet), or no feedback.
-            if direction == "off":
-                self._robot_step = None
-            elif self.state in ("Disconnected", "Error") and requested == "connect":
-                self._robot_step = None
-                self.message("Execute: could not connect to the controller", logging.WARNING)
-            else:
-                self._robot_step = ("on", "connect", started)
-            self._update_controls()
-            return
-        if direction == "on":
-            if m.safety_ok is False:
-                self._robot_step = None
-                self.message("Execute: safety inputs block the robot (Auto Enable or protective stop); clear "
-                             "them on the robot, then press Execute again", logging.WARNING)
-            elif m.robs_slave_running is None or m.motors_on is None:
-                self._robot_step = None  # Unknown, not off: starting again would not help.
-                self.message("Execute: RobSlave and motor state cannot be read (" + m.reason + ")",
-                             logging.WARNING)
-            elif not m.robs_slave_running:
-                self._request_step("RobSlave", lambda: self.request_slave(True))
-            elif not m.motors_on:
-                self._request_step("motors", lambda: self.request_motor(True))
-            else:
-                self._robot_step = None
-                self.message("Execute: robot ready (RobSlave running, motors on)")
-        else:
-            if m.moving:
-                return
-            if m.motors_on:
-                self._request_step("motors off", lambda: self.request_motor(False))
-            elif m.robs_slave_running:
-                self._request_step("RobSlave stop", lambda: self.request_slave(False))
-            else:
-                self._robot_step = None
-                self.message("Simulate: motors off and RobSlave stopped")
-        self._update_controls()
-
-    def _request_step(self, name, request):
-        """Send a step once; again only if feedback has not confirmed it after ROBOT_STEP_S."""
-        direction, requested, started = self._robot_step
-        since = getattr(self, "_step_sent_at", 0.0)
-        if requested == name and time.monotonic() - since < self.ROBOT_STEP_S:
-            return
-        self._robot_step = (direction, name, started)
-        self._step_sent_at = time.monotonic()
-        request()
-
     def _live_sync(self):
         """Live mode: send the target when it changed and the robot is ready and still."""
         if not self.live_mode.isChecked():
@@ -1552,13 +996,11 @@ class UltraWindow(QMainWindow):
         joints = tuple(round(s.value(), 2) for s in self.joint_spins)
         if joints == self._live_sent:
             return
+        self._flush_collision_preview()
         if self.self_collision_guard.isChecked() and (self._collision_pairs or self._collision_check_error):
             return  # The status bar shows why; the target can be changed again.
         self._live_sent = joints
-        LOG.info("Live move: target %s, %s, speed %g%%", list(joints), self.path_type.currentData(),
-                 self.speed.value())
-        self.move_pending = True; self._update_controls()
-        self.move_requested.emit(joints, self.speed.value(), self.path_type.currentData())
+        self._request_move(joints, "Live move")
 
     def live_tool_z(self, z_mm):
         """Live mode (plotter paper Z): move the tool head to height `z_mm`, keeping its X/Y
@@ -1596,9 +1038,6 @@ class UltraWindow(QMainWindow):
         self.connection_button.setEnabled(idle or connected)
         self.ip.setEnabled(idle);self.port.setEnabled(idle)
         feedback = self.snapshot.motion if connected and self.have_state and self.snapshot else None
-        motors = feedback.motors_on if feedback else None
-        slave = feedback.robs_slave_running if feedback else None
-        safety = feedback.safety_ok if feedback else None
         moving = bool(feedback and feedback.moving)
         running = self.sequence is not None
         self.self_collision_guard.setEnabled(not busy and not moving and not running)
@@ -1648,27 +1087,15 @@ class UltraWindow(QMainWindow):
                                "Move the robot to the target (turns motors ON if needed)" if enabled else
                                "Jog mode: target changes move the robot straight away" if live else
                                "Requires fresh feedback and ready controller state")
-        has_points = self.points_table.rowCount() > 0
-        selected = self._selected_point_row() is not None
-        can_start = self._can_run and not running and not moving and has_points
-        self.go_point.setEnabled(can_start and selected)
-        self.run_points.setEnabled(can_start)
-        cycling = connected and running and self.sequence["repeat"]
-        self.cycle_points.setText(self.tr("Stop") if cycling else self.tr("Repeat"))
-        self.cycle_points.setToolTip("Stop the cycle" if cycling else "Repeat all points in order until Stop.")
-        self.cycle_points.setEnabled(cycling or can_start)
-        for button in (self.update_point, self.preview_point, self.delete_point,
-                       self.point_up, self.point_down):
-            button.setEnabled(selected and not running)
-        self.add_point.setEnabled(not running)
+        self.points_tab.update_buttons(self._can_run, running, moving, connected, self.sequence)
         plotting_now = hasattr(self, "plotter") and self.plotter.plotting
         for button in getattr(self, "pose_buttons", ()):
             button.setEnabled(bool(button.property("defined")) and not (running or plotting_now or busy or
                                                                        (executing and moving)))
-        for button in getattr(self, "_pose_actual_buttons", ()):
+        for button in self._pose_actual_buttons:
             button.setEnabled(self.have_state)
         if hasattr(self, "plotter"):
-            self.plotter._update_buttons()
+            self.plotter.refresh_buttons()  # Not _update_buttons: that calls back into this method.
         if hasattr(self, "test_tab"):
             self.test_tab._update_buttons()
         if hasattr(self, "pose_buttons"):
@@ -1694,35 +1121,6 @@ class UltraWindow(QMainWindow):
             if button.property("move_style") != key:
                 button.setProperty("move_style", key)
                 button.setStyleSheet("" if stop else move_button_style(kind, **options))
-
-    def _show_execute_state(self, moving):
-        """Execute: green when the robot can take commands; yellow with the reason when it
-        cannot (or while switching on). Pressing a yellow Execute tries again."""
-        button = self.execute_mode
-        problems = self._robot_problems() if button.isChecked() else []
-        step = self._robot_step
-        if step is not None and step[0] == "on":
-            text = self.tr("Execute · {step}…").format(step={
-                None: self.tr("starting"), "connect": self.tr("connecting"), "RobSlave": self.tr("starting RobSlave"),
-                "motors": self.tr("motors on")}.get(step[1], step[1]))
-        elif problems:
-            text = self.tr("Execute · {problems}").format(problems=", ".join(problems))
-        else:
-            text = self.tr("Execute")
-        yellow = button.isChecked() and (bool(problems) or step is not None)
-        if (text, yellow) != getattr(self, "_execute_look", None):
-            self._execute_look = (text, yellow)
-            button.setText(text)
-            button.setStyleSheet(EXECUTE_STYLE + (EXECUTE_WARNING_STYLE if yellow else ""))
-        tip = ("Commands are sent to the robot: Move, Run, Plot and the Test tab. Pressing Execute connects, "
-               "starts RobSlave and turns the motors on.")
-        if problems:
-            tip += "\nNow: " +", ".join(problems) + ". Press to try again (connect, RobSlave, motors)." + (
-                " Safety blocked: clear Auto Enable or the protective stop on the robot first."
-                if self.tr("Safety blocked") in problems else "")
-        if step is not None and step[0] == "off":
-            tip += "\nSimulate: turning the motors off and stopping RobSlave…"
-        button.setToolTip(tip)
 
     def closeEvent(self,event):
         self.plotter.stop_simulation()

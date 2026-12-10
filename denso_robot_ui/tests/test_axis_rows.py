@@ -170,6 +170,15 @@ class AnglesTabTests(unittest.TestCase):
         window.joint_spins[4].setValue(30)  # J5 sets the orientation itself.
         self.assertEqual(window.axis_down.currentText(), "Free")
 
+    def test_copied_targets_keep_the_restriction_only_if_they_satisfy_it(self):
+        window = self.window
+        with QSignalBlocker(window.axis_down):
+            window.axis_down.setCurrentIndex(1)  # Tool Z down (the saved TOOL_DOWN_AXIS, say).
+        window._copy_joint_targets([10, 30, 90, 0, 60, 0])  # As copying from the robot: flange Z axis down.
+        self.assertEqual(window.axis_down.currentText(), "Tool Z down")
+        window._copy_joint_targets([10, 30, 90, 0, 30, 0])  # The tool is tilted: the restriction cannot hold.
+        self.assertEqual(window.axis_down.currentText(), "Free")
+
     def test_tabs_scroll_on_their_own_and_never_sideways(self):
         window = self.window
         for index in range(window.tabs.count()):

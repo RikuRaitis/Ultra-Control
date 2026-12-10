@@ -119,10 +119,6 @@ class SelfCollisionChecker:
     def _joint_dict(self, joints):
         return dict(zip((f"joint{i}" for i in range(1, 7)), joints))
 
-    def _solve_pose(self, seed, position, rotation, iterations=25):
-        """Full-pose damped least-squares IK (degrees) for the J6 flange."""
-        return self.model.solve_flange_pose(seed, position, rotation, iterations)
-
     def linear_path(self, start, end, cancelled=lambda: False):
         """Joint samples for a straight J6-flange line with interpolated orientation.
 
@@ -146,7 +142,7 @@ class SelfCollisionChecker:
                 raise MotionRejected("Move cancelled during self-collision check")
             fraction = index / steps
             position = first[:3, 3] + (last[:3, 3] - first[:3, 3]) * fraction
-            solved, position_error, rotation_error = self._solve_pose(
+            solved, position_error, rotation_error = self.model.solve_flange_pose(
                 q, position, slerp([fraction]).as_matrix()[0])
             where = f"linear path at {fraction:.0%}"
             if position_error > 0.0005 or rotation_error > 0.5:

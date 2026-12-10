@@ -75,6 +75,7 @@ def install(app=None):
         _GUARD = WheelGuard(app)
         app.installEventFilter(_GUARD)
         for widget in app.allWidgets():  # Already polished before the guard was installed.
-            if isinstance(widget, FIELDS) and not isinstance(widget, QScrollBar) and                     widget.focusPolicy() & Qt.WheelFocus == Qt.WheelFocus:
+            is_field = isinstance(widget, FIELDS) and not isinstance(widget, QScrollBar)
+            if is_field and widget.focusPolicy() & Qt.WheelFocus == Qt.WheelFocus:
                 widget.setFocusPolicy(Qt.StrongFocus)
     return _GUARD

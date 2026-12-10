@@ -1,8 +1,9 @@
 """All motion tests use a fake wire or mock robot. No hardware is contacted."""
 from ctypes import c_float, c_short
 import struct
+import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from denso_robot_ui.robot.denso_client import DensoRobotClient
 from denso_robot_ui.robot.motion import MotionRejected, MotionUncertain
@@ -44,6 +45,84 @@ class MotionTests(unittest.TestCase):
             self.values["@SERVO_ON"] = param.value
         elif command != "MotionSkip":
             self.fail(f"Unexpected write: {command}")
+
+    def reads_of(self, name):
+        return [c.args[0] for c in self.wire.variable_getvalue.call_args_list].count(name)
+
+    def test_poll_reads_slow_prerequisites_at_a_lower_rate(self):
+        now = [100.0]
+        with patch("denso_robot_ui.robot.denso_client.time.monotonic", lambda: now[0]):
+            first = self.client.poll_motion_status()
+            for _ in range(4):
+                now[0] += 0.02  # 50 Hz
+                status = self.client.poll_motion_status()
+            self.assertEqual(self.reads_of("@MODE"), 1)
+            self.assertEqual(self.reads_of("@PROTECTIVE_STOP"), 1)
+            self.assertEqual(self.reads_of("@STATUS"), 1)
+            self.assertEqual(self.reads_of("@SERVO_ON"), 5)  # Motors are read on every poll.
+            self.assertEqual(status, first)  # The snapshot keeps every field.
+            # A change shows up once the slow values are due; a command reads them fresh.
+            self.values["@PROTECTIVE_STOP"] = 0
+            self.assertTrue(self.client.poll_motion_status().safety_ok)
+            self.assertFalse(self.client.motion_status().safety_ok)
+            now[0] += self.client.SLOW_READ_S
+            self.assertFalse(self.client.poll_motion_status().safety_ok)
+
+    def test_poll_still_detects_a_lost_prerequisite_during_motion(self):
+        self.client.move_joints(self.targets, 1.)
+        now = [time.monotonic() + 1.0]
+        with patch("denso_robot_ui.robot.denso_client.time.monotonic", lambda: now[0]):
+            self.wire.robot_execute.side_effect = lambda robot, command, param=None: 0                 if command == "MotionComp" else self.execute(robot, command, param)
+            self.client.poll_motion_status()
+            self.values["@AUTO_ENABLE"] = 0
+            now[0] += self.client.SLOW_READ_S
+            with self.assertRaises(MotionUncertain):
+                self.client.poll_motion_status()
+
+    def test_handles_are_fetched_once_and_released_on_disconnect(self):
+        for _ in range(3):
+            self.client.motion_status()
+        self.assertEqual([c.args[1] for c in self.wire.controller_getvariable.call_args_list].count("@MODE"), 1)
+        self.assertEqual([c.args[1] for c in self.wire.robot_getvariable.call_args_list].count("@SERVO_ON"), 1)
+        released = self.wire.variable_release.call_count
+        self.client.disconnect()
+        self.assertGreater(self.wire.variable_release.call_count, released)
+        self.assertEqual(self.client._variables, {})
+
+    def test_disconnect_after_timeout_closes_without_releasing_handles(self):
+        self.client.motion_status()
+        self.wire.timed_out = True
+        self.wire.reset_mock()
+        self.client.disconnect()
+        self.wire.variable_release.assert_not_called()
+        self.wire.robot_release.assert_not_called()
+        self.wire.service_stop.assert_not_called()
+        self.wire.close.assert_called_once()
+        self.assertFalse(self.client.is_connected())
+
+    def test_disconnect_after_timeout_during_motion_reports_unsent_stop(self):
+        self.client.move_joints(self.targets, 1.)
+        self.wire.timed_out = True
+        self.wire.reset_mock()
+        with self.assertRaisesRegex(RuntimeError, "Stop NOT confirmed"):
+            self.client.disconnect()
+        self.wire.robot_execute.assert_not_called()  # No MotionSkip on a stream that timed out.
+        self.wire.close.assert_called_once()
+
+    def test_timed_out_request_marks_the_transport(self):
+        client = RC7Client.__new__(RC7Client)
+        client._serial, client._timeout, client._sock = 1, 0.1, Mock()
+        self.assertFalse(client.timed_out)
+        with patch("denso_robot_ui.robot.rc7_transport.BCAPClient._send_and_recv", side_effect=TimeoutError):
+            with self.assertRaises(TimeoutError):
+                client._send_and_recv(1, [])
+        self.assertTrue(client.timed_out)
+
+    def test_request_stop_blocks_further_sends_from_any_thread(self):
+        self.client.move_joints(self.targets, 1., path="linear", blend=True)
+        self.client.request_stop()
+        with self.assertRaises(MotionRejected):
+            self.client.queue_move(self.targets, self.targets, 1., path="linear")
 
     def test_stop_robs_slave_requires_motors_off_and_confirms_reset(self):
         with self.assertRaises(MotionRejected):

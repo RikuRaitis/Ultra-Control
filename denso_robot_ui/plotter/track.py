@@ -5,7 +5,6 @@ from dataclasses import dataclass, asdict
 import math
 
 import numpy as np
-from scipy.spatial.transform import Rotation
 
 DRAW_STEP_MM = 2.0     # Waypoint spacing along drawn lines.
 TRAVEL_STEP_MM = 10.0  # Waypoint spacing for pen-up moves.
@@ -44,6 +43,8 @@ class Placement:
     scale: float = 1.0
 
     def rotation(self):
+        from scipy.spatial.transform import Rotation  # Imported here: scipy is slow to load.
+
         return Rotation.from_euler("xyz", [self.rx, self.ry, self.rz], degrees=True).as_matrix()
 
     def normal(self):
@@ -117,13 +118,18 @@ def _direction(points, at_end, reach=0.05):
     return vector / length if length > 0 else vector
 
 
+def _angle_deg(cosine):
+    """Angle in degrees for a cosine (scalar or array); rounding noise beyond ±1 is clipped."""
+    return np.degrees(np.arccos(np.clip(cosine, -1.0, 1.0)))
+
+
 def stretches(path, corner_deg):
     """Groups of consecutive pieces between the path's sharp corners: where one piece ends
     and the next starts with a turn of more than `corner_deg` (exact, from the segments)."""
     groups = [[path[0]]]
     for previous, piece in zip(path, path[1:]):
         incoming, outgoing = _direction(previous[1], True), _direction(piece[1], False)
-        turn = math.degrees(math.acos(float(np.clip(incoming @ outgoing, -1.0, 1.0))))
+        turn = float(_angle_deg(incoming @ outgoing))
         if turn > corner_deg:
             groups.append([piece])
         else:
@@ -261,14 +267,16 @@ def curve_points(pieces, max_step=None, turn_deg=None, min_step=None, tolerance=
     dense = np.vstack(dense)
     steps = np.diff(dense, axis=0)
     lengths = np.linalg.norm(steps, axis=1)
-    keep, travelled, turned, previous = [0], 0.0, 0.0, None
+    # Turn at each step: the angle to the previous step of non-zero length (0 for the first
+    # and for zero-length steps).
+    moving = np.flatnonzero(lengths > 1e-12)
+    directions = steps[moving] / lengths[moving][:, None]
+    turn = np.zeros(len(lengths))
+    turn[moving[1:]] = _angle_deg((directions[:-1] * directions[1:]).sum(1))
+    keep, travelled, turned = [0], 0.0, 0.0
     for i in range(1, len(dense)):
         travelled += lengths[i - 1]
-        if lengths[i - 1] > 1e-12:
-            direction = steps[i - 1] / lengths[i - 1]
-            if previous is not None:
-                turned += math.degrees(math.acos(float(np.clip(previous @ direction, -1.0, 1.0))))
-            previous = direction
+        turned += turn[i - 1]
         if (i in boundaries and travelled > 1e-9) or i == len(dense) - 1 or travelled >= max_step                 or (turned >= turn_deg and travelled >= min_step):
             keep.append(i)
             travelled = turned = 0.0
@@ -276,12 +284,12 @@ def curve_points(pieces, max_step=None, turn_deg=None, min_step=None, tolerance=
     keep = _spaced(_grade(keep, distance), dense, min_step)
     if tolerance <= 0 or len(keep) < 3:
         return dense[keep]
-    truth, ends = [dense[:1]], [0]  # ends[i]: index of dense[i] in truth.
-    for a, b, length in zip(dense[:-1], dense[1:], lengths):
-        count = max(1, math.ceil(length / _TRUTH_STEP_MM))
-        truth.append(a + (b - a) * (np.arange(1, count + 1) / count)[:, None])
-        ends.append(ends[-1] + count)
-    truth, ends = np.vstack(truth), np.asarray(ends)
+    # `truth`: the drawing sampled at most _TRUTH_STEP_MM apart; ends[i] is the index of dense[i] in it.
+    counts = np.maximum(1, np.ceil(lengths / _TRUTH_STEP_MM)).astype(int)
+    ends = np.concatenate([[0], np.cumsum(counts)])
+    segment = np.repeat(np.arange(len(counts)), counts)
+    fraction = (np.arange(1, ends[-1] + 1) - ends[segment]) / counts[segment]
+    truth = np.vstack([dense[:1], dense[:-1][segment] + steps[segment] * fraction[:, None]])
     while True:
         errors = _gap_errors(dense[keep], truth, ends[keep])
         if np.isinf(errors).any():
@@ -524,7 +532,7 @@ def corners(stroke, corner_deg, window=CORNER_WINDOW_MM):
         outgoing = at(min(distance[i] + window, distance[-1])) - stroke[i]
         lengths = np.linalg.norm(incoming) * np.linalg.norm(outgoing)
         if lengths > 1e-12:
-            turns[i] = math.degrees(math.acos(np.clip(float(incoming @ outgoing) / lengths, -1.0, 1.0)))
+            turns[i] = float(_angle_deg(float(incoming @ outgoing) / lengths))
     found = []
     for i in np.argsort(-turns):
         if turns[i] <= corner_deg:
@@ -587,7 +595,11 @@ def build_track(strokes3d, normal, start_lift_mm, travel_lift_mm,
 
     def arc(middle, end, line):
         start = points[-1]
-        center, radius, plane = _circle(start, middle, end)
+        circle = _circle(start, middle, end)
+        if circle is None:  # Collinear: no circle, so draw the straight line.
+            go(end, draw_step, True, line)
+            return
+        center, radius, plane = circle
         sweep = float(_arc_angles(end[None], center, plane, start)[0])
         count = max(2, math.ceil(radius * sweep / draw_step))
         count += count % 2  # Even, so the via point at mid sweep is a waypoint.
@@ -613,8 +625,7 @@ def build_track(strokes3d, normal, start_lift_mm, travel_lift_mm,
                 elif len(group) == 1 and kind == "arc":
                     steps = np.diff(piece, axis=0)
                     directions = steps / np.maximum(np.linalg.norm(steps, axis=1), 1e-12)[:, None]
-                    sweep = float(np.degrees(np.arccos(np.clip((directions[:-1] * directions[1:]).sum(1),
-                                                               -1.0, 1.0))).sum())
+                    sweep = float(_angle_deg((directions[:-1] * directions[1:]).sum(1)).sum())
                     parts = max(1, math.ceil(sweep / (MAX_ARC_SWEEP_DEG - 10)))
                     bounds = np.round(np.linspace(0, len(piece) - 1, parts + 1)).astype(int)
                     for a, b in zip(bounds, bounds[1:]):
@@ -702,25 +713,13 @@ def check_track_collisions(checker, track, solution, cancelled=lambda: False, pr
     return True
 
 
-def _align_axis(rotation, axis, direction):
-    """`rotation` turned the least amount so its column `axis` points along `direction`."""
-    current = rotation[:, axis] / np.linalg.norm(rotation[:, axis])
-    direction = np.asarray(direction, dtype=float) / np.linalg.norm(direction)
-    cross = np.cross(current, direction)
-    angle = math.atan2(np.linalg.norm(cross), float(current @ direction))
-    if np.linalg.norm(cross) < 1e-12:
-        return rotation
-    return Rotation.from_rotvec(cross / np.linalg.norm(cross) * angle).as_matrix() @ rotation
-
-
 def solve_track(model, track, seed_deg, tool_offset_m, pen_axis, pen_direction, joint_limits,
                 cancelled=lambda: False, progress=lambda percent: None, orientation=None, screen=False,
                 fail_fast=False, watch=None):
     """Joint targets for every waypoint, each seeded from the previous solution.
 
-    The tool keeps one orientation for the whole track: `orientation` (a flange rotation,
-    see pen_orientation) or, without it, the pen axis along `pen_direction` turned the
-    least from the `seed_deg` pose. The first waypoint is solved from `seed_deg` and every
+    The tool keeps one orientation for the whole track: `orientation`, a flange rotation
+    (see pen_orientation; required). The first waypoint is solved from `seed_deg` and every
     waypoint is then solved to that exact flange orientation. The J6 flange then moves
     parallel to the pen tip, so the controller's linear moves keep the pen on the line.
     Each linear move between key waypoints is still checked: the pen tip must stay
@@ -744,11 +743,13 @@ def solve_track(model, track, seed_deg, tool_offset_m, pen_axis, pen_direction, 
     ok = np.zeros(count, dtype=bool)
     failed = np.zeros(count, dtype=bool)
     problems = []
-    names = [f"joint{i}" for i in range(1, 7)]
     offset = np.zeros(3) if tool_offset_m is None else np.asarray(tool_offset_m, dtype=float)
     seed = np.asarray(seed_deg[:6], dtype=float)
     limits = [joint_limits[f"J{i}"] for i in range(1, 7)]
-    rotation = None
+    rotation = None if orientation is None else np.asarray(orientation, dtype=float)
+    if rotation is None:
+        raise ValueError("solve_track needs the tool orientation (see pen_orientation)")
+    first_done = False
     previous = None
     last_percent = -1
     for index, point in enumerate(track.points):
@@ -758,22 +759,11 @@ def solve_track(model, track, seed_deg, tool_offset_m, pen_axis, pen_direction, 
             ok[index] = True  # Screening: only the move targets are solved.
             continue
         problem = None
-        if rotation is None and orientation is not None:
-            rotation = np.asarray(orientation, dtype=float)
+        if not first_done:
+            first_done = True
             start, _, _ = model.solve_flange_pose(seed, point / 1000.0 - rotation @ offset, rotation,
                                                   START_ITERATIONS)
             seed = _wrap_wrist(start)  # Checked below like every waypoint.
-        elif rotation is None:
-            first = model.solve_tcp_ik(point / 1000.0, dict(zip(names, seed)), down_axis=pen_axis,
-                                       tool_offset=offset, down_vector=pen_direction)
-            if first.converged:
-                start = np.array([first.joint_deg[n] for n in names])
-                flange = model.tcp_pose(dict(zip(names, start)))[:3, :3]
-                rotation = _align_axis(flange, pen_axis, pen_direction)
-                seed = start
-            else:
-                problem = (f"waypoint {index + 1} at {np.round(point, 1).tolist()} mm is not reachable "
-                           f"({first.position_error * 1000:.1f} mm, {first.orientation_error_deg:.1f}° off)")
         if problem is None:
             values, position_error, rotation_error = model.solve_flange_pose(
                 seed, point / 1000.0 - rotation @ offset, rotation, POSE_ITERATIONS)
@@ -830,6 +820,8 @@ def pen_orientation(pen_axis, pen_direction, angle_deg):
     if abs(reference @ down) > 0.9:
         reference = np.array([0.0, 1.0, 0.0])
     reference = reference - down * (reference @ down)
+    from scipy.spatial.transform import Rotation  # Imported here: scipy is slow to load.
+
     reference = Rotation.from_rotvec(down * math.radians(angle_deg)).apply(reference / np.linalg.norm(reference))
     rotation = np.empty((3, 3))
     rotation[:, pen_axis] = down
@@ -1028,7 +1020,7 @@ def _corner_deg(incoming, outgoing):
     lengths = np.linalg.norm(incoming) * np.linalg.norm(outgoing)
     if lengths <= 0:
         return 0.0
-    return math.degrees(math.acos(np.clip(float(incoming @ outgoing) / lengths, -1.0, 1.0)))
+    return float(_angle_deg(float(incoming @ outgoing) / lengths))
 
 
 MIN_PASS_POINT_STEP_DEG = 0.02  # The robot refuses a pass point within 0.01° of the one before.
@@ -1100,7 +1092,7 @@ def robot_moves(track, solution, continuous=False, max_corner_deg=MAX_BLEND_CORN
         if not closed_curve and np.abs(joints - np.asarray(moves[-1].joints)).max() < MIN_MOVE_DEG:
             continue  # The controller rejects moves to the current position.
         via = int(track.via[index]) if track.via is not None else -1
-        if track.curve is not None and track.curve[index]:
+        if closed_curve:
             pieces = _spline_moves(solution, moves[-1].point_index, int(index), label)
             for piece in pieces[:-1]:
                 piece.blend = True  # Split free curves flow into each other.
@@ -1138,18 +1130,6 @@ def _mark_pen_changes(track, moves):
 DISPLAY_STEP_MM = 0.5  # Sample spacing of the curves drawn for free curves and arcs.
 
 
-def _circle_through(p0, p1, p2):
-    """Centre, radius, unit axes (u, v) of the circle through three points, or None."""
-    a, b = p1 - p0, p2 - p0
-    normal = np.cross(a, b)
-    if np.linalg.norm(normal) < 1e-9:
-        return None
-    centre = p0 + (np.cross(normal, a) * (b @ b) + np.cross(b, normal) * (a @ a)) / (2 * normal @ normal)
-    u = (p0 - centre) / np.linalg.norm(p0 - centre)
-    v = np.cross(normal / np.linalg.norm(normal), u)
-    return centre, float(np.linalg.norm(p0 - centre)), u, v
-
-
 def smooth_points(path, points, step=DISPLAY_STEP_MM):
     """What the robot draws through a move's waypoints, for display and simulation:
     `(dense points, waypoint index of each)`. Move S: a cubic spline through the points
@@ -1161,10 +1141,12 @@ def smooth_points(path, points, step=DISPLAY_STEP_MM):
     if count < 3 or path not in ("spline", "arc"):
         return points, index
     if path == "arc":
-        circle = _circle_through(points[0], points[count // 2], points[-1])
+        circle = _circle(points[0], points[count // 2], points[-1])
         if circle is None:
             return points, index
-        centre, radius, u, v = circle
+        centre, radius, normal = circle
+        u = (points[0] - centre) / radius
+        v = np.cross(normal, u)
         angles = np.unwrap([math.atan2((p - centre) @ v, (p - centre) @ u) for p in points])
         if angles[-1] < angles[0]:
             angles = -angles  # Measure along the direction of travel.

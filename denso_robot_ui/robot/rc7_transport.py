@@ -13,6 +13,8 @@ from bcapclient import BCAPClient
 class RC7Client(BCAPClient):
     """Small, documented adaptations to the pinned DENSO transport."""
 
+    timed_out = False  # Set by a request that timed out: the stream may be out of step.
+
     def service_start(self):
         # RC7 b-CAP Guide p.32: function 1 has NO arguments. Upstream sends
         # one option string, even when its public method is called with none.
@@ -26,7 +28,9 @@ class RC7Client(BCAPClient):
         serial = self._serial
         try:
             return super()._send_and_recv(funcid, args)
-        except Exception:
+        except Exception as exc:
+            if isinstance(exc, (TimeoutError, socket.timeout)):
+                self.timed_out = True
             # Upstream advances the serial only after receiving a reply. A
             # timed-out Move may still reply later: never let that old reply
             # be mistaken for acknowledgement of a subsequent Stop/cleanup.

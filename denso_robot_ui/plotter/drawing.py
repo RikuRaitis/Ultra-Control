@@ -35,7 +35,6 @@ MM_PER_PX = 25.4 / 96.0
 DXF_UNITS_MM = {0: 1.0, 1: 25.4, 2: 304.8, 4: 1.0, 5: 10.0, 6: 1000.0, 8: 25.4e-6, 9: 0.0254,
                 10: 914.4, 13: 1e-3, 14: 100.0}
 DXF_LINE_TYPES = {"LINE", "LWPOLYLINE", "POLYLINE", "CIRCLE", "ARC", "ELLIPSE", "SPLINE"}
-FORMATS = (".svg", ".dxf")
 # Lines whose ends are closer than this are one line: CAD files often keep an outline as
 # separate entities meeting end to end (TestVectorImage_v1.dxf: four polylines), and drawn
 # separately each would start with pen up and pen down (2026-12-10).

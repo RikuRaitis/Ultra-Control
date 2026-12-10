@@ -1,0 +1,63 @@
+"""Worker feedback during long client loops, Stop, and the shared collision check. Mock client only."""
+import os
+import unittest
+from unittest.mock import Mock
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+from PySide6.QtWidgets import QApplication
+from denso_robot_ui.robot.mock_client import MockRobotClient
+from denso_robot_ui.robot.motion import MotionRejected
+from denso_robot_ui.robot.robot_worker import RobotWorker
+
+
+class WorkerFeedbackTests(unittest.TestCase):
+    def setUp(self):
+        self.app = QApplication.instance() or QApplication([])
+        self.client = MockRobotClient()
+        self.client.between_steps = None
+        self.worker = RobotWorker(self.client)
+        self.states = []
+        self.worker.state.connect(self.states.append)
+        self.worker.connect_robot("mock", 5007, 50)
+        self.addCleanup(self.worker.cleanup)
+        self.states.clear()
+
+    def test_client_loops_get_a_feedback_hook_that_respects_the_poll_interval(self):
+        self.assertEqual(self.client.between_steps, self.worker._poll_between_steps)
+        self.worker._last_poll = 0.0
+        self.client.between_steps()
+        self.assertEqual(len(self.states), 1)
+        self.client.between_steps()  # Just read: not due again yet.
+        self.assertEqual(len(self.states), 1)
+        self.worker._last_poll -= 1.0
+        self.client.between_steps()
+        self.assertEqual(len(self.states), 2)
+
+    def test_poll_uses_the_clients_low_rate_status_read(self):
+        self.client.poll_motion_status = Mock(wraps=self.client.motion_status)
+        self.worker.poll()
+        self.client.poll_motion_status.assert_called_once()
+        self.assertEqual(len(self.states), 1)
+        self.client.poll_motion_status.reset_mock()
+        self.worker.read_state()  # Commands read everything fresh.
+        self.client.poll_motion_status.assert_not_called()
+
+    def test_stop_reaches_the_client_while_the_worker_is_busy(self):
+        self.client.request_stop = Mock()
+        self.worker.cancel_pending_move()  # Called directly from the GUI thread.
+        self.client.request_stop.assert_called_once()
+        self.assertTrue(self.worker._move_cancelled.is_set())
+
+    def test_continuous_move_check_does_not_reread_the_live_pose(self):
+        checker = Mock()
+        worker = RobotWorker(self.client, checker, collision_guard_enabled=True)
+        self.client.get_joint_positions = Mock(side_effect=AssertionError("live pose must not be read"))
+        worker._validate_collision_path((0.0,) * 6, (1.0,) * 6, "joint", recheck_pose=False)
+        checker.validate_path.assert_called_once()
+        self.client.get_joint_positions = Mock(return_value=(5.0,) * 6)
+        with self.assertRaisesRegex(MotionRejected, "moved during"):
+            worker._validate_collision_path((0.0,) * 6, (1.0,) * 6, "joint")
+
+
+if __name__ == "__main__":
+    unittest.main()

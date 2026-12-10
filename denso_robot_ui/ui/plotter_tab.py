@@ -12,13 +12,11 @@ from pathlib import Path
 import numpy as np
 from PySide6.QtCore import QThread, QTimer, Qt, Signal, QSignalBlocker
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QGridLayout,
-                               QGroupBox, QHBoxLayout, QLabel, QMessageBox, QPushButton, QSpinBox,
-                               QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout, QWidget)
-from scipy.spatial.transform import Rotation
+                               QGroupBox, QHBoxLayout, QLabel, QMessageBox, QPushButton,
+                               QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 from .. import config
 from .axis_row import AxisRow
-from .flow_layout import FlowLayout
 from .plot_progress import PlotProgressOverlay
 from ..plotter.drawing import DrawingError, parse_drawing
 from ..robot.command_list import controller_commands
@@ -100,13 +98,12 @@ class TrackWorker(QThread):
 
     def run(self):
         try:
-            check = None
-            if self.collision_checker is not None:
-                def check(solution):
-                    self.checking.emit()
-                    return check_track_collisions(self.collision_checker, self.track, solution,
-                                                  cancelled=self.isInterruptionRequested,
-                                                  progress=self.progress.emit)
+            def check_collisions(solution):
+                self.checking.emit()
+                return check_track_collisions(self.collision_checker, self.track, solution,
+                                              cancelled=self.isInterruptionRequested,
+                                              progress=self.progress.emit)
+            check = check_collisions if self.collision_checker is not None else None
             solution = solve_track_best(*self.arguments, cancelled=self.isInterruptionRequested,
                                         progress=self.progress.emit, check=check, trying=self.trying.emit,
                                         watch=self._watch if self.show_search else None)
@@ -197,11 +194,20 @@ class PlotterTab(QWidget):
         self.progress_timer = QTimer(self)
         self.progress_timer.setInterval(250)
         self.progress_timer.timeout.connect(self._update_progress)
+        # The saved drawing and toolpath load after the window is shown (restore_saved, called by
+        # the window), so the window appears sooner.
+        self._startup_restored = False
+        self._update_buttons()
+
+    def restore_saved(self):
+        """Load the saved drawing, then show the saved toolpath if nothing has changed since it was
+        generated (nothing is solved). Runs once, after the window has set the tool offset and guard."""
+        if self._startup_restored:
+            return
+        self._startup_restored = True
         self._restore_drawing()
         self._update_buttons()
-        # After the window has set the tool offset and guard: show the saved toolpath if
-        # nothing has changed since it was generated (nothing is solved at startup).
-        QTimer.singleShot(0, lambda: self.generate_track(saved_only=True))
+        self.generate_track(saved_only=True)
 
     # ----- UI -----
     def _spin(self, low, high, value, suffix, decimals=1, step=1.0, name=""):
@@ -518,6 +524,8 @@ class PlotterTab(QWidget):
         self._placement_changed()
 
     def load_file(self, path=None, quiet=False):
+        if not quiet:
+            self._startup_restored = True  # A drawing loaded now replaces the saved one that is still to be restored.
         if path is None:
             start = str(Path(self.file_path).parent) if self.file_path else ""
             path, _ = QFileDialog.getOpenFileName(self, "Load drawing", start,
@@ -592,9 +600,6 @@ class PlotterTab(QWidget):
         names = (f"joint{i}" for i in range(1, 7))
         return self.view.model.tcp_pose(dict(zip(names, joints)), self.view.tool_offset)
 
-    def _pen_tip_mm(self):
-        return self._tool_pose()[:3, 3] * 1000.0
-
     def set_zero_from_pen(self):
         source = "live robot" if self.window.snapshot else "target"
         pose = self._tool_pose()
@@ -661,6 +666,7 @@ class PlotterTab(QWidget):
                 normal = start.normal()
                 a, b = self._drag["hit"] - center, hit - center
                 angle = math.atan2(float(normal @ np.cross(a, b)), float(a @ b))
+                from scipy.spatial.transform import Rotation  # Imported here: scipy is slow to load.
                 rotation = Rotation.from_rotvec(normal * angle) * Rotation.from_matrix(start.rotation())
                 rx, ry, rz = rotation.as_euler("xyz", degrees=True)
                 self.set_placement(Placement(**{**start.as_dict(), "rx": rx, "ry": ry, "rz": rz}))
@@ -740,7 +746,7 @@ class PlotterTab(QWidget):
             self.track = None
             return
         self.view.set_plotter_layer("track_up", _runs(self.track.points, self.track.down, False))
-        checker = self.window._collision_checker if guard else None
+        checker = self.window.collision_checker() if guard else None
         if guard and checker is None:
             self.track_status.setText("Self-collision guard unavailable; switch it off to generate.")
             return
@@ -1089,10 +1095,6 @@ class PlotterTab(QWidget):
         """True when the Travel speed field shows "Draw speed" (turned below its lowest speed)."""
         return self.travel_speed.value() <= self.travel_speed.minimum()
 
-    def set_travel_at_draw_speed(self, same):
-        self.travel_speed.setValue(self.travel_speed.minimum() if same else
-                                   max(self.travel_speed.value(), self._lowest_speed()))
-
     def _lowest_speed(self):
         return 1.0 if self._units == "%" else speed_mm_s(1)
 
@@ -1369,6 +1371,13 @@ class PlotterTab(QWidget):
         return _runs(points, down, True)
 
     def _update_buttons(self):
+        """Refresh this tab's buttons and, through the window, the Motion box button."""
+        self.refresh_buttons()
+        if hasattr(self.window, "plotter"):
+            self.window._update_controls()  # The Motion box button simulates or plots this toolpath.
+
+    def refresh_buttons(self):
+        """Enabled state of this tab's own buttons (the window's _update_controls calls this)."""
         busy = self.worker is not None
         self.generate_button.setText(self.tr("Cancel") if busy else self.tr("Generate toolpath"))
         plotting = self.plotting
@@ -1382,8 +1391,6 @@ class PlotterTab(QWidget):
             self.continuous.isChecked() and self.corner_stops.isChecked())))
         self.generate_button.setEnabled(self.drawing is not None and not plotting)
         self.commands_button.setEnabled(self.solution is not None and self.solution.reachable and not busy)
-        if hasattr(self.window, "plotter"):
-            self.window._update_controls()  # The Motion box button simulates or plots this toolpath.
 
     def can_simulate(self):
         """Simulate (Motion box, Simulate mode) can play the toolpath now."""
@@ -1403,6 +1410,7 @@ class PlotterTab(QWidget):
         return False
 
     def settings(self):
+        self.restore_saved()  # Saved before the deferred restore ran: keep the saved drawing.
         stored = None
         if self.drawing_data is not None and len(self.drawing_data[1]) <= MAX_STORED_BYTES:
             name, data = self.drawing_data

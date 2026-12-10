@@ -36,23 +36,6 @@
       360.0
     ]
   },
-  "POSE_LABELS": [
-    "X",
-    "Y",
-    "Z",
-    "Rx*",
-    "Ry*",
-    "Rz*"
-  ],
-  "POSE_UNITS": [
-    "",
-    "",
-    "",
-    "",
-    "",
-    ""
-  ],
-  "JOINT_UNIT": "°",
   "SHOW_JOINT_CENTERS": false,
   "SHOW_TCP_AXES": false,
   "SELF_COLLISION_GUARD_ENABLED": true,

@@ -368,6 +368,9 @@ operating mode, and speed limits.
 ## Layout
 
 - `denso_robot_ui/` — application, RC7M client, UI, model, and tests.
+  The main window is `ui/ultra_window.py`. Its run engine (point runs, plotter runs, Simulate
+  preview) is `ui/run_engine.py`, its Execute state machine is `ui/execute_state.py`, and the Points
+  tab is `ui/points_tab.py`.
 - `vendor/orin_bcap/` — DENSO b-CAP client submodule.
 - `Ultra Control/` — preserved original standalone viewer source.
 - `diagnostics/` — read-only controller probes and diagnostic scripts/results.

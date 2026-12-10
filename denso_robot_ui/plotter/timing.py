@@ -128,17 +128,17 @@ def _profile(length, v_max, v_in, v_out, accel):
     return time_at, t_up + t_cruise + t_down, Profile(length, v_in, v_max, v_out, accel, d_up, cruise)
 
 
-def plot_timeline(track, moves, draw_speed, travel_speed, acceleration, start_index=None):
+def plot_timeline(track, moves, draw_speed, travel_speed, acceleration):
     """Timeline of `moves` (robot_moves) over `track`, at the Plot settings (percent).
 
-    Move 0 (the joint move to the start position) starts at time 0 from waypoint
-    `start_index` (default: its own target, so it takes no time)."""
+    Move 0 (the joint move to the start position) starts at time 0 at its own target,
+    so it takes no time."""
     speed = max(draw_speed, travel_speed)
     accel = _accel(acceleration, speed)
     points = np.asarray(track.points, dtype=float)
     steps = np.linalg.norm(np.diff(points, axis=0), axis=1)
     distance = np.concatenate([[0.0], np.cumsum(steps)])
-    times, index, stops = [0.0], [float(moves[0].point_index if start_index is None else start_index)], []
+    times, index, stops = [0.0], [float(moves[0].point_index)], []
     profiles = []
     clock = 0.0
     v_join = 0.0  # Speed carried into the current move from a blended join.

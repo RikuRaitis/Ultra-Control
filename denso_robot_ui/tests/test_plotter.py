@@ -498,6 +498,8 @@ class PlotterTabTests(unittest.TestCase):
         with patch.object(config, "PLOTTER_FILE", str(Path(self.directory.name) / "missing.svg"), create=True),                 patch.object(config, "PLOTTER_DRAWING", stored, create=True):
             window = UltraWindow(MockRobotClient(), mock=True)
             window.execute_mode.setChecked(True)
+            self.assertIsNone(window.plotter.drawing)  # Not in the constructor: the window shows sooner.
+            self.app.processEvents()  # The saved drawing loads once the window runs, not in the constructor.
         try:
             self.assertIsNotNone(window.plotter.drawing)
             self.assertIn("square.svg: 1 lines,", window.plotter.file_label.text())  # Size as placed follows.
