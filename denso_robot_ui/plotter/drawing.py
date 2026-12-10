@@ -36,6 +36,10 @@ DXF_UNITS_MM = {0: 1.0, 1: 25.4, 2: 304.8, 4: 1.0, 5: 10.0, 6: 1000.0, 8: 25.4e-
                 10: 914.4, 13: 1e-3, 14: 100.0}
 DXF_LINE_TYPES = {"LINE", "LWPOLYLINE", "POLYLINE", "CIRCLE", "ARC", "ELLIPSE", "SPLINE"}
 FORMATS = (".svg", ".dxf")
+# Lines whose ends are closer than this are one line: CAD files often keep an outline as
+# separate entities meeting end to end (TestVectorImage_v1.dxf: four polylines), and drawn
+# separately each would start with pen up and pen down (2026-12-10).
+JOIN_MM = 0.01
 
 
 class DrawingError(ValueError):
@@ -94,10 +98,56 @@ def parse_drawing(name, data) -> Drawing:
         paths = dxf_paths(data)
     else:
         raise DrawingError(f"Unsupported file type {suffix or '(none)'}; use .svg or .dxf")
-    strokes = _clean(strokes)
+    strokes = _join(_clean(strokes), lambda s: (s[0], s[-1]), lambda s: s[::-1],
+                    lambda chain: np.vstack([chain[0]] + [s[1:] for s in chain[1:]]))
     if not strokes:
         raise DrawingError("No lines found in the file")
-    return Drawing(strokes, Path(name).name, skipped, _clean_paths(paths))
+    paths = _join(_clean_paths(paths), lambda p: (p[0].points[0], p[-1].points[-1]),
+                  lambda p: [Piece(piece.kind, piece.points[::-1]) for piece in reversed(p)],
+                  lambda chain: [piece for path in chain for piece in path])
+    return Drawing(strokes, Path(name).name, skipped, paths)
+
+
+def _join(items, ends, reverse, concat):
+    """Chain lines whose ends meet (within JOIN_MM) into one line, reversing lines where
+    needed. Where more than two lines meet, a chain takes the first one in file order."""
+    if len(items) < 2:
+        return items
+    from scipy.spatial import cKDTree
+    count = len(items)
+    starts = np.array([ends(item)[0] for item in items], dtype=float)
+    stops = np.array([ends(item)[1] for item in items], dtype=float)
+    tree = cKDTree(np.vstack([starts, stops]))  # Index j < count: start of j; else end of j - count.
+    used = [False] * count
+    result = []
+    for first in range(count):
+        if used[first]:
+            continue
+        used[first] = True
+        chain = [(first, False)]  # (item, reversed)
+        for forward in (True, False):
+            while True:
+                item, flipped = chain[-1] if forward else chain[0]
+                if forward:
+                    tip = starts[item] if flipped else stops[item]
+                else:
+                    tip = stops[item] if flipped else starts[item]
+                found = None
+                for j in sorted(tree.query_ball_point(tip, JOIN_MM)):
+                    other, at_start = j % count, j < count
+                    if not used[other]:
+                        # Forward, the next line must begin at the tip; backward, end there.
+                        found = (other, not at_start if forward else at_start)
+                        break
+                if found is None:
+                    break
+                used[found[0]] = True
+                if forward:
+                    chain.append(found)
+                else:
+                    chain.insert(0, found)
+        result.append(concat([reverse(items[i]) if flipped else items[i] for i, flipped in chain]))
+    return result
 
 
 def _clean_paths(paths):

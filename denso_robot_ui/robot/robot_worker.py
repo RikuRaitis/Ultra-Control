@@ -7,13 +7,16 @@ from .models import RobotState
 from .motion import MotionRejected, MotionUncertain, validate_move
 
 LOG = logging.getLogger(__name__)
+# Highest feedback rate (2026-12-10: raised from 20 Hz; recordings showed about 14 Hz at 20, to be
+# measured on the robot).
+MAX_POLL_HZ = 50
 
 
 class RobotWorker(QObject):
     status = Signal(str)
     state = Signal(object)
     message = Signal(str)
-    stale = Signal()
+    stale = Signal(str)  # Feedback ended; the reason, for a stopped run.
     request_finished = Signal()
     move_result = Signal(bool)  # True when the controller accepted the move.
     robs_slave_finished = Signal()
@@ -108,7 +111,7 @@ class RobotWorker(QObject):
             if self.timer is None:
                 self.timer = QTimer(self)
                 self.timer.timeout.connect(self.poll)
-            self.timer.setInterval(round(1000 / hz))
+            self.timer.setInterval(round(1000 / max(1, min(hz, MAX_POLL_HZ))))
             # Require a successful initial snapshot before reporting Connected.
             self.read_state()
             self.message.emit("Connection verified; starting RobSlave")
@@ -145,11 +148,25 @@ class RobotWorker(QObject):
             # Close conservatively instead of retrying on that session.
             self.fail("Read failed", exc)
 
+    @staticmethod
+    def stop_reason(exc):
+        """Why feedback ended, for the stopped run's message. A reply with an error code
+        means the controller is in an error state (for example 607D on the pendant,
+        2026-12-10, where MotionComp was refused with 0x80004005), not a lost connection."""
+        hr = getattr(exc, "hresult", None)
+        if hr is not None:
+            return f"controller error (HRESULT 0x{hr & 0xffffffff:08X}); check the pendant"
+        if isinstance(exc, MotionUncertain) and "RobSlave not running" in str(exc):
+            return "RobSlave stopped, probably on a controller error; check the pendant"
+        if isinstance(exc, MotionUncertain) and "RobSlave stopped" in str(exc):
+            return str(exc)
+        return "controller feedback lost"
+
     def fail(self, context, exc):
         LOG.exception(context)
         hr = getattr(exc, "hresult", None)
         detail = f" (HRESULT 0x{hr & 0xffffffff:08X})" if hr is not None else ""
-        self.stale.emit()
+        self.stale.emit(self.stop_reason(exc))
         self.message.emit(f"{context}: {type(exc).__name__}: {exc}{detail}")
         self.cleanup()
         self.status.emit("Error")
@@ -168,13 +185,13 @@ class RobotWorker(QObject):
     @Slot()
     def disconnect_robot(self):
         ok = self.cleanup()
-        self.stale.emit()
+        self.stale.emit("disconnected")
         self.status.emit("Disconnected" if ok else "Error")
 
     @Slot(int)
     def set_poll_hz(self, hz):
         if self.timer is not None:
-            self.timer.setInterval(round(1000 / max(1, min(hz, 20))))
+            self.timer.setInterval(round(1000 / max(1, min(hz, MAX_POLL_HZ))))
 
     @Slot()
     def start_robs_slave(self):
@@ -343,6 +360,12 @@ class RobotWorker(QObject):
             self.fail("Defining a free curve failed — check the controller and pendant", exc)
         except Exception as exc:
             self.fail("Defining a free curve failed", exc)
+
+    @Slot(object)
+    def set_high_path_accuracy(self, enabled):
+        """DENSO high path accuracy for the following moves (switched before the next one)."""
+        if hasattr(self.client, "high_path_accuracy"):
+            self.client.high_path_accuracy = bool(enabled)
 
     @Slot(object)
     def set_acceleration(self, percent):

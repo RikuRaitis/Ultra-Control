@@ -51,8 +51,35 @@ class ReaderTests(unittest.TestCase):
         stream = io.StringIO()
         doc.write(stream)
         drawing = parse_drawing("parts.dxf", stream.getvalue().encode())
-        kinds = sorted(path[0].kind for path in drawing.paths)
-        self.assertEqual(kinds, ["arc", "arc", "curve", "line"])
+        # The spline, line and arc meet end to end: one line; the circle is the other.
+        kinds = sorted(sorted({piece.kind for piece in path}) for path in drawing.paths)
+        self.assertEqual(kinds, [["arc"], ["arc", "curve", "line"]])
+        self.assertEqual(len(drawing.strokes), 2)
+
+    def test_lines_meeting_end_to_end_are_one_line(self):
+        """An outline kept as separate polylines (TestVectorImage_v1.dxf, 2026-12-10) is
+        one line, so the pen does not lift where they meet; reversed ones are turned."""
+        import ezdxf
+        doc = ezdxf.new()
+        doc.header["$INSUNITS"] = 4
+        msp = doc.modelspace()
+        msp.add_lwpolyline([(0, 0), (0, 40)])
+        msp.add_lwpolyline([(0, 50), (0, 40)])  # Drawn the other way.
+        msp.add_lwpolyline([(0, 50), (30, 50), (30, 0)])
+        msp.add_lwpolyline([(30, 0), (0, 0.005)])  # Closes the outline within 0.01 mm.
+        msp.add_line((100, 0), (110, 0))  # Apart: its own line.
+        stream = io.StringIO()
+        doc.write(stream)
+        drawing = parse_drawing("outline.dxf", stream.getvalue().encode())
+        self.assertEqual(len(drawing.strokes), 2)
+        self.assertEqual(len(drawing.paths), 2)
+        outline = max(drawing.strokes, key=len)
+        self.assertAlmostEqual(drawing.length_mm, 40 + 10 + 30 + 50 + 30 + 10, places=2)
+        steps = np.linalg.norm(np.diff(outline, axis=0), axis=1)
+        self.assertLess(steps.max(), 50.01)  # Joined end to end: no jump across the drawing.
+        path = max(drawing.paths, key=len)
+        for piece, following in zip(path, path[1:]):
+            np.testing.assert_allclose(piece.points[-1], following.points[0], atol=0.01)
 
 
 class ExactTrackTests(unittest.TestCase):

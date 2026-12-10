@@ -5,6 +5,10 @@ RC7M / NetwoRC b-CAP controller. The application combines live controller
 feedback with an interactive 3D robot view: the solid model is the latest
 polled robot pose and the translucent model is the unexecuted target pose.
 
+Hardware: controller RC7M-VPG5/6CA-BP, serial no. 06N094 (2011), software 3.300M;
+robot VP-6242G; mini pendant MP7/8E3P4 (part 410100-1633). Details in
+[PenPlotterPlan.md](PenPlotterPlan.md), "Hardware labels".
+
 ## Clone
 
 The DENSO b-CAP transport is included as a Git submodule, so clone recursively:
@@ -278,7 +282,7 @@ preferences and are not restored.
     RobSlave is offline-tested only (not yet run on the robot).
   - **Plot recordings:** every plot on the real robot saves its feedback (time, joints,
     pose, pen tip) with the planned path and settings under
-    `denso_robot_ui/logs/plots/` (not in git). `py -3 -m denso_robot_ui.tools.plot_report`
+    `logs/plots/` (not in git). `py -3 -m denso_robot_ui.tools.plot_report`
     summarises the newest one: time against the estimate, deviation from the plan and pen
     speed. `py -3 -m denso_robot_ui.tools.robot_probe` sends test moves and RobSlave
     commands the tabs can't (app disconnected; dry run unless `--go`). See
@@ -296,7 +300,7 @@ preferences and are not restored.
 - **Status bar and log file**: the latest message is shown in the status bar
   (warnings in red; hover for the last 10), with the controller state and an *Open
   log folder* button on the right. Everything is written to
-  `denso_robot_ui/logs/app.log`, rotating at 5 MB with one backup (`app.log.1`), so
+  `logs/app.log`, rotating at 5 MB with one backup (`app.log.1`), so
   logs never take more than 10 MB. Uncaught exceptions and Qt warnings are logged too.
 - **Interpolation** (in the Motion area, saved as `PATH_TYPE`): *PTP (joint)* moves
   all joints together (b-CAP `comp=1`), so the tool follows a curve. *Linear (straight

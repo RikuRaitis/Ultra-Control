@@ -353,7 +353,7 @@ class MainWindow(QMainWindow):
         self.update_move_button()
 
     @Slot()
-    def clear_state(self):
+    def clear_state(self, *_):
         self._have_state = False
         self._last_state = None
         self.motion_status_label.setText("No current motion readiness information")

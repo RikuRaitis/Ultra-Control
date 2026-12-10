@@ -69,7 +69,6 @@ class SettingsTests(unittest.TestCase):
                     window.plotter.load_file(str(drawing))
                     window.plotter.travel_lift.setValue(7)
                     window.plotter.free_curves.setChecked(False)
-                    window.plotter.same_speed.setChecked(False)
                     window.plotter.draw_speed.setValue(280)
                     window.plotter.travel_speed.setValue(720)
                     window.plotter.plot_acceleration.setValue(2000)
@@ -162,7 +161,7 @@ assert restored.plotter.travel_lift.value() == 7
 assert restored.plotter.curve_mode() == "arc"
 assert restored.plotter.draw_speed.value() == 280
 assert restored.plotter.travel_speed.value() == 720
-assert not restored.plotter.same_speed.isChecked()
+assert not restored.plotter.travel_at_draw_speed()
 assert restored.plotter.plot_acceleration.value() == 2000
 assert restored.plotter.place_spins["rz"].value() == 30
 assert restored.plotter.drawing is not None and len(restored.plotter.drawing.strokes) == 1

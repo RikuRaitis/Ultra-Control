@@ -1,0 +1,68 @@
+"""Simulate mode: play moves on the target robot along the path the real arm takes.
+
+A joint move (PTP) turns every joint at a steady rate, so it is a straight line in joint
+space. A linear move keeps the flange on a straight line (the controller's Move L with its
+Tool0) while the orientation turns evenly; it is sampled here with inverse kinematics.
+Each move starts and ends gently (smoothstep), as the real arm accelerates and stops.
+"""
+from __future__ import annotations
+
+import math
+
+import numpy as np
+from scipy.spatial.transform import Rotation, Slerp
+
+NAMES = [f"joint{i}" for i in range(1, 7)]
+LINEAR_STEP_MM = 2.0   # Samples along a linear move.
+MIN_DURATION_S = 0.2
+
+
+def _linear_frames(model, a, b):
+    """Joint poses along the flange's straight line from pose `a` to pose `b`."""
+    start, end = model.tcp_pose(dict(zip(NAMES, a))), model.tcp_pose(dict(zip(NAMES, b)))
+    length_mm = float(np.linalg.norm(end[:3, 3] - start[:3, 3])) * 1000.0
+    turn_deg = math.degrees((Rotation.from_matrix(start[:3, :3]).inv() *
+                             Rotation.from_matrix(end[:3, :3])).magnitude())
+    count = max(2, int(math.ceil(max(length_mm / LINEAR_STEP_MM, turn_deg / 2.0))) + 1)
+    turn = Slerp([0.0, 1.0], Rotation.from_matrix([start[:3, :3], end[:3, :3]]))
+    frames, seed = [np.asarray(a, float)], np.asarray(a, float)
+    for t in np.linspace(0.0, 1.0, count)[1:-1]:
+        position = start[:3, 3] + (end[:3, 3] - start[:3, 3]) * t
+        seed, _, _ = model.solve_flange_pose(seed, position, turn([t]).as_matrix()[0])
+        seed = np.asarray(seed, float)
+        frames.append(seed)
+    frames.append(np.asarray(b, float))
+    return np.array(frames), length_mm
+
+
+def plan(model, start, legs, joint_speed_deg_s, linear_speed_mm_s):
+    """[(frames K×6, duration s)] for `legs` [(joints, "joint" | "linear")] from `start`."""
+    planned, current = [], np.asarray(start[:6], float)
+    for joints, path in legs:
+        target = np.asarray(joints[:6], float)
+        if path == "linear":
+            frames, length = _linear_frames(model, current, target)
+            duration = length / max(linear_speed_mm_s, 1e-6)
+        else:
+            frames = np.array([current, target])
+            duration = float(np.abs(target - current).max()) / max(joint_speed_deg_s, 1e-6)
+        planned.append((frames, max(MIN_DURATION_S, duration)))
+        current = target
+    return planned
+
+
+def total_s(planned):
+    return sum(duration for _, duration in planned)
+
+
+def pose_at(planned, elapsed):
+    """Joint pose `elapsed` seconds into the planned moves (the end pose after them)."""
+    for frames, duration in planned:
+        if elapsed < duration:
+            f = elapsed / duration
+            f = f * f * (3 - 2 * f)  # Gentle start and stop.
+            at = f * (len(frames) - 1)
+            i = min(int(at), len(frames) - 2)
+            return frames[i] + (frames[i + 1] - frames[i]) * (at - i)
+        elapsed -= duration
+    return planned[-1][0][-1]

@@ -60,7 +60,7 @@ def record(client, until, rows, started):
     checked = 0.0
     while True:
         pose, joints = client.get_pose(), client.get_joint_positions()
-        now = time.monotonic()
+        now = time.perf_counter()
         rows.append((now - started, joints[:6], pose[:6]))
         if now - checked >= STATUS_EVERY_S:
             checked = now
@@ -136,12 +136,12 @@ def chain(args):
         ready_or_exit(client)
         client.acceleration = args.accel
         client.test_prepare(args.speed)
-        started, rows = time.monotonic(), []
+        started, rows = time.perf_counter(), []
         try:
             for index, text in enumerate(texts):
                 client.test_move(args.comp, text, args.option, queued=index > 0)
                 pose, joints = client.get_pose(), client.get_joint_positions()
-                rows.append((time.monotonic() - started, joints[:6], pose[:6]))
+                rows.append((time.perf_counter() - started, joints[:6], pose[:6]))
             record(client, lambda: not client.motion_status().moving, rows, started)
         except KeyboardInterrupt:
             client.halt()
@@ -195,11 +195,11 @@ def info(_args):
 def record_only(args):
     client = connect()
     try:
-        started, end = time.monotonic(), time.monotonic() + args.seconds
+        started, end = time.perf_counter(), time.perf_counter() + args.seconds
         print(f"Recording for {args.seconds:g} s (Ctrl+C ends early)…")
         rows = []
         try:
-            record(client, lambda: time.monotonic() >= end, rows, started)
+            record(client, lambda: time.perf_counter() >= end, rows, started)
         except KeyboardInterrupt:
             pass
         path = save(rows, "record")

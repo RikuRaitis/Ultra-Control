@@ -15,13 +15,22 @@ findings.
 - **Every plot on the real robot is recorded** (since 2026-12-08), with nothing to switch
   on: the controller's feedback (time, joints, pose, pen tip from the app's model) and
   the planned path with its planned times go to
-  `denso_robot_ui/logs/plots/<date-time>_<drawing>/` (`feedback.csv`, `plan.csv`,
+  `logs/plots/<date-time>_<drawing>/` (`feedback.csv`, `plan.csv`,
   `run.json` with the settings, moves and estimate). Simulate and Go to start are not
   recorded.
 - **Report:** `py -3 -m denso_robot_ui.tools.plot_report` summarises the newest recording
   (or a given folder): sampling interval, measured time against the estimate, deviation
   from the planned pen-down path (median, 95%, max) and pen speed while drawing. It also
   writes `analysis.csv` (per sample: deviation and speed) for a closer look at one spot.
+- **The app's feedback is not the real pen track (user, 2026-12-08).** The actual pen
+  track in the UI and in plot recordings comes from the app's 20 Hz polling (in practice
+  ~70 ms between samples, with gaps of 0.5 s while moves are sent). Points are missing,
+  the track lags, and it does not look like what the pen draws. **Do not judge path
+  accuracy, corner rounding or join dips from it.** Use it only for timing, stops and
+  rough speed. For accuracy, judge the ink on paper (photo from straight above with a
+  ruler), or the probe's `record` / `chain` feedback (a read every ~2 ms, the
+  controller's pose changes every 8 ms). Even that is the controller's pose computed from
+  the joints, not the pen tip on the paper (pen holder play is not in it).
 - **Sampling:** the app reads feedback at most 20 times a second, and not while it is
   busy sending a move, so there can be gaps (the recording shows them). 20 Hz is 4 mm
   between samples at 80 mm/s: enough for shape and time, coarse for short dips.
@@ -31,7 +40,7 @@ findings.
   move option), `rbs` (one RobSlave `T0` command) or `record` (feedback only, as fast as
   the link allows). Moves and writes are a dry run unless `--go` is given; speed is
   limited to 25% and each move to 60 mm; Ctrl+C sends MotionSkip. It saves the feedback
-  under `denso_robot_ui/logs/probes/` and prints the closest approach to each corner.
+  under `logs/probes/` and prints the closest approach to each corner.
 - Not tried on the robot yet (built and tested offline against the mock and with
   synthetic data).
 - Before the session: check that every drawing below generates without red waypoints at
@@ -52,7 +61,7 @@ findings.
 
 ## Test drawings
 
-All in [denso_robot_ui/testdata/robot_tests/](denso_robot_ui/testdata/robot_tests/),
+All in [testdata/robot_tests/](testdata/robot_tests/),
 drawn in millimetres (scale 100%). With the default settings they become these moves
 (checked offline with the app's own track builder, 2026-12-08):
 
@@ -118,6 +127,16 @@ off; Travel at draw speed on; acceleration 50%; Return to start after plot on.
     stretches, so the whole stretch is one Move S. Since 2026-12-08 that keeps lines
     within 0.05 mm too (in the app's curve model), so it would cost little accuracy.
     Alternatively, treat a line–curve join as a stop point.
+- **Result 2026-12-08 (app, pen lifted, acceleration 50%):** with all move types on, the
+  moves sent were L, S, L and L, C, C, L, all blended (`@P`, path −1). No controller
+  error, no stop, and the run looked and sounded smooth at 10% and 50% (user). At 10% the
+  pen speed stayed 70–90 mm/s (planned 80), with three samples near 50 mm/s that can't
+  be placed at a join: the app recorded every ~70 ms with one 0.5 s gap, too coarse to
+  measure a dip. The recorded deviation (0.20 mm median) is not a measure of accuracy (see Recording and tools). At 50% the segments
+  are too short to reach the planned 400 mm/s (median 115 mm/s). An earlier 10% run with
+  Lines (L) off (one Move S for the top line; S, C, C, S for the bottom) was smooth too.
+  **Decision for now:** keep the split into L, C and S moves. Join dip depth still to
+  measure with faster sampling. Recordings: `logs/plots/20261208-1248*`, `-1250*`, `-1252*`.
 
 ### T2 Free curve against the drawing
 
@@ -148,7 +167,7 @@ off; Travel at draw speed on; acceleration 50%; Return to start after plot on.
 - **Why:** the Command list (Plotter, next to Generate toolpath) shows every request a
   plot sends. It is built with the client's own rules and checked against a simulated
   b-CAP connection, not the controller.
-- **Drawing:** the Suunto logo (`denso_robot_ui/testdata/Suunto-Logo.svg`).
+- **Drawing:** the Suunto logo (`testdata/Suunto-Logo.svg`).
 - **Settings:**
   - [ ] Default test settings, speed 10%, pen lifted
   - [ ] Generate, open the Command list, copy or photograph it, then plot
@@ -299,12 +318,14 @@ off; Travel at draw speed on; acceleration 50%; Return to start after plot on.
 - **Care:** it may need a controller option. Slave mode needed one, and trying it raised
   error 30718 "System extension is invalid", which stopped RobSlave and switched the
   motors off. So: arm still first, with someone at the pendant to clear an error.
-- **Needs first:** the command's arguments from `userextension.pac` (WINCAPS backup; not on
-  this PC). A guess is one value, 1 = on and 0 = off.
+- **Arguments (from `userextension.pac` in the WINCAPS backup, 2026-12-08):** none.
+  10086 (`RBS_CMD_SETHIGHPATHACC`) runs `LETENV 6,307,63` on a vertical robot (15 on
+  others); 10087 (`RBS_CMD_RESETHIGHPATHACC`) runs `LETENV 6,307,0`. So it sets controller
+  parameter 307 of table 6, which probably stays set until reset, also after the probe
+  disconnects. Whether this RC7M allows it is the test.
 - **Send:** with the app disconnected, `py -3 -m denso_robot_ui.tools.robot_probe rbs
-  --t0 "10086,1"` (dry run), then the same with `--go`. Then reconnect the app and plot.
-  Whether the mode survives the probe disconnecting is part of the test; `"10086,0"`
-  switches it off.
+  --t0 "10086"` (dry run), then the same with `--go`. Then reconnect the app and plot.
+  `--t0 "10087"` switches it off again; do that at the end of the test.
 - **Drawing:** `T8_circle_30mm.svg` and `T12_tight_bends.svg`.
 - **Settings:**
   - [ ] The command alone with the arm still
@@ -314,6 +335,12 @@ off; Travel at draw speed on; acceleration 50%; Return to start after plot on.
 - **What we do with the result:** accepted and it helps: add a *High path accuracy*
   checkbox to Advanced settings, sent once at the start of a plot. Refused: note it and
   don't try again; the speed limit from T12 is the way instead.
+- **Result 2026-12-08 (probe, 90° corner with `@P`, 30 mm legs, 25%):** 10086 and 10087
+  are both accepted with no controller error; motors and RobSlave stay on. With the mode
+  on, the corner passed 5.31 mm from the true corner (off: 5.79 mm) and the arm ended
+  0.03–0.07 mm from the target (off: 0.5–0.8 mm when the probe stopped recording). A small
+  gain on a blended corner; the curve tests (circle, tight bends in the app) are still to
+  run with the mode on. Left off after the test.
 
 ### T15 mm/s ↔ % conversion at other speeds
 
@@ -365,6 +392,22 @@ off; Travel at draw speed on; acceleration 50%; Return to start after plot on.
 - **What we do with the result:** if one works, add a *Corner rounding* limit (mm) to
   Advanced settings, sent instead of plain `@P`, so corners can blend without rounding
   more than the limit.
+- **Result 2026-12-08 (probe, 90° corner, 30 mm legs, 10%, Auto acceleration): numeric
+  pass works.** `@n` starts the blend n mm before the corner: the closest approach is
+  about 0.354 × n, as for a parabolic blend between n mm before and n mm after.
+
+  | Pass | Closest to corner | Expected 0.354 × n | Speed at corner | Both legs |
+  |---|---|---|---|---|
+  | `@P` | 5.39 mm | (like `@15`) | — | 1.98 s |
+  | `@50` | 5.03 mm | capped, like `@P` | — | 2.04 s |
+  | `@10` | 3.62 mm | 3.54 mm | 26 mm/s | 2.05 s |
+  | `@5` | 1.85 mm | 1.77 mm | 21 mm/s | 2.41 s |
+  | `@2` | 0.78 mm | 0.71 mm | 12 mm/s | 2.44 s |
+  | `@E` | 0.00 mm (stops, encoder check) | — | 0 | 2.76 s |
+
+  Cruise about 40–45 mm/s on these short legs. The probe read every ~2 ms and the pose
+  changed every 8 ms (0.2–0.7 mm apart near the corner), so the distances hold to about
+  0.1 mm. Recordings: `logs/probes/20261208-1238*` to `-1240*`.
 
 ### T11 Speed option inside a move
 
@@ -378,6 +421,10 @@ off; Travel at draw speed on; acceleration 50%; Return to start after plot on.
   the baseline. A refused syntax shows as a controller error.
 - **What we do with the result:** if one works, send speeds per move in mm/s and drop
   the external-speed shares and the % conversion (T15).
+- **Result 2026-12-08: no speed option works.** `, S=50` and `, SPEED=50` after the pose,
+  and `NEXT, S=50`, `S=50` and `NEXT, SPEED=50` as the move option, were all refused
+  with `0x80070057` (invalid argument) by the b-CAP server before any motion; no
+  controller error. Per-move speed stays the RobSlave speed share (`T0` Az).
 
 ## Not a robot test yet
 

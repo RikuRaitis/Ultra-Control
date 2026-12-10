@@ -117,7 +117,7 @@ class TestTab(QWidget):
             worker.test_motion_started.connect(self._motion_started)
             worker.test_finished.connect(self._finished)
             worker.state.connect(self._state)
-            worker.stale.connect(lambda: self._end("feedback lost"))
+            worker.stale.connect(lambda reason="": self._end(reason or "feedback lost"))
         self._update_buttons()
 
     # --- UI ---
@@ -447,6 +447,10 @@ class TestTab(QWidget):
         self.running = self.motion_started = None
         self.window.rate_requested.emit(self.window.rate.value())
         self._update_buttons()
+
+    def move_buttons(self):
+        """Buttons that move the arm (coloured red / green by the window)."""
+        return [self.move_s_button, self.chain_button, self.arc_button, self.return_button]
 
     def _update_buttons(self):
         window = self.window

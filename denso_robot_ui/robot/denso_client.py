@@ -34,6 +34,11 @@ class DensoRobotClient:
         self.acceleration = None
         # Unknown at start (another client may have set it): Auto resets it once.
         self._explicit_accel = True
+        # DENSO high path accuracy (RobSlave SetHighPathAccuracy): True / False = wanted
+        # mode, None = leave the controller as it is. The controller keeps the mode after a
+        # disconnect but it can't be read back, so it is sent once per connection.
+        self.high_path_accuracy = None
+        self._path_accuracy_sent = None
 
     def connect(self, ip, port):
         if self._client is not None:
@@ -106,6 +111,7 @@ class DensoRobotClient:
             self._run_speed = None
             self._splines.clear()
             self._explicit_accel = True  # Unknown after reconnect: Auto resets it once.
+            self._path_accuracy_sent = None  # Sent again on the next connection.
             LOG.info("Disconnected; socket closed")
         if errors:
             stop_note = " Stop NOT confirmed: use physical stop controls." if stop_error else ""
@@ -386,6 +392,17 @@ class DensoRobotClient:
         if now - state.get("checked", 0.0) < self.MOVING_CHECK_S:
             return state.get("moving", False)
         state["checked"] = now
+        # A controller error (for example 0x685B on the pendant, 2026-12-10) halts RobSlave:
+        # it never takes the waiting command, and MotionComp kept answering "moving", so the
+        # run hung without a message. A stopped RobSlave ends the wait at once.
+        try:
+            task = self._task_state()
+        except Exception:
+            task = None  # Unknown: MotionComp and the wait limit decide.
+        if task is not None and task not in (3, 4):
+            self._motion_uncertain = True
+            raise MotionUncertain(f"RobSlave stopped (@STATUS={task}), probably on a controller error; "
+                                  "check the pendant")
         try:
             state["moving"] = self._client.robot_execute(self._robot, "MotionComp") == 0
         except Exception:
@@ -574,7 +591,7 @@ class DensoRobotClient:
                     raise MotionRejected(f"Controller stayed busy for {self.QUEUE_WAIT_S:g} s after the arm "
                                          "stopped; continuous move not sent")
                 time.sleep(self.BUSY_RETRY_S)
-        except MotionRejected:
+        except (MotionRejected, MotionUncertain):
             raise
         except Exception as exc:
             raise MotionUncertain("Reading RobSlave's command variable failed; use Stop/physical controls") from exc
@@ -600,12 +617,27 @@ class DensoRobotClient:
                 self._rbs_put(f"J{self.RBS_END}", targets[:6])
                 self._rbs_put("T0", [self.RBS_MOVE_C, self.RBS_POSE_J, 0, self.RBS_VIA, 0, path,
                                      self.RBS_END, 1, speed, -1])
+            # RobSlave takes the command only when its previous pass move has started: it
+            # waits behind the running move, which may take longer than QUEUE_WAIT_S (a
+            # plot stopped on this, 2026-12-10). The limit counts once the arm has stopped.
+            deadline = time.monotonic() + self.QUEUE_WAIT_S
+            moving = {}
+            withdrawn = None
             while self._rbs_command_pending():
-                if cancelled() or self._stop_requested or time.monotonic() >= deadline:
+                stop = cancelled() or self._stop_requested
+                if not stop and self._still_moving(moving):
+                    deadline = time.monotonic() + self.QUEUE_WAIT_S
+                if stop or time.monotonic() >= deadline:
                     self._withdraw_arc()
-                    if self._rbs_command_pending():
-                        continue  # Taken meanwhile: it runs and the run's stop handles it.
-                    raise MotionRejected("Move withdrawn before RobSlave took it; no move sent")
+                    if not self._rbs_command_pending():
+                        raise MotionRejected("Move withdrawn before RobSlave took it; no move sent")
+                    # Taken meanwhile (it runs and the run's stop handles it), or T0 holds
+                    # a command the app does not know: never wait here without a limit.
+                    withdrawn = withdrawn or time.monotonic()
+                    if time.monotonic() - withdrawn >= self.SKIP_WAIT_S:
+                        self._motion_uncertain = True
+                        raise MotionUncertain("RobSlave neither took nor released the move; "
+                                              "use Stop/physical controls")
                 time.sleep(self.BUSY_RETRY_S)
             state = self._client.variable_getvalue(self._rbs_variable("I0"))
             for _ in range(20):  # RobSlave clears T0 just before it sets I0.
@@ -616,6 +648,8 @@ class DensoRobotClient:
         except MotionRejected:
             if not self._continuous:
                 self._motion_active = False  # Nothing was taken and nothing else runs.
+            raise
+        except MotionUncertain:
             raise
         except Exception as exc:
             self._motion_uncertain = True
@@ -767,7 +801,28 @@ class DensoRobotClient:
         if not isinstance(actual_speed, (int, float)) or not 0.1 <= actual_speed <= 100.0 \
                 or abs(actual_speed - speed) > 1e-3:
             raise MotionRejected("External speed verification failed; no move sent")
+        self._apply_path_accuracy()
         return actual_speed
+
+    # RobSlave extension commands (userextension.pac in the WINCAPS backup): 10086
+    # SetHighPathAccuracy runs LETENV 6,307,63 (vertical robot), 10087 resets it to 0. Both
+    # accepted on this RC7M with no error (probe, 2026-12-08); at 25% a 90° @P corner passed
+    # 5.31 mm from the corner instead of 5.79 mm. Effect on curves not measured yet.
+    RBS_HIGH_PATH_ACCURACY = {True: 10086, False: 10087}
+
+    def _apply_path_accuracy(self):
+        """Switch DENSO high path accuracy to `high_path_accuracy` before a move or run,
+        with the arm still (checked by the caller), when it differs from what was sent."""
+        wanted = self.high_path_accuracy
+        if wanted is None or bool(wanted) == self._path_accuracy_sent:
+            return
+        state = "on" if wanted else "off"
+        try:
+            self._rbs_run([self.RBS_HIGH_PATH_ACCURACY[bool(wanted)]] + [0] * 8 + [-1], lambda: False)
+        except MotionRejected as exc:
+            raise MotionRejected(f"RobSlave refused high path accuracy {state}; no move sent") from exc
+        self._path_accuracy_sent = bool(wanted)
+        LOG.info("High path accuracy %s (RobSlave SetHighPathAccuracy)", state)
 
     # --- Test tab: experimental commands (e.g. Move S) with unverified syntax ---
 

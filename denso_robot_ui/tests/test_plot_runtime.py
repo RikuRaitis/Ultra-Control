@@ -68,6 +68,19 @@ class PrecheckedMoveTests(unittest.TestCase):
         self.assertEqual(checker.validate_path.call_count, 2)
 
 
+class StopReasonTests(unittest.TestCase):
+    def test_a_controller_error_is_not_called_lost_feedback(self):
+        from denso_robot_ui.robot.motion import MotionUncertain
+
+        class Refused(Exception):
+            hresult = -2147467259  # 0x80004005: MotionComp refused (pendant 607D, 2026-12-10).
+        reason = RobotWorker.stop_reason
+        self.assertEqual(reason(Refused()), "controller error (HRESULT 0x80004005); check the pendant")
+        self.assertIn("RobSlave stopped", reason(MotionUncertain(
+            "Motion prerequisites lost: RobSlave not running (@STATUS=1); use Start RobSlave")))
+        self.assertEqual(reason(TimeoutError("b-CAP receive timed out")), "controller feedback lost")
+
+
 class LogFileTests(unittest.TestCase):
     def test_tests_do_not_write_the_application_log(self):
         self.assertNotEqual(logging_setup.LOG_FILE, logging_setup.LOG_DIR / "app.log")

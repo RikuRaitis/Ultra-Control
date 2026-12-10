@@ -166,6 +166,97 @@ class SplineClientTests(unittest.TestCase):
         self.assertGreater(len(self.commands()), before + len(following))
         self.assertEqual(self.commands()[-1][0], 1003)
 
+    def test_written_move_waits_while_robslave_runs_a_long_move(self):
+        """RobSlave takes a written Move S only once its previous pass move has started,
+        which can be longer than QUEUE_WAIT_S: no withdraw while the arm still moves."""
+        import threading
+        self.client.move_joints(self.points[-1], 10., path="spline", via=self.points)
+        following = [(np.array(p) + [0.8, 0.4, 0, 0, 0, 0]).tolist() for p in self.points]
+        self.client.prepare_spline(following)
+        self.comp = 0  # Still moving.
+        self.client.QUEUE_WAIT_S = 0.05
+        self.robslave.hold = True  # Written, but not taken yet.
+
+        def take():
+            self.values.update({"T0": [0.0] * 9 + [-1.0], "I0": 2})
+        release = threading.Timer(0.4, take)
+        release.start()
+        self.addCleanup(release.cancel)
+        self.client.queue_move(following[-1], self.points[-1], 10., path="spline", via=following, blend=True)
+        self.assertEqual(self.commands()[-1][0], 1003)
+        self.assertNotIn([0] * 9 + [-1], self.commands()[-1:])  # Not withdrawn.
+
+    def test_written_move_is_withdrawn_when_the_arm_has_stopped(self):
+        self.client.move_joints(self.points[-1], 10., path="spline", via=self.points)
+        following = [(np.array(p) + [0.8, 0.4, 0, 0, 0, 0]).tolist() for p in self.points]
+        self.client.prepare_spline(following)
+        self.client.QUEUE_WAIT_S = 0.05
+        self.robslave.hold = True
+        with self.assertRaises(MotionRejected):
+            self.client.queue_move(following[-1], self.points[-1], 10., path="spline", via=following, blend=True)
+        self.assertEqual(self.commands()[-1], [0] * 9 + [-1])
+
+    def test_controller_error_ends_the_wait_for_a_written_move(self):
+        """A controller error halts RobSlave while MotionComp still says moving (pendant
+        0x685B, 2026-12-10): the wait ends at once instead of hanging the run."""
+        self.client.move_joints(self.points[-1], 10., path="spline", via=self.points)
+        following = [(np.array(p) + [0.8, 0.4, 0, 0, 0, 0]).tolist() for p in self.points]
+        self.client.prepare_spline(following)
+        self.comp = 0  # Never reports complete.
+        self.robslave.hold = True
+        self.values["@STATUS"] = 1  # RobSlave halted.
+        with self.assertRaisesRegex(MotionUncertain, "RobSlave stopped"):
+            self.client.queue_move(following[-1], self.points[-1], 10., path="spline", via=following, blend=True)
+        self.assertTrue(self.client._motion_uncertain)
+
+    def test_stop_never_waits_without_limit_for_an_unknown_command(self):
+        self.client.move_joints(self.points[-1], 10., path="spline", via=self.points)
+        following = [(np.array(p) + [0.8, 0.4, 0, 0, 0, 0]).tolist() for p in self.points]
+        self.client.prepare_spline(following)
+        self.comp = 0
+        self.client.SKIP_WAIT_S = 0.2
+        real_put = self.robslave.put
+
+        def put(handle, value):  # T0 then holds a command the app does not know.
+            real_put(handle, value)
+            if handle == "T0":
+                self.values["T0"] = [999.0] + [0.0] * 8 + [-1.0]
+        self.wire.variable_putvalue.side_effect = put
+        with self.assertRaisesRegex(MotionUncertain, "neither took nor released"):
+            self.client.queue_move(following[-1], self.points[-1], 10., path="spline", via=following,
+                                   blend=True, cancelled=lambda: True)
+
+    def test_high_path_accuracy_is_switched_once_before_a_move(self):
+        self.client.high_path_accuracy = True
+        self.client.move_joints(self.points[1], 10., path="linear")
+        self.assertEqual(self.commands()[0], [10086] + [0] * 8 + [-1])  # Before the move.
+        self.client._motion_active = False  # The move finished.
+        before = len(self.commands())
+        self.client.move_joints(self.points[2], 10., path="linear")
+        self.assertNotIn(10086, [c[0] for c in self.commands()[before:]])  # Already on.
+        self.client._motion_active = False
+        self.client.high_path_accuracy = False
+        self.client.move_joints(self.points[3], 10., path="linear")
+        self.assertIn([10087] + [0] * 8 + [-1], self.commands())
+        self.client.disconnect()  # Unknown after a reconnect: sent again.
+        self.client.connect("fake", 5007)
+        self.client.move_joints(self.points[4], 10., path="linear")
+        self.assertEqual(self.commands()[-1], [10087] + [0] * 8 + [-1])
+
+    def test_refused_high_path_accuracy_sends_no_move(self):
+        self.client.high_path_accuracy = True
+        real_put = self.robslave.put
+
+        def refuse(handle, value):
+            real_put(handle, value)
+            if handle == "T0" and self.robslave.writes[-1][1][0] == 10086:
+                self.values["I0"] = -1
+        self.wire.variable_putvalue.side_effect = refuse
+        with self.assertRaisesRegex(MotionRejected, "high path accuracy on"):
+            self.client.move_joints(self.points[1], 10., path="linear")
+        self.wire.robot_move.assert_not_called()
+        self.assertFalse(self.client._motion_active)
+
     def test_robslave_that_stops_taking_commands_is_uncertain(self):
         self.robslave.hold = True  # Like a controller error: RobSlave no longer takes commands.
         self.client.QUEUE_WAIT_S = 0.05

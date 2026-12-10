@@ -46,10 +46,8 @@ class PointsTests(unittest.TestCase):
 
     def connect_with_motors(self):
         window = self.window
-        window.connection_button.click()
-        self.wait_for(lambda: window.have_state and window.slave_toggle.isChecked())
-        window.motor_toggle.click()
-        self.wait_for(lambda: not window.motor_pending and window.motor_toggle.isChecked())
+        window.execute_mode.click()  # Connects, starts RobSlave, motors on.
+        self.wait_for(lambda: window.have_state and window._robot_step is None and window.client._motors_on)
 
     def add_points(self):
         window = self.window
@@ -263,7 +261,7 @@ class PointsTests(unittest.TestCase):
         self.assertFalse(window.go_point.isEnabled())
         self.assertTrue(window.update_point.isEnabled())
         self.assertEqual([window.tabs.tabText(i) for i in range(window.tabs.count())],
-                         ["Angles && target", "Plotter", "Tool", "Points", "Test"])
+                         ["Angles && target", "Plotter", "Tool", "Points", "Poses", "Test"])
         self.assertIs(window.tabs.currentWidget(), window.joint_page)
 
 

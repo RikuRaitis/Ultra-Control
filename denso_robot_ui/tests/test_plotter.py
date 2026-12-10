@@ -97,18 +97,19 @@ class DrawingTests(unittest.TestCase):
         np.testing.assert_allclose(strokes[4], [[200, 0], [200, 10]], atol=1e-6)
 
     def test_binary_dxf_and_sample_files(self):
-        testdata = Path(__file__).resolve().parents[1] / "testdata"
+        testdata = Path(__file__).resolve().parents[2] / "testdata"
         binary = testdata / "ezdxf" / "bin_dxf_r12.dxf"
         self.assertTrue(binary.read_bytes().startswith(b"AutoCAD Binary DXF"))
         drawing = load_drawing(binary)
-        self.assertEqual(len(drawing.strokes), 3)
-        self.assertEqual(len(drawing.paths), 3)  # Exact free-curve segments too.
+        self.assertEqual(len(drawing.strokes), 1)  # Three lines meeting end to end: joined.
+        self.assertEqual(len(drawing.paths), 1)  # Exact free-curve segments too.
         with self.assertRaisesRegex(DrawingError, "No lines"):  # Binary, read, but only a TEXT.
             load_drawing(testdata / "ezdxf" / "bin_dxf_r2000.dxf")
-        # Every sample with lines loads (from ezdxf, MIT, and an involute gear, CC0).
-        for name, strokes in (("ezdxf/forms.dxf", 40), ("ezdxf/usa.dxf", 59), ("ezdxf/POLI-ALL210_12.DXF", 30),
-                              ("ezdxf/6_closed_loop_with_arcs.dxf", 11), ("ezdxf/AC1003_LINE_Example.dxf", 22),
-                              ("involute-gear-20-teeth.dxf", 410)):
+        # Every sample with lines loads (from ezdxf, MIT, and an involute gear, CC0). Lines
+        # meeting end to end are one line: the gear's 410 entities are its outline and bore.
+        for name, strokes in (("ezdxf/forms.dxf", 40), ("ezdxf/usa.dxf", 56), ("ezdxf/POLI-ALL210_12.DXF", 30),
+                              ("ezdxf/6_closed_loop_with_arcs.dxf", 1), ("ezdxf/AC1003_LINE_Example.dxf", 2),
+                              ("involute-gear-20-teeth.dxf", 2)):
             self.assertEqual(len(load_drawing(testdata / name).strokes), strokes, name)
 
     def test_load_errors(self):
@@ -315,7 +316,13 @@ class PlotterTabTests(unittest.TestCase):
         self.window.execute.click()
         self.assertIsNotNone(plotter.sim)
         self.assertEqual(self.window.execute.text(), "Stop")
+        # Progress over the bottom of the 3D view: percent and time remaining.
+        self.wait_for(lambda: not plotter.progress.isHidden(), timeout=5)
+        self.assertRegex(plotter.progress.label.text(), r"^Simulation \d+ % · \d+:\d\d remaining$")
+        bottom = plotter.progress.geometry().bottom()
+        self.assertGreater(bottom, self.window.robot_view.view.height() - 30)
         self.wait_for(lambda: plotter.sim is None, timeout=20)
+        self.assertTrue(plotter.progress.isHidden())
         self.assertEqual(plotter.track_status.text(),
                          f"Simulation complete in {plotter.timeline.total_s:.1f} s (estimated plot time).")
         self.assertTrue(view.plotter_items["sim_trail"].visible())
@@ -364,6 +371,48 @@ class PlotterTabTests(unittest.TestCase):
         np.testing.assert_allclose([view.target[n] for n in names], target, atol=1e-9)
         plotter.place_spins["x"].setValue(310)
         self.assertEqual(plotter.search_label.text(), "")
+
+    def test_saved_toolpath_is_reused_while_nothing_changes(self):
+        plotter = self.plotter
+        plotter.load_file(str(self.svg))
+        plotter.generate_track()
+        self.wait_for(lambda: plotter.worker is None, timeout=90)
+        self.assertTrue(plotter.solution.reachable, plotter.track_status.text())
+        solved = plotter.solution
+        saved = plotter.settings()["PLOTTER_TOOLPATH"]
+        self.assertIsInstance(saved["joints"], str)
+        with patch.object(config, "PLOTTER_TOOLPATH", saved, create=True):
+            plotter.place_spins["x"].setValue(310)  # Changed and back: the same toolpath again.
+            plotter.place_spins["x"].setValue(300)
+            self.assertIsNone(plotter.solution)
+            plotter.generate_track()
+            self.assertIsNone(plotter.worker)  # Nothing solved.
+            self.assertIn("restored from settings", plotter.track_status.text())
+            np.testing.assert_array_equal(plotter.solution.joints, solved.joints)
+            self.assertEqual(plotter.solution.pen_angle_deg, solved.pen_angle_deg)
+            self.assertTrue(plotter.can_simulate())
+            # Another placement solves again; at startup (saved only) nothing is solved.
+            plotter.place_spins["x"].setValue(310)
+            plotter.generate_track(saved_only=True)
+            self.assertIsNone(plotter.worker)
+            self.assertIsNone(plotter.solution)
+            plotter.generate_track()
+            self.assertIsNotNone(plotter.worker)
+            plotter.generate_or_cancel()
+            self.wait_for(lambda: plotter.worker is None, timeout=30)
+        self.assertIsNone(plotter.settings()["PLOTTER_TOOLPATH"])  # No current toolpath: none saved.
+
+    def test_turning_the_guard_on_drops_an_unchecked_toolpath(self):
+        plotter, window = self.plotter, self.window
+        window.self_collision_guard.setChecked(False)
+        plotter.load_file(str(self.svg))
+        plotter.generate_track()
+        self.wait_for(lambda: plotter.worker is None, timeout=90)
+        self.assertTrue(plotter.solution.reachable)
+        self.assertFalse(plotter.solution.collision_checked)
+        window.self_collision_guard.setChecked(True)  # Free curves would be refused mid-plot.
+        self.assertIsNone(plotter.solution)
+        self.assertIn("generate the toolpath again", plotter.track_status.text())
 
     def test_unreachable_track_is_reported(self):
         plotter = self.plotter
@@ -489,7 +538,10 @@ class PlotterTabTests(unittest.TestCase):
         self.assertFalse(plotter.can_plot())
         self.wait_for(lambda: window.sequence is None, timeout=60)
         self.assertEqual(plotter.track_status.text(), "Move to plot start complete")
-        self.assertEqual(paths, ["joint"])
+        # Up, across and down (plotter/start_path.py); the crossing is a joint move.
+        to_start = list(paths)
+        self.assertIn("joint", to_start)
+        self.assertLessEqual(set(to_start), {"joint", "linear"})
         np.testing.assert_allclose(window.snapshot.joints, plotter.solution.joints[0], atol=0.1)
         view = self.window.robot_view
         view.set_view_mode("2d")  # Straight down at the paper, fitted to the drawing.
@@ -512,12 +564,18 @@ class PlotterTabTests(unittest.TestCase):
         plotter.plot_or_stop()
         self.assertTrue(plotter.plotting)
         self.assertFalse(plotter.setup_boxes[1].isEnabled())
-        self.wait_for(lambda: window.sequence is None, timeout=120)
+        self.assertRegex(plotter.progress.label.text(), r"^Plot \d+ % · \d+:\d\d remaining$")
+        self.assertFalse(plotter.progress.isHidden())
+        shown = []
+        self.wait_for(lambda: shown.append(plotter.progress.bar.value()) or window.sequence is None, timeout=120)
+        self.assertGreater(max(shown), 0)
+        self.assertEqual(shown, sorted(shown))  # Never goes back during the run.
+        self.assertTrue(plotter.progress.isHidden())
         self.assertRegex(plotter.track_status.text(), r"^Plot complete in \d+\.\d s$")
         # Already at the start, so the plot is only linear moves: approach, pen down, the
         # rectangle's four sides and the final lift. The square ends above its start, so
         # there is no move back to the start.
-        self.assertEqual(paths, ["joint"] + ["linear"] * 7)
+        self.assertEqual(paths, to_start + ["linear"] * 7)
         np.testing.assert_allclose(window.snapshot.joints, plotter.solution.joints[0], atol=0.1)
         self.assertTrue(plotter.setup_boxes[1].isEnabled())
         self.assertTrue(self.window.robot_view.plotter_items["sim_trail"].visible())
@@ -538,10 +596,16 @@ class PlotterTabTests(unittest.TestCase):
         self.assertTrue(plotter.start_button.isEnabled())  # No robot needed in Simulate.
         sent = []
         window.move_requested.connect(lambda *args: sent.append(args))
+        window.preview_rate = 20.0  # Play the travel quickly.
+        previous = [s.value() for s in window.joint_spins]
         plotter.start_button.click()
         start = plotter.robot_moves(plotter.solution)[0].joints
         np.testing.assert_allclose([s.value() for s in window.joint_spins], start, atol=0.01)
+        # The target robot travels there (up, across, down), as the arm would; no jump.
+        self.assertIsNotNone(window._preview_move)
         names = [f"joint{i}" for i in range(1, 7)]
+        np.testing.assert_allclose(window._preview_move["planned"][0][0][0], previous, atol=0.01)
+        self.wait_for(lambda: window._preview_move is None, timeout=30)
         np.testing.assert_allclose([window.robot_view.target[n] for n in names], start, atol=0.01)
         self.assertEqual(sent, [])
         self.assertIsNone(window.sequence)
@@ -636,7 +700,7 @@ class PlotterTabTests(unittest.TestCase):
         # The 3D view marks where one line flows into the next without stopping.
         self.assertTrue(window.robot_view.plotter_items["joins"].visible())
         plotter.plot_or_stop()
-        self.assertIn("continuous", window.recent_messages[-1])
+        self.assertTrue(any("continuous" in text for text in window.recent_messages))
         self.wait_for(lambda: window.sequence is None, timeout=120)
         self.assertRegex(plotter.track_status.text(), r"^Plot complete in \d+\.\d s$")
         # Every blended move was sent with pass motion. Moves after a blended one are queued
@@ -746,13 +810,18 @@ class PlotterTabTests(unittest.TestCase):
         self.assertEqual((tab.draw_speed.value(), tab.travel_speed.value(), tab.plot_acceleration.value()),
                          (200.0, 400.0, 0.0))
         self.assertEqual(tab.draw_speed.suffix(), " mm/s")
-        self.assertTrue(tab.travel_speed.isEnabled())
-        tab.same_speed.setChecked(True)
-        self.assertFalse(tab.travel_speed.isEnabled())
-        self.assertEqual(tab.travel_speed.value(), 200.0)
+        self.assertFalse(tab.travel_at_draw_speed())
+        tab.travel_speed.setValue(tab.travel_speed.minimum())  # Below its lowest speed: "Draw speed".
+        self.assertTrue(tab.travel_at_draw_speed())
+        self.assertEqual(tab.travel_speed.text(), "Draw speed")
         tab.draw_speed.setValue(120)
         self.assertEqual(tab.speed_percents()[:2], (15.0, 15.0))
         self.assertTrue(tab.settings()["PLOTTER_SAME_SPEED"])
+        tab.speed_units.setCurrentIndex(tab.speed_units.findData("%"))  # Stays Draw speed in %.
+        self.assertTrue(tab.travel_at_draw_speed())
+        tab.travel_speed.stepUp()
+        self.assertFalse(tab.travel_at_draw_speed())
+        self.assertFalse(tab.settings()["PLOTTER_SAME_SPEED"])
 
     def test_move_types_are_checkboxes(self):
         plotter = self.plotter
@@ -785,11 +854,24 @@ class PlotterTabTests(unittest.TestCase):
                 finally:
                     window.close()
 
-    def test_advanced_settings_are_folded_away(self):
+    def test_tab_layout(self):
+        """Layout, Toolpath (buttons, then speeds) and a plain Advanced settings box (2026-12-10)."""
         plotter = self.plotter
-        self.assertFalse(plotter.advanced.isVisibleTo(plotter))
-        plotter.advanced_button.click()
+        layout_box, speeds, advanced = plotter.setup_boxes
+        self.assertEqual((layout_box.title(), advanced.title()), ("Layout", "Advanced settings"))
+        for widget in (plotter.place_spins["x"], plotter.scale, plotter.tolerance, plotter.pen_axis,
+                       plotter.zero_button, plotter.z_row):
+            self.assertTrue(layout_box.isAncestorOf(widget))
+        toolpath = plotter.generate_button.parentWidget()
+        self.assertEqual(toolpath.title(), "Toolpath")
+        self.assertTrue(toolpath.isAncestorOf(speeds) and speeds.isAncestorOf(plotter.draw_speed))
+        for widget in (plotter.travel_lift, plotter.start_lift, plotter.commands_button, plotter.show_search):
+            self.assertTrue(plotter.advanced.isAncestorOf(widget))
         self.assertTrue(plotter.advanced.isVisibleTo(plotter))
+        # Toolpath messages go to the status bar (and the log), not the tab.
+        self.assertFalse(plotter.track_status.isVisibleTo(plotter))
+        plotter.track_status.setText("Toolpath test message")
+        self.assertIn("Toolpath test message", self.window.status_message.text())
         self.assertTrue(plotter.curves.isVisibleTo(plotter) and plotter.continuous.isVisibleTo(plotter))
         plotter.place_spins["z"].setValue(109.2)
         self.assertAlmostEqual(plotter.place_spins["z"].value(), 109.2)

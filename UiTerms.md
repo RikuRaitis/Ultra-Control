@@ -84,6 +84,22 @@ usual one in robotics, CNC or plotting, propose the usual term (and why) before 
 | Plotter | Travel at draw speed (checkbox) | Plain; plotter and CNC software use "travel" for pen-up (rapid) moves. |
 | View panel | Acceleration (toolpath layer) | Plain; colours the planned toolpath by acceleration, black to red. |
 
+## Added (2026-12-10)
+
+| Where | Text | Why |
+|---|---|---|
+| 3D view | Plot / Simulation 42 % · 1:35 remaining (progress bar at the bottom) | "Time remaining" as in CNC controls and 3D-printer hosts; from the plot time estimate. |
+| Plotter | Toolpath restored from settings | Says the saved toolpath was reused because nothing changed; nothing was solved. |
+| Motion | High path accuracy (checkbox) | DENSO's own name for the mode (SetHighPathAccuracy, "high path accuracy control"). |
+| Poses (tab), Pose 1–4 (blue buttons under Simulate / Jog / Execute), From target / From actual | Requested as "Quick pose". "Pose" is this app's term for a set of joint angles (glossary); robot pendants call these preset or home positions. Proposed: "Poses"; to confirm with the user. |
+| Angles & target: +10 / +1 / −1 / −10 (jog step buttons) | Jog increments, as on a teach pendant; unit mm or ° from the row. |
+| Plotter: Layout (box) | Requested; the drawing, its placement, tolerance and pen axis (CAM "layout"). |
+| Plotter: Calibrate (box) | Requested; paper height and Touch off. |
+| Plotter: Travel speed → Draw speed (below its lowest speed) | Replaces the "Travel at draw speed" checkbox; says which speed travel uses. |
+| Connection and status: Simulate / Execute; Execute · Motors off, Execute · RobSlave stopped, Execute · Safety blocked, Execute · not connected (yellow) | Replaces the Motors, RobSlave and Safety controls: Execute connects, starts RobSlave and turns the motors on; the yellow text says what dropped. |
+| Connection and status: Jog (checkbox, with Execute) | Was the third mode button; "jog" stays the robot term for sending target changes straight away. |
+| Plotter: Calibrate box and Plot box removed (2026-12-10, later) | Paper height and Touch off are in Layout; plot speeds are in Toolpath, under its buttons. |
+
 The old main window (`ui/main_window.py`: "Motion Control", "Move Targets", "Robot State")
 is only used by `test_gui`. It can be removed rather than renamed.
 

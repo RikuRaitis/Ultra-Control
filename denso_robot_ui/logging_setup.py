@@ -7,7 +7,7 @@ import sys
 import threading
 import time
 
-LOG_DIR = Path(__file__).resolve().parent / "logs"
+LOG_DIR = Path(__file__).resolve().parents[1] / "logs"  # Working folder root.
 # Tests set ULTRA_CONTROL_LOG_FILE (denso_robot_ui/tests/__init__.py) so that their
 # windows, mock robots and subprocesses never write into the application's log.
 LOG_FILE = Path(os.environ.get("ULTRA_CONTROL_LOG_FILE") or LOG_DIR / "app.log")

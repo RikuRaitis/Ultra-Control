@@ -1,5 +1,5 @@
 """Reusable value row: name, limits, a slider with an "actual" marker, target and actual
-boxes and a reset-to-actual button.
+boxes, optional jog step buttons (+10, +1, −1, −10) and a reset-to-actual button.
 
 The mouse wheel changes a value only with Ctrl (small step) or Shift (big step); without
 a modifier the wheel scrolls the surrounding scroll area.
@@ -7,13 +7,14 @@ a modifier the wheel scrolls the surrounding scroll area.
 from __future__ import annotations
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QPainter, QPen
+from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (QDoubleSpinBox, QFrame, QHBoxLayout, QLabel, QLineEdit, QSlider, QStyle,
                                QStyleOptionSlider, QToolButton)
 
 ACTUAL_COLOR = QColor(255, 159, 26)  # The live robot's value on the slider.
 GROOVE_COLOR = QColor(150, 150, 158)
 RESET_WIDTH = 24
+JOG_STEPS = (10.0, 1.0, -1.0, -10.0)  # Jog step buttons, left of reset (mm or °).
 SLIDER_MIN_WIDTH = 60
 ROW_SPACING = 4
 
@@ -54,6 +55,7 @@ def wheel_steps(widget, event):
 
 class ModifierSpinBox(QDoubleSpinBox):
     """Spin box whose wheel only changes the value with Ctrl (small) or Shift (big step)."""
+    wheel_needs_modifier = True  # ui/wheel_guard.py: Ctrl / Shift + wheel works without a click.
 
     def __init__(self, small_step, big_step, parent=None):
         super().__init__(parent)
@@ -73,6 +75,7 @@ class ModifierSpinBox(QDoubleSpinBox):
 class MarkerSlider(QSlider):
     """Horizontal slider without the filled part, with an optional marker (the actual
     value) drawn under the handle and taller than it, so it shows when they overlap."""
+    wheel_needs_modifier = True
 
     def __init__(self, small_step, big_step, parent=None):
         super().__init__(Qt.Horizontal, parent)
@@ -152,9 +155,10 @@ class AxisRow(QFrame):
     values to the slider's integer steps.
     """
     reset_requested = Signal()   # Set the target to the actual value.
+    step_requested = Signal(float)  # A jog step button: move by this much (row units).
 
     def __init__(self, name, low, high, *, decimals=2, suffix="", scale=1.0, small_step=1.0,
-                 big_step=10.0, limit_suffix="", name_width=None, linked=False, parent=None):
+                 big_step=10.0, limit_suffix="", name_width=None, linked=False, steps=(), parent=None):
         super().__init__(parent)
         self.setObjectName("axisRow")
         self.scale = float(scale)
@@ -194,10 +198,14 @@ class AxisRow(QFrame):
         self.reset.setEnabled(False)
         self.reset.setFixedWidth(RESET_WIDTH)
         self.reset.clicked.connect(self.reset_requested.emit)
+        unit = suffix.strip()
+        self.step_buttons = [step_button(step, f"{name} {step:+g} {unit}") for step in steps]
+        for button, step in zip(self.step_buttons, steps):
+            button.clicked.connect(lambda _=False, value=step: self.step_requested.emit(value))
         for widget in (self.name_label, self.minimum_label):
             layout.addWidget(widget)
         layout.addWidget(self.slider, 1)
-        for widget in (self.maximum_label, self.spin, self.actual, self.reset):
+        for widget in (self.maximum_label, self.spin, self.actual, *self.step_buttons, self.reset):
             layout.addWidget(widget)
         self._limits_width = 2 * (limit_width + layout.spacing())
         if linked:  # The row keeps its slider and box in step itself.
@@ -245,12 +253,25 @@ class AxisRow(QFrame):
 
 
 
+def step_button(step, name):
+    """A jog step button as wide as the reset button: "+10", "+1", "−1", "−10"."""
+    button = QToolButton()
+    button.setText(f"{'+' if step > 0 else '−'}{abs(step):g}")
+    font = QFont(button.font())
+    font.setPointSizeF(max(6.5, font.pointSizeF() - 1.5))
+    button.setFont(font)
+    button.setFixedWidth(RESET_WIDTH)
+    button.setAccessibleName(f"Jog {name}")
+    button.setToolTip(f"Jog {name}")
+    return button
+
+
 class AxisHeader(QFrame):
     """A line that lines up with AxisRow columns: a title where the row names are, an
     optional widget over the target and actual boxes, and an optional button in the
     reset column."""
 
-    def __init__(self, title, widget=None, button=None, parent=None):
+    def __init__(self, title, widget=None, button=None, step_columns=len(JOG_STEPS), parent=None):
         super().__init__(parent)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(4, 1, 4, 1)
@@ -261,6 +282,7 @@ class AxisHeader(QFrame):
         if widget is not None:
             widget.setFixedWidth(2 * value_box_width(self) + ROW_SPACING)
             layout.addWidget(widget)
+        layout.addSpacing(step_columns * (RESET_WIDTH + ROW_SPACING))  # Over the jog step buttons.
         if button is not None:
             button.setFixedWidth(RESET_WIDTH)
             layout.addWidget(button)

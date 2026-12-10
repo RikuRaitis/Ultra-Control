@@ -1,30 +1,52 @@
-
------------------------------------------------------------
-
-Re-design plotter tab UI
-- 
-
------------------------------------------------------------
-
-
-Clean up UI & simplify usage
+Commit everything (including ToDo.txt) and push to remote
 
 -------------------------------------------------------------
 
-Add settings and logging into file
+Do a full code review, check at least
+- if we have any dead code and files
+- Possible bugs
+- Is there re-factoring needs?
+- Anywhere to speedup the startup or executions (performance optimisation)
+
+Fix trvial bugs inmediately and write report of other findings to Code_review.md
 
 -------------------------------------------------------------
 
-Add tool support
+Why do we need to test different pen axis angles during track genereation. It doesn´t need to be locked angle, it can change freely during the plotting.
+
+What it takes to let the angle change freely?
+Give the controller the pen as its tool. Then it moves the pen tip along the line itself, whatever the wrist does. This changes a setting on the controller, so it's your call. I haven't checked how RobSlave uses the controller's tool setting; that would be the first robot test.
+Choose the angle at each waypoint while generating the track, so the wrist moves as little as possible. This replaces the 24-angle search with one pass, which would probably also make Generate faster.
+Test on the robot that the tip stays on the line in Move L, C and S while the wrist turns.
+
+Unknowns for the first robot tests
+
+Whether RobSlave's moves use the tool we set, or always the flange.
+That position readings will change to the pen tip once a tool is active. Several parts of the app read positions and would need updating.
+How Move S behaves with joint-type points (we send those today) when a tool is active. We'd probably switch the free curves to position-type points.
+All three can be answered with short tests: set the tool, run one Move L and one Move S with the angle changing, and see whether the pen stays on the line.
+
 
 -------------------------------------------------------------
 
-Pen plotter
-- Working area box visualisation box
-- New mode for movement directly from point to point, not in arch
+Can we release the motors and adjust pose by using hands?
 
 -------------------------------------------------------------
 
-Setup ChatGPT so that context and files can be seen both COdex and ChatGPT
+Does the acceleration settings have impcat when drawing free curves (Move S)? Does the "Stop at corners sharper than" setting have impcat when using free curves?
+
+How do we transfer the lines from SVG/DXF to moves? Is "Accuracy" setting used in this conversion? Is it used only in some cases (e.g. when generating lines or arches only)? Why cannot we just directy (without any error) convert the segments to moves?
+
+Are we using grid when generating moves? Cannot we use the numerical targets from SVG/DXF files directly?
+
+-------------------------------------------------------------
+
+Are we still using b-cap library and roboslave for something or are those unused at the moment?
+
+-------------------------------------------------------------
+
+Are we using grid when generating moves? Cannot we use the numerical targets from SVG/DXF files directly?
+
+-------------------------------------------------------------
 
 -------------------------------------------------------------

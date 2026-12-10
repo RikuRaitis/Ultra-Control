@@ -120,8 +120,8 @@ class AnglesTabTests(unittest.TestCase):
         while not window.have_state and time.monotonic() < deadline:
             self.app.processEvents(); time.sleep(0.01)
         self.assertTrue(window.have_state)
-        for button in (window.motor_toggle, window.slave_toggle, window.test_tab.probe_button,
-                       window.test_tab.info_button, window.plotter.start_button):
+        # (Go to start works in Simulate: it plays the move on the target robot.)
+        for button in (window.test_tab.probe_button, window.test_tab.info_button):
             self.assertFalse(button.isEnabled(), button.text())
         moves = []
         window.move_requested.connect(lambda *args: moves.append(args))
@@ -144,12 +144,16 @@ class AnglesTabTests(unittest.TestCase):
         window.tabs.setCurrentWidget(window.points_page)
         self.assertTrue(window.speed.isEnabled())
         window.tabs.setCurrentWidget(window.joint_page)
-        window.execute_mode.click()
+        window.execute_mode.click()  # Starts RobSlave and turns the motors on.
         self.assertFalse(window.simulate_mode.isChecked())
+        deadline = time.monotonic() + 10
+        while window._robot_step is not None and time.monotonic() < deadline:
+            self.app.processEvents(); time.sleep(0.01)
+        self.assertTrue(window.client._motors_on and window.client._robs_slave_running)
+        self.assertEqual(window.execute_mode.text(), "Execute")  # Green: ready.
         self.assertTrue(window.execute.isEnabled())
         self.assertEqual((window.execute.text(), window.execute.width()), ("Execute", execute_width))
         self.assertIs(window.self_collision_guard.parentWidget(), window.simulate_mode.parentWidget())
-        self.assertTrue(window.slave_toggle.isEnabled() or window.motor_toggle.isEnabled())
 
     def test_restriction_kept_by_the_wrist_for_j1_to_j3(self):
         window, view = self.window, self.window.robot_view
@@ -199,6 +203,8 @@ class AnglesTabTests(unittest.TestCase):
         window.move_requested.connect(lambda *args: moves.append(args))
         self.assertFalse(window.live_mode.isEnabled())  # Not connected.
         self.connect()
+        self.assertFalse(window.live_mode.isEnabled())  # Jog needs Execute.
+        window.execute_mode.setChecked(True)
         window.tabs.setCurrentWidget(window.points_page)
         self.assertFalse(window.live_mode.isEnabled())
         window.tabs.setCurrentWidget(window.joint_page)
@@ -220,7 +226,8 @@ class AnglesTabTests(unittest.TestCase):
         np.testing.assert_allclose(after * 1000, before * 1000 - [0, 0, 20], atol=0.05)
         self.assertEqual(len(moves), 2)
         window.tabs.setCurrentWidget(window.tool_page)
-        self.assertTrue(window.simulate_mode.isChecked())  # Leaving the two tabs ends Live.
+        self.assertFalse(window.live_mode.isChecked())  # Leaving the two tabs ends Jog.
+        self.assertTrue(window.execute_mode.isChecked())
         self.assertFalse(window.live_mode.isEnabled())
 
     def test_plotter_paper_z_row_shows_the_pen_tip(self):
@@ -458,6 +465,7 @@ class AnglesTabTests(unittest.TestCase):
     def test_jog_button_is_stop_while_moving(self):
         window = self.window
         self.connect()
+        window.execute_mode.setChecked(True)
         window.live_mode.click()
         self.assertFalse(window.execute.isEnabled())  # Jog: moves go by themselves.
         window.joint_spins[0].setValue(window.joint_spins[0].value() + 20)

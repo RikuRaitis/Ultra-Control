@@ -1,0 +1,81 @@
+"""Safe way to the plot's start pose: straight up, across at a safe height, straight down.
+
+A single joint move (PTP) from wherever the arm is to the start pose turns every joint at a
+steady rate, so the pen tip follows a curve that can sag below both ends: with the pen near
+the paper or a large wrist turn it went below the paper (user, 2026-12-10). Here the pen first
+rises along the paper normal (linear move, orientation unchanged), crosses with a joint move
+between two poses at the same height, and comes straight down onto the start pose. The joint
+move is sampled with the robot model; if the pen would dip below the safe height anywhere, the
+crossing height is raised.
+"""
+from __future__ import annotations
+
+import numpy as np
+
+NAMES = [f"joint{i}" for i in range(1, 7)]
+MIN_LEG_MM = 0.5         # Legs shorter than this are left out.
+HEIGHT_STEP_MM = 10.0    # The crossing height is raised in these steps.
+MAX_HEIGHT_MM = 150.0    # Highest crossing above the paper tried.
+SAMPLES = 60             # Points checked along the joint move.
+IK_POSITION_M = 1e-4     # A lifted pose must hit its point within 0.1 mm ...
+IK_ROTATION_DEG = 0.05   # ... and keep the orientation.
+
+
+class NoSafeStart(ValueError):
+    """No crossing height up to MAX_HEIGHT_MM keeps the pen above the safe height."""
+
+
+def start_moves(model, tool_offset_m, from_joints, start_joints, normal, paper_point_mm, joint_limits,
+                safe_height_mm):
+    """Moves from `from_joints` to `start_joints`: a list of (joints, path, label), path
+    "linear" or "joint". `normal` is the paper's upward unit normal, `paper_point_mm` a
+    point on the paper. Raises NoSafeStart when no crossing height works."""
+    normal = np.asarray(normal, float) / np.linalg.norm(normal)
+    paper = np.asarray(paper_point_mm, float)
+    offset = np.asarray(tool_offset_m, float)
+    limits = [joint_limits.get(f"J{i}", (-360.0, 360.0)) for i in range(1, 7)]
+
+    def height(joints):
+        tip = model.tcp_pose(dict(zip(NAMES, joints[:6])), offset)[:3, 3] * 1000.0
+        return float((tip - paper) @ normal)
+
+    def lifted(joints, to_height):
+        """The pose with the same orientation and the pen at `to_height`, or None."""
+        rise = to_height - height(joints)
+        if abs(rise) < MIN_LEG_MM:
+            return np.asarray(joints[:6], float)
+        flange = model.tcp_pose(dict(zip(NAMES, joints[:6])))
+        target = flange[:3, 3] + normal * rise / 1000.0
+        solved, position_error, rotation_error = model.solve_flange_pose(joints[:6], target, flange[:3, :3])
+        if position_error > IK_POSITION_M or rotation_error > IK_ROTATION_DEG:
+            return None
+        if any(not low <= value <= high for value, (low, high) in zip(solved, limits)):
+            return None
+        return np.asarray(solved, float)
+
+    def lowest(a, b):
+        return min(height(a + (b - a) * t) for t in np.linspace(0.0, 1.0, SAMPLES))
+
+    current = np.asarray(from_joints[:6], float)
+    start = np.asarray(start_joints[:6], float)
+    safe = max(safe_height_mm, height(start) - MIN_LEG_MM)
+    crossing = max(height(start), safe)
+    while crossing <= MAX_HEIGHT_MM + 1e-9:
+        # An arm already above the crossing height is not lowered first: it crosses down to
+        # the pose above the start, and only the samples between are checked.
+        up = current if height(current) >= crossing - MIN_LEG_MM else lifted(current, crossing)
+        above = lifted(start, crossing)
+        if up is not None and above is not None and lowest(up, above) >= safe - MIN_LEG_MM:
+            moves = []
+            if height(up) - height(current) >= MIN_LEG_MM:
+                moves.append((up.tolist(), "linear", "lift"))
+            if np.abs(above - up).max() > 1e-6:
+                moves.append((above.tolist(), "joint", "travel to start"))
+            if height(above) - height(start) >= MIN_LEG_MM:
+                moves.append((start.tolist(), "linear", "start position"))
+            elif moves:
+                moves[-1] = (start.tolist(), moves[-1][1], "start position")
+            return moves or [(start.tolist(), "joint", "start position")]  # Already there.
+        crossing = max(crossing + HEIGHT_STEP_MM, safe)
+    raise NoSafeStart(f"No path to the start keeps the pen {safe_height_mm:.0f} mm above the paper "
+                      f"(tried up to {MAX_HEIGHT_MM:.0f} mm); move the arm up first")
