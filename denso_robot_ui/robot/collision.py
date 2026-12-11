@@ -2,9 +2,10 @@
 
 The supplied URDF's collision mesh files are absent. Convex envelopes are built
 from the full visual meshes instead; they can reject clear poses near concave
-surfaces. Adjacent links share joints and are excluded. Tooling, surroundings
-and the controller's actual trajectory are not modelled: joint moves are sampled
-as joint interpolation, linear moves as a straight J6-flange line.
+surfaces. Adjacent links share joints and are excluded. The tool is a box on the
+flange (Tool tab, set_tool_box; until there is a 3D model of the pen holder);
+surroundings and the controller's actual trajectory are not modelled: joint moves
+are sampled as joint interpolation, linear moves as a straight J6-flange line.
 """
 from dataclasses import dataclass
 from itertools import combinations, product
@@ -12,6 +13,28 @@ from itertools import combinations, product
 import numpy as np
 
 from .motion import MotionRejected
+
+TOOL_LINK = "tool0"  # The flange frame; the tool box is fixed to it.
+# Tool box defaults (mm, flange frame; the pen points along +X): from the flange axis 90 mm
+# back (X up) and 80 mm towards the pen tip (X down), 50 mm wide (Y, centred), 60 mm out
+# from the flange face (Z); moved by the x/y/z offsets. User's pen holder, 2026-12-11.
+TOOL_BOX_MM = {"x_up": 90.0, "x_down": 80.0, "y": 50.0, "z": 60.0, "x_offset": 0.0, "y_offset": 0.0, "z_offset": 0.0}
+
+
+def pairs_text(pairs):
+    """Colliding pairs for messages: "link4 / tool box, ..."."""
+    name = lambda link: "tool box" if link == TOOL_LINK else link
+    return ", ".join(f"{name(a)} / {name(b)}" for a, b in pairs)
+
+
+def tool_box_corners_mm(box):
+    """The 8 corners (mm, flange frame) of a tool box dict (TOOL_BOX_MM keys); None: no box."""
+    if not box:
+        return None
+    box = {**TOOL_BOX_MM, **box}
+    low = np.array([-box["x_up"] + box["x_offset"], -box["y"] / 2 + box["y_offset"], box["z_offset"]])
+    high = np.array([box["x_down"] + box["x_offset"], box["y"] / 2 + box["y_offset"], box["z"] + box["z_offset"]])
+    return np.array(list(product(*zip(low, high))), dtype=float)
 
 
 @dataclass(frozen=True)
@@ -62,10 +85,40 @@ class SelfCollisionChecker:
         if any(not np.isfinite(box.center).all() or not np.isfinite(box.half_size).all()
                for box in self.boxes):
             raise ValueError("Self-collision geometry is invalid")
-        adjacent = {frozenset((joint.parent, joint.child)) for joint in model.joints}
-        self.pairs = [(a, b) for a, b in combinations(range(len(self.boxes)), 2)
-                      if self.boxes[a].link != self.boxes[b].link
-                      and frozenset((self.boxes[a].link, self.boxes[b].link)) not in adjacent]
+        self._adjacent = {frozenset((joint.parent, joint.child)) for joint in model.joints}
+        self._adjacent.add(frozenset(("link6", TOOL_LINK)))  # The tool is mounted on the flange.
+        self._ConvexHull = ConvexHull
+        self.tool_box_mm = None
+        self._geometry = (self.boxes, self._pairs(self.boxes))
+
+    @property
+    def pairs(self):
+        return self._geometry[1]
+
+    def _pairs(self, boxes, skip=()):
+        skip = self._adjacent | set(skip)
+        return [(a, b) for a, b in combinations(range(len(boxes)), 2)
+                if boxes[a].link != boxes[b].link
+                and frozenset((boxes[a].link, boxes[b].link)) not in skip]
+
+    def set_tool_box(self, box_mm):
+        """Check the tool as a box on the flange (TOOL_BOX_MM keys, mm), or None for no tool.
+        Safe while another thread checks: the geometry is swapped in one assignment."""
+        boxes = [box for box in self._geometry[0] if box.link != TOOL_LINK]
+        corners = tool_box_corners_mm(box_mm)
+        skip = ()
+        if corners is not None:
+            # link5 lies behind the flange face (flange z <= 0) and J6 turns about the flange
+            # axis, so a box on the face's pen side can never reach it; the padding would.
+            if corners[:, 2].min() >= 0.0:
+                skip = (frozenset(("link5", TOOL_LINK)),)
+            points = corners / 1000.0
+            low, high = points.min(axis=0), points.max(axis=0)
+            hull = self._ConvexHull(points)
+            boxes.append(LinkEnvelope(TOOL_LINK, (low + high) / 2, (high - low) / 2 + self.margin_m,
+                                      hull.equations, points[hull.vertices]))
+        self.tool_box_mm = dict(box_mm) if box_mm else None
+        self._geometry = (boxes, self._pairs(boxes, skip))
 
     def collisions(self, joints):
         angles = np.asarray(joints, dtype=float)
@@ -73,15 +126,16 @@ class SelfCollisionChecker:
             raise ValueError("Self-collision check requires six finite joint angles")
         poses = self.model.forward_kinematics(dict(zip(
             (f"joint{i}" for i in range(1, 7)), angles)))
+        envelopes, pairs = self._geometry  # One snapshot: the tool box may change meanwhile.
         boxes = []
-        for box in self.boxes:
+        for box in envelopes:
             pose = poses[box.link]
             rotation = pose[:3, :3]
             center = rotation @ box.center + pose[:3, 3]
             extent = np.abs(rotation) @ box.half_size
             boxes.append((center, rotation, box.half_size, center - extent, center + extent))
         collisions = set()
-        for a, b in self.pairs:
+        for a, b in pairs:
             first, second = boxes[a], boxes[b]
             if np.any(first[4] < second[3]) or np.any(second[4] < first[3]):
                 continue
@@ -90,7 +144,7 @@ class SelfCollisionChecker:
             axes = np.vstack((self.directions @ first[1].T, self.directions @ second[1].T))
             projected = []
             for index in (a, b):
-                box = self.boxes[index]
+                box = envelopes[index]
                 pose = poses[box.link]
                 vertices = box.vertices @ pose[:3, :3].T + pose[:3, 3]
                 projected.append(np.einsum("vi,ai->va", vertices, axes))
@@ -100,7 +154,7 @@ class SelfCollisionChecker:
                 continue
             normals, offsets = [], []
             for index in (a, b):
-                box = self.boxes[index]
+                box = envelopes[index]
                 pose = poses[box.link]
                 world_normals = box.planes[:, :3] @ pose[:3, :3].T
                 normals.append(world_normals)
@@ -111,7 +165,7 @@ class SelfCollisionChecker:
                                    bounds=[(None, None)] * 3, method="highs",
                                    options={"primal_feasibility_tolerance": 1e-9})
             if result.status == 0:
-                collisions.add((self.boxes[a].link, self.boxes[b].link))
+                collisions.add((envelopes[a].link, envelopes[b].link))
             elif result.status != 2:
                 raise ValueError("Self-collision geometry check could not be completed")
         return tuple(sorted(collisions))

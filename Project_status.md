@@ -5,24 +5,16 @@
 
 Next robot session - Check if we can feed the "tool" coordinates directly controller? Are we already doing this? Would it make the reverse kinematics faster? Would it have some other benfits. If we don´t have test for this, please add it.
 
-Claude ongoing: We nearly had crash in previous test session. You wrote the findings to this docs, can we fix it.
-- Also Add bounding box settings (size and location) for a tool (before we have actual 3d model)
-- Add to tool tab
-  - Defaults are 
-    : X up: 90mm
-    : x down 80mm (or defined by pen head)
-    : y: 50mm
-    : Z: 60mm
-- Take this into account on collision detection
+Should we discard b-cap library? We are feeding points on the side anyway? Is there enough resons to keep it?
+
+Add tool 3D file with pen and related settings and safety margins
 
 
 ## 2. Issues (user only, Claude does not edit)
 
-- Sharp corners, not sharp. Why?
+- Sharp corners, not sharp. More info in this document.
 
 - General target, we should try to match simulation and real life as accurately as possible. Not only the speed, but also the stops / pauses (those are not currently perfectly matching)
-
-- Un-wanter pauses/breaks, when moving from Line L -> Line S (can be easily seen with Suunto logo, in first N-letter)
 
 - Generally speaking the improvements needed in pen plotting is not speed (anything between 2-10% is enough), but accuracy (cutting cornerss), non-constant speed (cannot be fully avouided) and especially unwanted stops/pauses during plotting are the areas we should improve
 
@@ -140,6 +132,10 @@ Robot check 2026-12-11 13:04–13:06 (logo 175%, 10%/10%, three plots): better (
 - Curve 21 has the time the arm spends on curves 2–20 and the moves between them, usually several seconds, enough for a full 200-point curve. **A pause remains possible where many short curves come in quick succession and a long one follows** (the arm reaches it before its points are in).
 - The time estimate (`plotter/timing.py`) models these waits. Not checked on the robot: no drawing with more than 20 free curves has been plotted yet. Calibrate (Pen Z) checked by the user on the same day: works well.
 
+**Sharp corners come out rounded (user, 2026-12-11).** Cause: with Blend moves on, every move is sent with DENSO pass motion `@P`, so the arm starts the next move before it reaches the corner and cuts it; Stop at sharp corners is off by default (a stop leaves the pen still on the paper: possible ink dot). Measured: 1–3 mm rounding on a Move L chain at 10% (2026-12-03); a 90° corner cut by 5.79 mm at 25%, 5.31 mm with high path accuracy (T13). The rounding grows with speed. A loose pen holder may add wobble, not the cut corner.
+- **Settings now (Plotter tab):** Stop at sharp corners with Sharp corner (default 40°): turns above that angle stop exactly and stay sharp, gentler bends still blend; Blend moves off: every move stops (slow, jerky); High path accuracy: a little; lower speed: less rounding. ⏳ User to try Stop at sharp corners with the logo.
+- **Proposed feature, Corner rounding (mm):** DENSO numeric pass `@n` blends but keeps the arm within a set distance of the corner (T10: closest approach ≈ 0.354 × n mm). A setting in mm, converted to n, would give nearly sharp corners without a full stop or an ink dot. The app sends only `@P` (blend) or `@0` (stop) today (`denso_client.py` `RBS_PATH`). Not started; needs a decision.
+
 **Speed at move joins (reference)**
 
 | Join | What happens | Source |
@@ -243,6 +239,7 @@ Terms follow industrial-robot (DENSO) and CNC / plotter usage. **Rule:** use the
 | Joint (J1–J6) | One robot axis; its position is an angle in degrees. |
 | Flange | The J6 mounting face where the tool is attached. |
 | TCP (tool center point) | The working point of the tool: here the pen tip. Set on the Tool tab as an offset from the flange. |
+| Tool box | The pen holder as a box on the flange (Tool tab: X up, X down, Y, Z and position), until there is a 3D model of it. The self-collision guard checks it against the arm, the way to the start keeps it above the paper, and the 3D view draws it (View panel: Tool box). |
 | Target | The pose the robot is asked to move to. |
 | Actual | The pose the controller reports (feedback). |
 | Pose | A set of joint angles (Poses tab: preset positions). |
@@ -311,7 +308,7 @@ Open items only. Fixed items are removed once they are committed; git history ha
 | 5 | **Free-curve definition time:** `SPLINE_POINT_DEFINE_S` (10.5 ms) to be confirmed after the fix below. | ⏳ Needs one robot plot |
 | 6 | **Cheaper screening in `solve_track_best`:** not done on purpose; it would change which toolpath is chosen. | Decided, no change |
 | 7 | `trimesh` and `pyqtgraph` imports at startup (~1–2 s): needed for the 3D view. | Decided, no change |
-| 8 | **Safety: wrist flip low on the way to the start (near-collision 2026-12-11 13:45).** The way to the start (`plotter/start_path.py` `start_moves`) lifts to Safe height (30 mm) and then makes a *joint* move to the start pose. When the start pose has the other wrist configuration (here J4 −149 → −7°, J5 −95 → +87°, J6 3 → −180°), the joint move swings the tool: the pen tip dropped from 42 to 20 mm above the paper and the pen holder (not modelled) nearly hit the table; the user stopped the test. The checks cover only self-collision. Proposed fix: prefer a start pose with the current wrist configuration; where the wrist must flip, lift much higher first and check the pen tip and flange height along the whole joint move (as `robot_plot_check` now reports). Until fixed: robot tests with `--lift 100`. | ⏳ Open, needs a decision |
+| 8 | **Safety: wrist flip low on the way to the start (near-collision 2026-12-11 13:45).** The joint move to the start pose flipped the wrist (J4 −149 → −7°, J5 −95 → +87°, J6 3 → −180°): the pen tip stayed 15 mm or more above the paper, but the pen holder swung low and nearly hit the table. **Fixed in code (2026-12-11), not yet tested on the robot:** the pen holder is now a *tool box* on the flange (Tool tab). The way to the start checks the box's lowest corner along the joint move, as well as the pen tip, and raises the crossing (now up to 250 mm) until the box stays above the safe height. The box may hang below the pen tip only as much as it does at the start pose. Replaying the 13:45 move with the default box shows the holder going 24 mm below the table; the new check raises the crossing instead. `robot_plot_check` reports the box's lowest height. Still open: prefer a start pose with the current wrist configuration, so the wrist need not flip. | ⏳ Fixed in code, robot check needed |
 
 ### 10.2 Fixed, not yet committed
 
@@ -436,7 +433,7 @@ Working rules for Claude (and other coding agents). AGENTS.md points here.
 - Never send more than 200 free-curve points per curve (error 26714 stops RobSlave and the motors).
 - Avoid heavy jobs on the PC while plotting.
 - End of session: motors off, RobSlave stopped, disconnect.
-- The pen holder is not in the model: no check knows its shape. A joint move that flips the wrist can swing it low (near-collision 2026-12-11, 10.1 #8). Until the start path is fixed, robot tests lift the pen 100 mm (`robot_plot_check --lift 100`) and the dry run's lowest pen tip / flange heights are read before `--go`.
+- The pen holder has no 3D model: the tool box (Tool tab) stands in for it, and it is only as good as its sizes. A joint move that flips the wrist can swing the holder low (near-collision 2026-12-11, 10.1 #8). Until the tool box check is verified on the robot, robot tests lift the pen 100 mm (`robot_plot_check --lift 100`), and the dry run's lowest pen tip, flange and tool box heights are read before `--go`.
 
 ## 14. Controller errors seen
 
@@ -445,7 +442,7 @@ Working rules for Claude (and other coding agents). AGENTS.md points here.
 | 30718 | System extension is invalid | 2026-12-02, `slvChangeMode` | b-CAP slave mode not enabled | Pendant; then Start RobSlave and Motors ON |
 | 26714 (0x685A) | Free curve pass point overflow | 2026-12-03, point 201 | More than 200 points per curve | Pendant (user); app restarted RobSlave and motors |
 | 0x685B | Not recorded | 2026-12-10 12:32, frog at 5% | Unknown; curve 3 (45 points) defined while curve 2's pass move ran | Pendant |
-| 607D | Not recorded | 2026-12-10 12:53, logo at 50%, scale 2× | Unknown; arm stopped 0.4 s into a closed free curve, new wrist posture (J4 ≈ +100°) | Pendant |
+| 607D | "607D", level 4 (no other text on the pendant) | 2026-12-10 12:53, logo at 50%, scale 2×; 2026-12-11 14:12, frog at 10% | Unknown. 12-10: arm stopped 0.4 s into a closed free curve, new wrist posture (J4 ≈ +100°). 12-11: stopped 16.6 s in (move 45 of 351, pen down, J5 ≈ 104°), just after the move on curve 20 was sent, while curve 5 was being redefined (the first reuse of curve numbers; curves 1–4 were redefined without trouble). The app then saw the curve definition fail. The user reset it and plotted again at a lower speed. | Pendant (reset) |
 | 600C | "Error 600C", level 0 | 2026-12-11, after T15 | Unknown; no b-CAP error; probably at motors off / RobSlave stop / disconnect (guess) | Not recorded |
 
 The app shows a status read refused with an error code as "controller error (HRESULT …); check the pendant", and a stopped RobSlave as such.

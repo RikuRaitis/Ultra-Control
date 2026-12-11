@@ -49,10 +49,15 @@ KINDS = {"linear": "L", "arc": "C", "spline": "S"}
 def lowest_points(window, plan, joints):
     """Lowest pen tip and flange Z (mm) along the plan, each move sampled in joint space from
     the previous target (a joint move is not straight for the pen), and for the way to the
-    start (the moves before the first drawing move)."""
+    start (the moves before the first drawing move). "box": the tool box's lowest corner
+    (Tool tab); inf without a box."""
+    from denso_robot_ui.robot.collision import tool_box_corners_mm
     view = window.robot_view
     model, offset = view.model, view.tool_offset
-    low = {"tip": np.inf, "flange": np.inf, "start_tip": np.inf, "start_flange": np.inf, "start_moves": []}
+    corners = tool_box_corners_mm(window.tool_box_mm())
+    corners = None if corners is None else corners / 1000.0
+    low = {"tip": np.inf, "flange": np.inf, "box": np.inf, "start_tip": np.inf, "start_flange": np.inf,
+           "start_box": np.inf, "start_moves": []}
     start = True
     previous = np.asarray(joints[:6], float)
     for move in plan:
@@ -60,14 +65,19 @@ def lowest_points(window, plan, joints):
         start = start and not move.drawing
         steps = np.linspace(0.0, 1.0, 41)[:, None]
         q = np.radians(previous + steps * (target - previous))
-        flange = model.kinematics.forward(q, None)[:, 2, 3] * 1000.0
+        poses = model.kinematics.forward(q, None)
+        flange = poses[:, 2, 3] * 1000.0
         tip = model.kinematics.forward(q, offset)[:, 2, 3] * 1000.0
+        box = (np.inf if corners is None else
+               float((np.einsum("nj,cj->nc", poses[:, 2, :3], corners) + poses[:, 2, 3:4]).min() * 1000.0))
         low["tip"], low["flange"] = min(low["tip"], tip.min()), min(low["flange"], flange.min())
+        low["box"] = min(low["box"], box)
         if start:
             low["start_moves"].append((move.label, move.path, float(tip[0]), float(tip.min()), float(tip[-1]),
-                                       float(flange.min())))
+                                       float(flange.min()), box))
             low["start_tip"] = min(low["start_tip"], tip.min())
             low["start_flange"] = min(low["start_flange"], flange.min())
+            low["start_box"] = min(low["start_box"], box)
         previous = target
     return low
 
@@ -289,12 +299,13 @@ def main():
         say(f"way to the start and plot: {len(plan)} moves")
         low = lowest_points(window, plan, list(window.snapshot.joints[:6]))
         say(f"lowest along every move (joint moves sampled; above the paper height {paper:.1f} mm): "
-            f"pen tip {low['tip'] - paper:.1f} mm, flange {low['flange'] - paper:.1f} mm; "
-            f"way to the start: pen tip {low['start_tip'] - paper:.1f} mm, flange {low['start_flange'] - paper:.1f} mm "
-            f"(the pen holder is between them; its shape is not modelled)")
-        for label, path, first, lowest, last, flange in low["start_moves"]:
+            f"pen tip {low['tip'] - paper:.1f} mm, flange {low['flange'] - paper:.1f} mm, "
+            f"tool box {low['box'] - paper:.1f} mm; "
+            f"way to the start: pen tip {low['start_tip'] - paper:.1f} mm, flange {low['start_flange'] - paper:.1f} mm, "
+            f"tool box {low['start_box'] - paper:.1f} mm (the box stands for the pen holder: Tool tab)")
+        for label, path, first, lowest, last, flange, box in low["start_moves"]:
             say(f"    {label} ({path}): pen tip {first - paper:.1f} → {last - paper:.1f} mm, lowest {lowest - paper:.1f}; "
-                f"flange lowest {flange - paper:.1f} mm")
+                f"flange lowest {flange - paper:.1f} mm, tool box lowest {box - paper:.1f} mm")
         if not args.go:
             continue
         before = set((REPO / "logs" / "plots").glob("*"))

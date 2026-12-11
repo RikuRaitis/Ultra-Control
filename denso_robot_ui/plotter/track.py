@@ -708,8 +708,9 @@ def check_track_collisions(checker, track, solution, cancelled=lambda: False, pr
                 if key not in reported and len(solution.problems) < 5:
                     reported.add(key)
                     where = f"line {line}" if line else f"waypoint {index + 1}"
+                    from ..robot.collision import pairs_text
                     solution.problems.append(
-                        f"self-collision guard: {', '.join(f'{a} / {b}' for a, b in pairs)} overlap on {where} "
+                        f"self-collision guard: {pairs_text(pairs)} overlap on {where} "
                         f"(J5 {end[4]:.0f}°); move or turn the drawing, or switch the guard off")
                 break
         percent = (index + 1) * 100 // count

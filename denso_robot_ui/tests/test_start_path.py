@@ -88,5 +88,52 @@ class StartPathTests(unittest.TestCase):
         np.testing.assert_allclose(motion_preview.pose_at(planned, 1e9), self.start, atol=1e-9)
 
 
+class ToolBoxStartPathTests(unittest.TestCase):
+    """The near-crash of 2026-12-11 13:45 (T17, lift 5 mm): the crossing flipped the wrist and the
+    pen holder swung about 24 mm below the table while the pen tip stayed above the safe height."""
+
+    TOOL = np.array([76.9, 0.0, 23.0]) / 1000.0  # The user's calibrated pen, along flange +X.
+    LIFTED = [-29.11521984, 78.72987998, 94.18393822, -148.92113428, -96.07745081, 3.65175875]
+    ABOVE_START = [-21.96866587, 74.79691121, 107.78941212, -6.97570169, 87.43279395, -179.68600014]
+    PAPER = (0.0, 0.0, 5.0)
+    SAFE_MM = 5.0
+
+    @classmethod
+    def setUpClass(cls):
+        from denso_robot_ui.robot.collision import TOOL_BOX_MM, tool_box_corners_mm
+        cls.model = VP6242Model(Path(__file__).resolve().parents[1] / "model" / "vp6242.urdf")
+        cls.corners = tool_box_corners_mm(TOOL_BOX_MM)
+
+    def box_low(self, joints):
+        flange = self.model.tcp_pose(dict(zip(NAMES, joints)))
+        points = self.corners / 1000.0 @ flange[:3, :3].T + flange[:3, 3]
+        return float(points[:, 2].min() * 1000.0 - self.PAPER[2])
+
+    def lowest_box(self, current, moves):
+        lows, previous = [], np.asarray(current, float)
+        for joints, _, _ in moves:
+            target = np.asarray(joints, float)
+            lows += [self.box_low(previous + (target - previous) * t) for t in np.linspace(0, 1, 100)]
+            previous = target
+        return min(lows)
+
+    def plan(self, box):
+        return start_moves(self.model, self.TOOL, self.LIFTED, self.ABOVE_START, (0.0, 0.0, 1.0), self.PAPER,
+                           dict(config.JOINT_LIMITS), self.SAFE_MM, box)
+
+    def test_without_the_box_the_holder_hits_the_table(self):
+        moves = [(self.ABOVE_START, "joint", "travel to start")]  # The move sent on the robot.
+        self.assertLess(self.lowest_box(self.LIFTED, moves), -self.PAPER[2])  # Below the table.
+
+    def test_with_the_box_the_crossing_is_raised(self):
+        moves = self.plan(self.corners)
+        self.assertEqual(moves[0][2], "lift")
+        # The box stays above the paper's safe height, less how far it hangs below the tip at the start.
+        tip = self.model.tcp_pose(dict(zip(NAMES, self.ABOVE_START)), self.TOOL)[2, 3] * 1000.0 - self.PAPER[2]
+        hang = min(0.0, self.box_low(self.ABOVE_START) - tip)
+        self.assertGreaterEqual(self.lowest_box(self.LIFTED, moves), self.SAFE_MM - 0.5 + hang - 1.0)
+        np.testing.assert_allclose(moves[-1][0], self.ABOVE_START, atol=1e-9)
+
+
 if __name__ == "__main__":
     unittest.main()

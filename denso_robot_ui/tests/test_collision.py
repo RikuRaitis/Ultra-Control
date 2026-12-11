@@ -210,7 +210,10 @@ class CollisionGuiTests(unittest.TestCase):
         patcher = patch("denso_robot_ui.robot.collision.SelfCollisionChecker", return_value=guard)
         patcher.start()
         self.addCleanup(patcher.stop)
+        self.addCleanup(guard.set_tool_box, None)  # The window gives the shared checker its tool box.
+        from denso_robot_ui.robot.collision import TOOL_BOX_MM
         with patch("denso_robot_ui.config.SELF_COLLISION_GUARD_ENABLED", False), \
+                patch("denso_robot_ui.config.TOOL_BOX_MM", dict(TOOL_BOX_MM), create=True), \
                 patch("denso_robot_ui.config.PATH_TYPE", "joint", create=True), \
                 patch("denso_robot_ui.ui.robot_view.VP6242Model", return_value=guard.model):
             self.window = UltraWindow(self.client, mock=True)
@@ -250,6 +253,41 @@ class CollisionGuiTests(unittest.TestCase):
         self.assertTrue(window.execute.isEnabled())
         self.assertTrue(all(item.opts["color"][0] != 1. for item in red_links))
 
+    def test_tool_tab_box_reaches_the_checker_and_settings(self):
+        window = self.window
+        self.assertEqual(window.tool_box_mm(), {"x_up": 90.0, "x_down": 80.0, "y": 50.0, "z": 60.0,
+                                                "x_offset": 0.0, "y_offset": 0.0, "z_offset": 0.0})
+        guard = window.collision_checker()
+        self.assertEqual(guard.tool_box_mm, window.tool_box_mm())
+        window.tool_box["x_up"].setValue(120.0)
+        self.assertEqual(guard.tool_box_mm["x_up"], 120.0)
+        window.tool_box["z"].setValue(0.0)  # No volume: no box.
+        self.assertIsNone(guard.tool_box_mm)
+        with patch("denso_robot_ui.config.save_settings") as save:
+            window.save_settings()
+        self.assertEqual(save.call_args.kwargs["TOOL_BOX_MM"]["x_up"], 120.0)
+
+    def test_tool_box_drawn_on_the_flange_and_red_when_it_collides(self):
+        window = self.window
+        view = window.robot_view
+        view.set_item_visible("tool_box_target", True)  # Whatever the user's saved View panel says.
+        view.panel.set_style("robot_target", opacity=0.55)
+        edges, faces = view.tool_box_items[1]
+        self.assertTrue(edges.visible())
+        np.testing.assert_allclose(view.tool_box_corners.min(axis=0), [-0.09, -0.025, 0.0])
+        flange = view.link_poses(view.target)["tool0"]
+        np.testing.assert_allclose(edges.transform().matrix(), flange, atol=1e-6)  # Follows the flange.
+        view.set_target_collisions({"link4", "tool0"})
+        self.assertEqual(tuple(np.round(faces.opts["color"][:3], 2)), (1.0, 0.18, 0.12))
+        view.set_target_collisions(set())
+        self.assertNotEqual(tuple(np.round(faces.opts["color"][:3], 2)), (1.0, 0.18, 0.12))
+        window.tool_box["z"].setValue(0.0)  # No volume: not drawn.
+        self.assertFalse(edges.visible())
+        view.set_item_visible("tool_box_target", False)
+        window.tool_box["z"].setValue(60.0)
+        self.assertFalse(edges.visible())
+        self.assertTrue(view.tool_box_items[0][0].visible())  # The live robot's box stays.
+
     def test_checker_failure_blocks_move(self):
         window = self.window
         window.state = "Connected"
@@ -283,6 +321,45 @@ class CollisionGuiTests(unittest.TestCase):
             self.wait_for(lambda: not window.move_pending)
         self.assertFalse(self.client._motors_on)
         self.assertIsNone(self.client._target)
+
+
+class ToolBoxTests(unittest.TestCase):
+    """The pen holder as a box on the flange (Tool tab), until there is a 3D model of it."""
+
+    PLOTTING = [-4.7, 96.5, 66.6, 10.8, 95.0, -176.9]  # Pen down on the paper, wrist bent 95°.
+
+    @classmethod
+    def setUpClass(cls):
+        from denso_robot_ui.robot.collision import TOOL_BOX_MM
+        cls.guard = SelfCollisionChecker(checker().model)
+        cls.default = dict(TOOL_BOX_MM)
+
+    def tearDown(self):
+        self.guard.set_tool_box(None)
+
+    def test_default_box_corners(self):
+        from denso_robot_ui.robot.collision import tool_box_corners_mm
+        corners = tool_box_corners_mm(self.default)
+        np.testing.assert_allclose(corners.min(axis=0), [-90, -25, 0])
+        np.testing.assert_allclose(corners.max(axis=0), [80, 25, 60])
+        self.assertIsNone(tool_box_corners_mm(None))
+
+    def test_box_on_the_flange_is_clear_while_plotting(self):
+        self.guard.set_tool_box(self.default)
+        self.assertEqual(self.guard.collisions(self.PLOTTING), ())  # link5 behind the flange face is skipped.
+
+    def test_box_reaching_into_the_arm_is_found_and_named(self):
+        from denso_robot_ui.robot.collision import pairs_text
+        self.guard.set_tool_box({**self.default, "z_offset": -150.0})  # Back through the wrist.
+        pairs = self.guard.collisions(self.PLOTTING)
+        self.assertIn(("link5", "tool0"), pairs)
+        self.assertIn("link5 / tool box", pairs_text(pairs))
+        self.guard.set_tool_box(None)
+        self.assertEqual(self.guard.collisions(self.PLOTTING), ())
+
+    def test_long_box_hits_the_arm_with_the_wrist_bent(self):
+        self.guard.set_tool_box({**self.default, "x_up": 200.0})
+        self.assertTrue(any("tool0" in pair for pair in self.guard.collisions(self.PLOTTING)))
 
 
 if __name__ == "__main__":

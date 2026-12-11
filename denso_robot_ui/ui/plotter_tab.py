@@ -23,6 +23,7 @@ from ..robot.command_list import controller_commands
 from ..logging_setup import LOG_DIR
 from ..plotter.recording import recording_folder, save_recording
 from ..plotter.start_path import NoSafeStart, start_moves
+from ..robot.collision import tool_box_corners_mm
 from ..plotter.timing import (accel_mm_s2, accel_percent, path_acceleration, plot_timeline,
                               run_acceleration_mm_s2, speed_mm_s, speed_percent)
 from ..plotter.track import (place_paths, MAX_BLEND_CORNER_DEG, SIMPLIFY_MM, Placement, build_track, outline, place,
@@ -847,7 +848,7 @@ class PlotterTab(QWidget):
             digest.update(b"none" if values is None else np.ascontiguousarray(values).tobytes())
         inputs = [track.stroke_count, np.asarray(self.view.tool_offset, float).tolist(), self.pen_axis.currentData(),
                   (-placement.normal()).tolist(), repr(sorted(dict(config.JOINT_LIMITS).items(), key=repr)),
-                  bool(guard)]
+                  bool(guard), self.window.tool_box_mm()]
         if lines_only:  # Let the pen angle change: a toolpath solved with the pen turning.
             inputs.append("lines only, pen turns")
         digest.update(json.dumps(inputs).encode())
@@ -1214,7 +1215,7 @@ class PlotterTab(QWidget):
         placement = self.placement()
         legs = start_moves(self.view.model, self.view.tool_offset, from_joints, start.joints, placement.normal(),
                            (placement.x, placement.y, placement.z), dict(config.JOINT_LIMITS),
-                           self.start_lift.value())
+                           self.start_lift.value(), tool_box_corners_mm(self.window.tool_box_mm()))
         moves = [RobotMove(list(joints), path, label, start.point_index) for joints, path, label in legs]
         moves[-1].label = last_label
         return moves

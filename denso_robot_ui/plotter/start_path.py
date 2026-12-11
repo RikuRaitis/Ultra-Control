@@ -7,6 +7,10 @@ rises along the paper normal (linear move, orientation unchanged), crosses with 
 between two poses at the same height, and comes straight down onto the start pose. The joint
 move is sampled with the robot model; if the pen would dip below the safe height anywhere, the
 crossing height is raised.
+
+The tool box (Tool tab) counts too: a crossing that flipped the wrist swung the pen holder
+nearly into the table while the pen tip stayed above the safe height (robot, 2026-12-11 13:45).
+Its lowest corner may hang below the pen tip only as far as it does at the start pose.
 """
 from __future__ import annotations
 
@@ -15,7 +19,7 @@ import numpy as np
 NAMES = [f"joint{i}" for i in range(1, 7)]
 MIN_LEG_MM = 0.5         # Legs shorter than this are left out.
 HEIGHT_STEP_MM = 10.0    # The crossing height is raised in these steps.
-MAX_HEIGHT_MM = 150.0    # Highest crossing above the paper tried.
+MAX_HEIGHT_MM = 250.0    # Highest crossing above the paper tried.
 SAMPLES = 60             # Points checked along the joint move.
 IK_POSITION_M = 1e-4     # A lifted pose must hit its point within 0.1 mm ...
 IK_ROTATION_DEG = 0.05   # ... and keep the orientation.
@@ -26,10 +30,11 @@ class NoSafeStart(ValueError):
 
 
 def start_moves(model, tool_offset_m, from_joints, start_joints, normal, paper_point_mm, joint_limits,
-                safe_height_mm):
+                safe_height_mm, tool_box_corners_mm=None):
     """Moves from `from_joints` to `start_joints`: a list of (joints, path, label), path
     "linear" or "joint". `normal` is the paper's upward unit normal, `paper_point_mm` a
-    point on the paper. Raises NoSafeStart when no crossing height works."""
+    point on the paper; `tool_box_corners_mm` (8 × 3, flange frame) the tool box. Raises
+    NoSafeStart when no crossing height works."""
     normal = np.asarray(normal, float) / np.linalg.norm(normal)
     paper = np.asarray(paper_point_mm, float)
     offset = np.asarray(tool_offset_m, float)
@@ -53,11 +58,24 @@ def start_moves(model, tool_offset_m, from_joints, start_joints, normal, paper_p
             return None
         return np.asarray(solved, float)
 
-    def lowest(a, b):
-        return min(height(a + (b - a) * t) for t in np.linspace(0.0, 1.0, SAMPLES))
+    corners = None if tool_box_corners_mm is None else np.asarray(tool_box_corners_mm, float) / 1000.0
+
+    def box_height(joints):
+        """Height of the tool box's lowest corner above the paper (mm); the tip without a box."""
+        if corners is None:
+            return height(joints)
+        flange = model.tcp_pose(dict(zip(NAMES, joints[:6])))
+        points = corners @ flange[:3, :3].T + flange[:3, 3]
+        return float(((points * 1000.0 - paper) @ normal).min())
 
     current = np.asarray(from_joints[:6], float)
     start = np.asarray(start_joints[:6], float)
+    hang = min(0.0, box_height(start) - height(start))  # The box below the tip at the start pose.
+
+    def lowest(a, b):
+        """Lowest pen tip, or tool box allowing its hang at the start, along a joint move."""
+        return min(min(height(q), box_height(q) - hang) for q in (a + (b - a) * t for t in np.linspace(0.0, 1.0, SAMPLES)))
+
     safe = max(safe_height_mm, height(start) - MIN_LEG_MM)
     crossing = max(height(start), safe)
     highest = max(MAX_HEIGHT_MM, crossing)  # A start already higher is tried at its own height.
@@ -78,5 +96,5 @@ def start_moves(model, tool_offset_m, from_joints, start_joints, normal, paper_p
                 moves[-1] = (start.tolist(), moves[-1][1], "start position")
             return moves or [(start.tolist(), "joint", "start position")]  # Already there.
         crossing = max(crossing + HEIGHT_STEP_MM, safe)
-    raise NoSafeStart(f"No path to the start keeps the pen {safe_height_mm:.0f} mm above the paper "
+    raise NoSafeStart(f"No path to the start keeps the pen and the tool box {safe_height_mm:.0f} mm above the paper "
                       f"(tried up to {highest:.0f} mm); move the arm up first")

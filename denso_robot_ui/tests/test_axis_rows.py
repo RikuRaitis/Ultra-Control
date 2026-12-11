@@ -355,6 +355,8 @@ class AnglesTabTests(unittest.TestCase):
         self.app.processEvents()
         panel, gl = view.panel, view.view
         self.assertEqual(panel.state["corner"], "top_right")
+        panel.set_collapsed(True)  # Header only: the full list can be nearly as tall as the view.
+        self.app.processEvents()
         panel.move(20, gl.height() - panel.height() - 40)  # Dropped near the lower left.
         panel.snap()
         self.assertEqual(panel.state["corner"], "bottom_left")

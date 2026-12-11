@@ -515,6 +515,19 @@ class RobotView(QWidget):
             self.view.addItem(tool_axes)
             self.tool_axis_items.append(tool_axes)
             self.tool_link_items.append(tool_link)
+        # Tool box (Tool tab): the pen holder until there is a 3D model; edges and faint faces
+        # in the flange frame, live robot and target preview.
+        self.tool_box_corners = None  # 8 × 3, metres, flange frame.
+        self.tool_box_items = []
+        for _ in range(2):
+            edges = gl.GLLinePlotItem(pos=np.zeros((2, 3)), width=2, mode="lines", glOptions="translucent")
+            faces = gl.GLMeshItem(vertexes=np.zeros((3, 3)), faces=np.array([[0, 1, 2]]), smooth=False,
+                                  drawEdges=False, glOptions="translucent")
+            for item in (edges, faces):
+                item.setDepthValue(2)
+                item.setVisible(False)
+                self.view.addItem(item)
+            self.tool_box_items.append((edges, faces))
         for alpha in (1.0, 0.45):
             centers = MarkerLayer((1.0, 0.8, 0.15, alpha), 9)
             self.view.add_marker_layer(centers)
@@ -618,6 +631,34 @@ class RobotView(QWidget):
         self.update_poses()
         self._show_tool_tips()  # The simulated pen dot depends on where the marker is.
 
+    def set_tool_box(self, corners_mm):
+        """Show the tool box: its 8 corners (mm, flange frame, robot.collision order), or None."""
+        self.tool_box_corners = None if corners_mm is None else np.asarray(corners_mm, float) / 1000.0
+        if self.tool_box_corners is not None:
+            c = self.tool_box_corners
+            edges = [(a, b) for a in range(8) for b in range(a + 1, 8) if bin(a ^ b).count("1") == 1]
+            faces = np.array([[0, 1, 3], [0, 3, 2], [4, 6, 7], [4, 7, 5], [0, 4, 5], [0, 5, 1],
+                              [2, 3, 7], [2, 7, 6], [0, 2, 6], [0, 6, 4], [1, 5, 7], [1, 7, 3]])
+            for edge_item, face_item in self.tool_box_items:
+                edge_item.setData(pos=c[np.array(edges).ravel()])
+                face_item.setMeshData(vertexes=c, faces=faces)
+        for index in (0, 1):
+            self._apply_tool_box(index)
+        self.update_poses()
+
+    def _apply_tool_box(self, index):
+        style = self.style("tool_box" + OVERLAY_SUFFIXES[index])
+        alpha = self._robot_alpha[index] * style["opacity"]
+        color = rgba(style["color"])
+        if index == 1 and "tool0" in self._target_collision_links:
+            color = (1.0, 0.18, 0.12, 1.0)
+        edges, faces = self.tool_box_items[index]
+        edges.setData(color=(*color[:3], alpha), width=style["width"])
+        faces.setColor((*color[:3], alpha * 0.25))
+        shown = bool(style["visible"]) and alpha > 0.0 and self.tool_box_corners is not None
+        edges.setVisible(shown)
+        faces.setVisible(shown)
+
     def cartesian_offset(self):
         """Tool offset (metres) for Cartesian targets, or None for the J6 flange."""
         return self.tool_offset.copy() if self.cartesian_at_tool else None
@@ -638,7 +679,7 @@ class RobotView(QWidget):
         target = 1 if key.endswith("_target") else 0
         if key.startswith("robot"):
             self._apply_robot(target)
-        elif key.startswith(("flange_axes", "tcp_axes", "tcp_marker", "joint_centers")):
+        elif key.startswith(("flange_axes", "tcp_axes", "tcp_marker", "joint_centers", "tool_box")):
             self._apply_robot_overlays(target)
         elif key in ("grid", "world_axes", "scale_bar"):
             self._apply_scene()
@@ -690,6 +731,7 @@ class RobotView(QWidget):
         self.joint_center_items[index].setData(color=rgba(centres["color"], alpha * centres["opacity"]),
                                                size=centres["size"], marker=centres["marker"])
         self.joint_center_items[index].setVisible(centres["visible"] and alpha > 0.0)
+        self._apply_tool_box(index)
         self.update_poses()
         self._show_tool_tips()
 
@@ -784,6 +826,7 @@ class RobotView(QWidget):
             color = ((1.0, 0.18, 0.12, 1.0) if visual.link in self._target_collision_links else
                      LINK_COLORS.get(visual.link, (0.75, 0.77, 0.79, 1.0)))
             item.setColor((*color[:3], item.opts["color"][3]))
+        self._apply_tool_box(1)
 
     def set_points(self, points_mm, names, reachable, paths_mm):
         """Show point markers with name labels and the path segments between them (mm)."""
@@ -1020,6 +1063,8 @@ class RobotView(QWidget):
                 for joint in self.model.arm_joints
             ]))
             tcp = poses.get("tool0", poses["link6"])
+            for item in self.tool_box_items[0 if tip is self.tool_tip_items[0] else 1]:
+                item.setTransform(pg.Transform3D(np.asarray(tcp, dtype=float)))
             axes.setData(pos=self._axis_segments(tcp, 0.06))
             tool = tool_pose(tcp, self.tool_offset)
             tool_axes.setData(pos=self._axis_segments(tool, 0.08))
