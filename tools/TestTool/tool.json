@@ -1,0 +1,30 @@
+{
+  "name": "TestTool",
+  "tcp_mm": [
+    0.0,
+    0.0,
+    100.0
+  ],
+  "mounting": {
+    "position_mm": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "rotation_deg": [
+      0.0,
+      0.0,
+      0.0
+    ]
+  },
+  "parts": [],
+  "box_mm": {
+    "x_up": 20.0,
+    "x_down": 20.0,
+    "y": 40.0,
+    "z": 100.0,
+    "x_offset": 0.0,
+    "y_offset": 0.0,
+    "z_offset": 0.0
+  }
+}

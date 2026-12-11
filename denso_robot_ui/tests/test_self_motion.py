@@ -13,6 +13,7 @@ from PySide6.QtWidgets import QApplication
 from denso_robot_ui import config
 from denso_robot_ui.robot.collision import SelfCollisionChecker
 from denso_robot_ui.robot.mock_client import MockRobotClient
+from denso_robot_ui.tests import make_test_tool
 from denso_robot_ui.ui import motion_preview, self_motion_tab as sm
 from denso_robot_ui.ui.robot_model import VP6242Model, tool_pose
 from denso_robot_ui.ui.ultra_window import UltraWindow, tool_axis_error
@@ -142,7 +143,7 @@ class SelfMotionWindowTests(unittest.TestCase):
     def setUp(self):
         with patch.object(config, "POINTS", [], create=True), \
                 patch.object(config, "VIEW_ITEMS", default_styles(), create=True), \
-                patch.object(config, "TOOL_OFFSET_MM", list(OFFSET * 1000)), \
+                patch.object(config, "TOOL_PATH", str(make_test_tool(tcp_mm=list(OFFSET * 1000)))), \
                 patch.object(config, "SELF_MOTION_ORIENTATION", None, create=True), \
                 patch.object(config, "SELF_MOTION_TILT_LIMIT_DEG", sm.DEFAULT_TILT_LIMIT_DEG, create=True):
             self.client = MockRobotClient()

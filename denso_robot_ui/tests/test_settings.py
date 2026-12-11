@@ -13,6 +13,8 @@ from PySide6.QtCore import QTimer
 from PySide6.QtGui import QFont, QFontDatabase
 from PySide6.QtWidgets import QApplication
 from denso_robot_ui import config, main
+from denso_robot_ui.tests import make_test_tool
+from denso_robot_ui.ui.tool_tab import ToolTab
 from denso_robot_ui.ui.ultra_window import UltraWindow
 from denso_robot_ui.ui.view_panel import default_styles
 
@@ -35,7 +37,12 @@ class SettingsTests(unittest.TestCase):
             drawing = Path(directory) / "square.svg"
             drawing.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="20mm" height="10mm" '
                                'viewBox="0 0 20 10"><rect width="20" height="10"/></svg>', encoding="utf-8")
-            with patch.object(config, "SETTINGS_PATH", settings), patch.object(config, "VIEW_MODE", "3d", create=True),                     patch.object(config, "PLOTTER_SPEED_UNITS", "mm/s", create=True):
+            tool = make_test_tool(folder=Path(directory) / "tool")
+            start["TOOL_OFFSET_MM"] = [1.0, 2.0, 3.0]  # Old settings: replaced by the tool's tool.json.
+            settings.write_text(json.dumps(start), encoding="utf-8")
+            with patch.object(config, "SETTINGS_PATH", settings), patch.object(config, "VIEW_MODE", "3d", create=True), \
+                    patch.object(config, "PLOTTER_SPEED_UNITS", "mm/s", create=True), \
+                    patch.object(config, "TOOL_PATH", str(tool), create=True), patch.object(ToolTab, "AUTOSAVE", True):
                 windows = []
 
                 def make_window(*args, **kwargs):
@@ -119,7 +126,12 @@ class SettingsTests(unittest.TestCase):
                 # The drawing is restored from settings even after the file is gone.
                 drawing.unlink()
                 self.assertFalse(saved["CARTESIAN_TARGET_AT_TOOL"])
-                self.assertEqual(saved["TOOL_OFFSET_MM"], [5.0, -20.0, 75.0])
+                # The TCP is the tool's (tool.json); settings.json keeps which tool was loaded.
+                self.assertEqual(json.loads((tool / "tool.json").read_text(encoding="utf-8"))["tcp_mm"],
+                                 [5.0, -20.0, 75.0])
+                self.assertEqual(saved["TOOL_PATH"], str(tool.resolve()))
+                self.assertNotIn("TOOL_OFFSET_MM", saved)
+                self.assertNotIn("TOOL_BOX_MM", saved)
                 self.assertEqual(saved["PATH_TYPE"], "linear")
                 self.assertEqual((saved["SELF_MOTION_ORIENTATION"], saved["SELF_MOTION_TILT_LIMIT_DEG"]), (3, 45))
                 self.assertEqual(saved["POINTS"], [{"name": "Home", "x": 250.0, "y": -10.5, "z": 300.0},

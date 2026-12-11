@@ -49,12 +49,11 @@ KINDS = {"linear": "L", "arc": "C", "spline": "S"}
 def lowest_points(window, plan, joints):
     """Lowest pen tip and flange Z (mm) along the plan, each move sampled in joint space from
     the previous target (a joint move is not straight for the pen), and for the way to the
-    start (the moves before the first drawing move). "box": the tool box's lowest corner
-    (Tool tab); inf without a box."""
-    from denso_robot_ui.robot.collision import tool_box_corners_mm
+    start (the moves before the first drawing move). "box": the tool's lowest point (Tool tab:
+    its 3D parts or the tool box); inf without a tool."""
     view = window.robot_view
     model, offset = view.model, view.tool_offset
-    corners = tool_box_corners_mm(window.tool_box_mm())
+    corners = window.tool_points_mm()
     corners = None if corners is None else corners / 1000.0
     low = {"tip": np.inf, "flange": np.inf, "box": np.inf, "start_tip": np.inf, "start_flange": np.inf,
            "start_box": np.inf, "start_moves": []}
@@ -300,12 +299,13 @@ def main():
         low = lowest_points(window, plan, list(window.snapshot.joints[:6]))
         say(f"lowest along every move (joint moves sampled; above the paper height {paper:.1f} mm): "
             f"pen tip {low['tip'] - paper:.1f} mm, flange {low['flange'] - paper:.1f} mm, "
-            f"tool box {low['box'] - paper:.1f} mm; "
+            f"tool {low['box'] - paper:.1f} mm; "
             f"way to the start: pen tip {low['start_tip'] - paper:.1f} mm, flange {low['start_flange'] - paper:.1f} mm, "
-            f"tool box {low['start_box'] - paper:.1f} mm (the box stands for the pen holder: Tool tab)")
+            f"tool {low['start_box'] - paper:.1f} mm (tool {window.tool_tab.tool.name}: "
+            f"{'3D parts' if window.tool_tab.has_parts else 'tool box'})")
         for label, path, first, lowest, last, flange, box in low["start_moves"]:
             say(f"    {label} ({path}): pen tip {first - paper:.1f} → {last - paper:.1f} mm, lowest {lowest - paper:.1f}; "
-                f"flange lowest {flange - paper:.1f} mm, tool box lowest {box - paper:.1f} mm")
+                f"flange lowest {flange - paper:.1f} mm, tool lowest {box - paper:.1f} mm")
         if not args.go:
             continue
         before = set((REPO / "logs" / "plots").glob("*"))

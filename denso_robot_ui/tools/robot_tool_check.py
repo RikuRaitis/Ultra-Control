@@ -14,7 +14,7 @@ Dry run: connects, reads the controller's tool, pose and joints, plans stage B f
 current pose with the app's arm model and prints every command it would send. Nothing is written
 and RobSlave is not started.
 
-Stage A (--static, no motion): starts RobSlave, writes the pen offset (settings TOOL_OFFSET_MM,
+Stage A (--static, no motion): starts RobSlave, writes the pen offset (the loaded tool's TCP,
 turned into the controller's flange frame) into P2, defines tool N with RobSlave TOOL (1151) and
 selects it with CHANGETOOL (1150). Then the controller's @CURRENT_POSITION should be the pen tip
 the app's model computes from the joints. Selects tool 0 again. The definition of tool N stays
@@ -270,13 +270,19 @@ def main(argv=None):
     if not 5.0 <= args.distance <= 40.0 or not 5.0 <= args.tilt <= 30.0:
         sys.exit("--distance 5–40 mm, --tilt 5–30°")
     config.load_settings()
-    offset_mm = [float(v) for v in config.TOOL_OFFSET_MM]
+    from ..robot.tool import ToolError, collision_shapes_mm, settings_tool, tool_meshes
+    try:
+        tool = settings_tool()
+    except ToolError as exc:
+        sys.exit(f"Tool not loaded: {exc}")
+    offset_mm = [float(v) for v in tool.tcp_mm]
     paper_z = float(config.PLOTTER_PLACEMENT["z"])
     direction = [float(v) for v in args.direction.split(",")]
     model = VP6242Model(URDF)
     try:
         from ..robot.collision import SelfCollisionChecker
         checker = SelfCollisionChecker(model)
+        checker.set_tool_shapes(collision_shapes_mm(tool, tool_meshes(tool)))
     except Exception as exc:  # The plan is still printed; motion needs the check.
         print(f"Self-collision checker unavailable: {exc}")
         checker = None
@@ -289,7 +295,7 @@ def main(argv=None):
         joints = list(client.get_joint_positions()[:6])
         print(f"Controller tool @CURRENT_TOOL {current_tool(client)}; pose {np.round(client.get_pose()[:6], 3).tolist()}")
     try:
-        print(f"Joints {np.round(joints, 3).tolist()}; pen offset {offset_mm} mm (settings); paper height {paper_z:g} mm")
+        print(f"Joints {np.round(joints, 3).tolist()}; pen offset {offset_mm} mm (tool {tool.name}); paper height {paper_z:g} mm")
         result = plan(model, joints, offset_mm, args.distance, direction, args.tilt)
         print(f"Stage B: pen tip {args.distance:g} mm along {direction} with {args.tilt:g}° tilt; target "
               f"J({', '.join(f'{v:.3f}' for v in result['q_t'])})")

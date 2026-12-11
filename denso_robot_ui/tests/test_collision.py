@@ -13,7 +13,7 @@ import numpy as np
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
-from denso_robot_ui.robot.collision import SelfCollisionChecker, boxes_overlap
+from denso_robot_ui.robot.collision import SelfCollisionChecker, boxes_overlap, tool_box_corners_mm
 from denso_robot_ui.robot.mock_client import MockRobotClient
 from denso_robot_ui.robot.motion import MotionRejected, MotionStatus
 from denso_robot_ui.robot.robot_worker import RobotWorker
@@ -210,10 +210,8 @@ class CollisionGuiTests(unittest.TestCase):
         patcher = patch("denso_robot_ui.robot.collision.SelfCollisionChecker", return_value=guard)
         patcher.start()
         self.addCleanup(patcher.stop)
-        self.addCleanup(guard.set_tool_box, None)  # The window gives the shared checker its tool box.
-        from denso_robot_ui.robot.collision import TOOL_BOX_MM
+        self.addCleanup(guard.set_tool_box, None)  # The window gives the shared checker its tool.
         with patch("denso_robot_ui.config.SELF_COLLISION_GUARD_ENABLED", False), \
-                patch("denso_robot_ui.config.TOOL_BOX_MM", dict(TOOL_BOX_MM), create=True), \
                 patch("denso_robot_ui.config.PATH_TYPE", "joint", create=True), \
                 patch("denso_robot_ui.ui.robot_view.VP6242Model", return_value=guard.model):
             self.window = UltraWindow(self.client, mock=True)
@@ -253,25 +251,26 @@ class CollisionGuiTests(unittest.TestCase):
         self.assertTrue(window.execute.isEnabled())
         self.assertTrue(all(item.opts["color"][0] != 1. for item in red_links))
 
-    def test_tool_tab_box_reaches_the_checker_and_settings(self):
+    def test_tool_tab_box_reaches_the_checker_and_the_tool(self):
         window = self.window
         self.assertEqual(window.tool_box_mm(), {"x_up": 90.0, "x_down": 80.0, "y": 50.0, "z": 60.0,
                                                 "x_offset": 0.0, "y_offset": 0.0, "z_offset": 0.0})
         guard = window.collision_checker()
-        self.assertEqual(guard.tool_box_mm, window.tool_box_mm())
+        np.testing.assert_allclose(guard.tool_shapes_mm[0], tool_box_corners_mm(window.tool_box_mm()))
         window.tool_box["x_up"].setValue(120.0)
-        self.assertEqual(guard.tool_box_mm["x_up"], 120.0)
+        self.assertEqual(guard.tool_shapes_mm[0][:, 0].min(), -120.0)
+        self.assertEqual(window.tool_tab.tool.box_mm["x_up"], 120.0)  # Saved with the tool.
         window.tool_box["z"].setValue(0.0)  # No volume: no box.
-        self.assertIsNone(guard.tool_box_mm)
-        with patch("denso_robot_ui.config.save_settings") as save:
-            window.save_settings()
-        self.assertEqual(save.call_args.kwargs["TOOL_BOX_MM"]["x_up"], 120.0)
+        self.assertEqual(guard.tool_shapes_mm, [])
+        self.assertIsNone(window.tool_points_mm())
 
     def test_tool_box_drawn_on_the_flange_and_red_when_it_collides(self):
         window = self.window
         view = window.robot_view
         view.set_item_visible("tool_box_target", True)  # Whatever the user's saved View panel says.
+        view.set_item_visible("tool_box", True)
         view.panel.set_style("robot_target", opacity=0.55)
+        view.panel.set_style("robot", **{view._robot_opacity_field(): 1.0})
         edges, faces = view.tool_box_items[1]
         self.assertTrue(edges.visible())
         np.testing.assert_allclose(view.tool_box_corners.min(axis=0), [-0.09, -0.025, 0.0])
@@ -353,7 +352,7 @@ class ToolBoxTests(unittest.TestCase):
         self.guard.set_tool_box({**self.default, "z_offset": -150.0})  # Back through the wrist.
         pairs = self.guard.collisions(self.PLOTTING)
         self.assertIn(("link5", "tool0"), pairs)
-        self.assertIn("link5 / tool box", pairs_text(pairs))
+        self.assertIn("link5 / tool", pairs_text(pairs))
         self.guard.set_tool_box(None)
         self.assertEqual(self.guard.collisions(self.PLOTTING), ())
 

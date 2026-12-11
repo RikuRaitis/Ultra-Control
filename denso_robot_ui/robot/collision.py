@@ -2,8 +2,8 @@
 
 The supplied URDF's collision mesh files are absent. Convex envelopes are built
 from the full visual meshes instead; they can reject clear poses near concave
-surfaces. Adjacent links share joints and are excluded. The tool is a box on the
-flange (Tool tab, set_tool_box; until there is a 3D model of the pen holder);
+surfaces. Adjacent links share joints and are excluded. The tool (Tool tab,
+robot/tool.py) is one convex envelope per 3D part, or a box without parts;
 surroundings and the controller's actual trajectory are not modelled: joint moves
 are sampled as joint interpolation, linear moves as a straight J6-flange line.
 """
@@ -22,8 +22,8 @@ TOOL_BOX_MM = {"x_up": 90.0, "x_down": 80.0, "y": 50.0, "z": 60.0, "x_offset": 0
 
 
 def pairs_text(pairs):
-    """Colliding pairs for messages: "link4 / tool box, ..."."""
-    name = lambda link: "tool box" if link == TOOL_LINK else link
+    """Colliding pairs for messages: "link4 / tool, ..."."""
+    name = lambda link: "tool" if link == TOOL_LINK else link
     return ", ".join(f"{name(a)} / {name(b)}" for a, b in pairs)
 
 
@@ -89,6 +89,7 @@ class SelfCollisionChecker:
         self._adjacent.add(frozenset(("link6", TOOL_LINK)))  # The tool is mounted on the flange.
         self._ConvexHull = ConvexHull
         self.tool_box_mm = None
+        self.tool_shapes_mm = []
         self._geometry = (self.boxes, self._pairs(self.boxes))
 
     @property
@@ -102,22 +103,29 @@ class SelfCollisionChecker:
                 and frozenset((boxes[a].link, boxes[b].link)) not in skip]
 
     def set_tool_box(self, box_mm):
-        """Check the tool as a box on the flange (TOOL_BOX_MM keys, mm), or None for no tool.
-        Safe while another thread checks: the geometry is swapped in one assignment."""
-        boxes = [box for box in self._geometry[0] if box.link != TOOL_LINK]
+        """Check the tool as a box on the flange (TOOL_BOX_MM keys, mm), or None for no tool."""
         corners = tool_box_corners_mm(box_mm)
+        self.set_tool_shapes([] if corners is None else [corners])
+        self.tool_box_mm = dict(box_mm) if box_mm else None
+
+    def set_tool_shapes(self, shapes_mm):
+        """Check the tool as convex envelopes on the flange, one per point set (mm, flange
+        frame; a tool's parts or its box); empty for no tool. Safe while another thread
+        checks: the geometry is swapped in one assignment."""
+        boxes = [box for box in self._geometry[0] if box.link != TOOL_LINK]
+        shapes = [np.asarray(shape, float) / 1000.0 for shape in shapes_mm]
         skip = ()
-        if corners is not None:
-            # link5 lies behind the flange face (flange z <= 0) and J6 turns about the flange
-            # axis, so a box on the face's pen side can never reach it; the padding would.
-            if corners[:, 2].min() >= 0.0:
-                skip = (frozenset(("link5", TOOL_LINK)),)
-            points = corners / 1000.0
+        # link5 lies behind the flange face (flange z <= 0) and J6 turns about the flange
+        # axis, so a tool on the face's pen side can never reach it; the padding would.
+        if shapes and min(points[:, 2].min() for points in shapes) >= 0.0:
+            skip = (frozenset(("link5", TOOL_LINK)),)
+        for points in shapes:
             low, high = points.min(axis=0), points.max(axis=0)
             hull = self._ConvexHull(points)
             boxes.append(LinkEnvelope(TOOL_LINK, (low + high) / 2, (high - low) / 2 + self.margin_m,
                                       hull.equations, points[hull.vertices]))
-        self.tool_box_mm = dict(box_mm) if box_mm else None
+        self.tool_box_mm = None
+        self.tool_shapes_mm = [np.asarray(shape, float) for shape in shapes_mm]
         self._geometry = (boxes, self._pairs(boxes, skip))
 
     def collisions(self, joints):

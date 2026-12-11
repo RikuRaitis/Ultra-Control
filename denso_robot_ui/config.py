@@ -18,12 +18,14 @@ def load_settings():
             globals()[key] = value
 
 
-def save_settings(**changes):
-    """Preserve other settings and replace the file atomically."""
+def save_settings(remove=(), **changes):
+    """Preserve other settings and replace the file atomically; `remove`: keys no longer used."""
     with SETTINGS_PATH.open(encoding="utf-8") as source:
         values = json.load(source)
     if not isinstance(values, dict):
         raise ValueError(f"{SETTINGS_PATH} must contain a JSON object")
+    for key in remove:
+        values.pop(key, None)
     values.update(changes)
     temporary = None
     try:

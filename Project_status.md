@@ -7,7 +7,20 @@ Next robot session - Check if we can feed the "tool" coordinates directly contro
 
 Should we discard b-cap library? We are feeding points on the side anyway? Is there enough resons to keep it?
 
-Add tool 3D file with pen and related settings and safety margins
+Lets add real tool support to app
+- Tool is a folder that have 3d files and json file for configuration
+- Changing and modifying tool happens in tool tab, all settings in tab are stored to tool spesific json file
+- Change UI so that tool can be "Loaded" from the disk
+- Every tool can have (but doesn´t need to have) 3D model that will be used in 3D view and collision detection
+- Every tool 3D model can consist one or more 3D files. If 3D model is given, it can be used directly in collision detection, if not allow user to edit bounding box in UI numerically.
+- There must be way in UI to rotate and move the tool correct place in relation of flange face. Combined setting for all 3D models in that tool, but there needs to be option to move, rotate and scale (separately for each axis) single 3D file. In this case the pen model is generic and we might use longer or wider pens.
+- Create two tools for testing PenPloter and TestTool
+  - C:\Users\rikut\Desktop\käsivarsi robotti\Ultra Control\tools\PenPlotter
+  - C:\Users\rikut\Desktop\käsivarsi robotti\Ultra Control\tools\TestTool
+
+
+Plan first
+
 
 
 ## 2. Issues (user only, Claude does not edit)
@@ -171,6 +184,9 @@ Robot check 2026-12-11 13:04–13:06 (logo 175%, 10%/10%, three plots): better (
 - **The app's feedback is not the real pen track.** Use it for timing, stops and rough speed only. Judge accuracy from the ink on paper (photo from straight above with a ruler) or from the probe's `record` (a read every ~2 ms).
 - `python -m denso_robot_ui.tools.robot_probe` (app disconnected): `info`, `chain`, `rbs`, `record`. Dry run unless `--go`; speed limited to 25%, moves to 60 mm; Ctrl+C sends MotionSkip.
 - `app.log` has every move sent, with times.
+- **Tools** (2026-12-11): a tool is a folder under `tools/` with `tool.json` (TCP, mounting, parts, tool box; format in `robot/tool.py`) and optional 3D files in mm (STL, OBJ or PLY). The Tool tab loads one (**Load…**; a folder without `tool.json` gets one with every 3D file as a part) and saves every edit to its `tool.json` 0.5 s after the change and on exit. Each part with *Collision* on is one convex envelope for the self-collision guard and the way to the start; a tool without parts, or with a part that cannot be read, is its tool box. The TCP is set on its own; the parts do not move it.
+  - `tools/PenPlotter`: QuickAdapter, PenHolder and Pen (Fusion 360 STL exports; origin at the centre of the adapter's mounting face, parts stacked along file −X, pen along file +Y). Mounting rotation X 90°, Y 90° turns file −X into flange +Z and file +Y into flange +X. With no other mounting offset the model's pen tip is at (98.5, 0, 32.4) mm, against the old TCP (76.9, 0, 23) mm; the user is adjusting the TCP and mounting (`tool.json` holds the current values) and will explain the difference. ⏳
+  - `tools/TestTool`: no 3D files; a 40 × 40 × 100 mm tool box, TCP (0, 0, 100) mm.
 - `python -X utf8 -m denso_robot_ui.tools.robot_plot_check [--drawing FILE] [--scale %] [--runs 10/10,30/50] [--go]`: plots a drawing with the pen lifted through the app's window code (no UI use) and reports, from `app.log` send times, the free-curve definition time per point and every pause where the arm waited for the app. Dry run unless `--go`.
 - `python -X utf8 -m denso_robot_ui.tools.robot_tool_check [--tool N] [--static | --go] [--offline J1,…,J6]`: robot test T16, the pen as the controller's tool (11.4 #3). Dry run reads and plans only; `--offline` plans from given joints without the controller.
 
@@ -239,7 +255,10 @@ Terms follow industrial-robot (DENSO) and CNC / plotter usage. **Rule:** use the
 | Joint (J1–J6) | One robot axis; its position is an angle in degrees. |
 | Flange | The J6 mounting face where the tool is attached. |
 | TCP (tool center point) | The working point of the tool: here the pen tip. Set on the Tool tab as an offset from the flange. |
-| Tool box | The pen holder as a box on the flange (Tool tab: X up, X down, Y, Z and position), until there is a 3D model of it. The self-collision guard checks it against the arm, the way to the start keeps it above the paper, and the 3D view draws it (View panel: Tool box). |
+| Tool | What is mounted on the flange: a folder under `tools/` with `tool.json` and optional 3D files (Tool tab: **Load…**). Holds the TCP, the mounting, the parts and the tool box. The self-collision guard checks it against the arm, the way to the start keeps it above the paper, and the 3D view draws it (View panel: Tool). Added 2026-12-11. |
+| Mounting | Position and rotation of the whole tool on the flange (flange frame; rotations X, then Y, then Z). Added 2026-12-11. |
+| Part | One 3D file of a tool, with its own position, rotation, scale per axis and *Collision* (checked by the guard as its convex envelope). Added 2026-12-11. |
+| Tool box | A tool without 3D parts, as a box on the flange (Tool tab: X up, X down, Y, Z and position). Also stands in when a part file cannot be read. |
 | Target | The pose the robot is asked to move to. |
 | Actual | The pose the controller reports (feedback). |
 | Pose | A set of joint angles (Poses tab: preset positions). |
@@ -312,7 +331,7 @@ Open items only. Fixed items are removed once they are committed; git history ha
 
 ### 10.2 Fixed, not yet committed
 
-Nothing (all committed 2026-12-11).
+- Tool support (2026-12-11): tool folders, Tool tab with Load…, 3D parts in the view and the collision check (section 7.6).
 
 ### 10.3 Watch
 
@@ -387,6 +406,7 @@ Pen lifted unless said. Each can run from Claude's scripts with the user's yes.
 8. ⏳ **T7 dips at S → S and L → L joins** at acceleration 10 / 50 / 100%, 25% speed (probe `record` for the dip depth). Sets `BLEND_SPEED_FACTOR`.
 9. ⏳ **T12 speed in tight bends** at 10 / 50 / 100%: does the controller slow down in a tight Move S bend by itself?
 10. ⏳ **Feedback polls during the `T0` wait** (10.1 #2): are they safe?
+11. ⏳ **T19 PenPlotter 3D model against the real holder:** after the user confirms the model's placement (7.6). Ready: `python -X utf8 -m denso_robot_ui.tools.robot_plot_check --lift 100` (dry run) reports the lowest pen tip, flange and tool (now the model) heights; at the start pose, measure the holder's lowest point above the paper with a ruler and compare. Decides whether the 100 mm lift (section 13) can go.
 
 ### 11.5 Needed on the robot, with a photo of the drawing
 
@@ -418,7 +438,7 @@ Working rules for Claude (and other coding agents). AGENTS.md points here.
   Fix trivial bugs straight away; write the other findings to section 10 (Code review).
 - **Fixing a bug listed here:** after it is fixed and verified, update this file (move it to 10.2, then out when committed). Ask the user to verify non-trivial fixes.
 - **Commit** this file with the normal commits, and update 10.2 when committing: committed items leave 10.2. When asked to commit and push, commit on `main` and push to `origin/main`; no feature branch unless asked.
-- **Settings:** every persistent setting goes in the repository-root `settings.json`, loaded at startup and saved on exit through `denso_robot_ui/config.py`. Wire new UI settings into both loading and saving; no other preferences file or registry. Keep transient robot state (connection, motors, commanded targets) out of it. Preserve unrelated settings and replace the file atomically. Scripts that drive the app exit with `os._exit` so they don't save settings.
+- **Settings:** every persistent setting goes in the repository-root `settings.json`, loaded at startup and saved on exit through `denso_robot_ui/config.py`. Wire new UI settings into both loading and saving; no other preferences file or registry. Keep transient robot state (connection, motors, commanded targets) out of it. Preserve unrelated settings and replace the file atomically. Scripts that drive the app exit with `os._exit` so they don't save settings. **Exception (user, 2026-12-11):** a tool's own settings (TCP, mounting, parts, tool box) are tool data and go in its folder's `tool.json` (`robot/tool.py`, atomic replace); `settings.json` keeps only which tool was loaded (`TOOL_PATH`). Tests turn the Tool tab's autosave off (`tests/__init__.py`) and use their own temporary tools.
 - **UI text:** use the terms in section 9; propose the usual robotics / CNC / plotter term before using a non-standard one, and add agreed terms to section 9.
 - **Simulation:** mirror every change to real plotting in the simulation and the 3D view.
 - **Tests:** `python -X utf8 -m unittest discover -s denso_robot_ui/tests -t .` (plain unittest; about 6–10 minutes).
@@ -433,7 +453,7 @@ Working rules for Claude (and other coding agents). AGENTS.md points here.
 - Never send more than 200 free-curve points per curve (error 26714 stops RobSlave and the motors).
 - Avoid heavy jobs on the PC while plotting.
 - End of session: motors off, RobSlave stopped, disconnect.
-- The pen holder has no 3D model: the tool box (Tool tab) stands in for it, and it is only as good as its sizes. A joint move that flips the wrist can swing the holder low (near-collision 2026-12-11, 10.1 #8). Until the tool box check is verified on the robot, robot tests lift the pen 100 mm (`robot_plot_check --lift 100`), and the dry run's lowest pen tip, flange and tool box heights are read before `--go`.
+- The PenPlotter tool has a 3D model (since 2026-12-11), but its placement on the flange and the TCP are not yet confirmed (being adjusted; user to explain, 7.6). The collision check is only as good as the model's placement. A joint move that flips the wrist can swing the holder low (near-collision 2026-12-11, 10.1 #8). Until the tool check is verified on the robot, robot tests lift the pen 100 mm (`robot_plot_check --lift 100`), and the dry run's lowest pen tip, flange and tool heights are read before `--go`.
 
 ## 14. Controller errors seen
 

@@ -1,0 +1,91 @@
+{
+  "name": "PenPlotter",
+  "tcp_mm": [
+    100.9,
+    0.0,
+    23.0
+  ],
+  "mounting": {
+    "position_mm": [
+      0.0,
+      0.0,
+      -5.0
+    ],
+    "rotation_deg": [
+      90.0,
+      90.0,
+      0.0
+    ]
+  },
+  "parts": [
+    {
+      "file": "QuickAdapter.stl",
+      "position_mm": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "rotation_deg": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "scale": [
+        1.0,
+        1.0,
+        1.0
+      ],
+      "color": "#8a9199",
+      "collision": true
+    },
+    {
+      "file": "PenHolder.stl",
+      "position_mm": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "rotation_deg": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "scale": [
+        1.0,
+        1.0,
+        1.0
+      ],
+      "color": "#3f7cc0",
+      "collision": true
+    },
+    {
+      "file": "Pen.stl",
+      "position_mm": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "rotation_deg": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "scale": [
+        1.0,
+        1.0,
+        1.0
+      ],
+      "color": "#2b2b2b",
+      "collision": true
+    }
+  ],
+  "box_mm": {
+    "x_up": 50.0,
+    "x_down": 80.0,
+    "y": 50.0,
+    "z": 60.0,
+    "x_offset": 0.0,
+    "y_offset": 0.0,
+    "z_offset": 0.0
+  }
+}

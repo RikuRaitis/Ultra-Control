@@ -515,8 +515,9 @@ class RobotView(QWidget):
             self.view.addItem(tool_axes)
             self.tool_axis_items.append(tool_axes)
             self.tool_link_items.append(tool_link)
-        # Tool box (Tool tab): the pen holder until there is a 3D model; edges and faint faces
-        # in the flange frame, live robot and target preview.
+        # The tool (Tool tab), live robot and target preview, in the flange frame: its 3D parts,
+        # or for a tool without parts the tool box (edges and faint faces).
+        self.tool_part_items = [[], []]  # Per robot: (colour, mesh item) per part.
         self.tool_box_corners = None  # 8 × 3, metres, flange frame.
         self.tool_box_items = []
         for _ in range(2):
@@ -646,12 +647,38 @@ class RobotView(QWidget):
             self._apply_tool_box(index)
         self.update_poses()
 
+    def set_tool_parts(self, meshes):
+        """Show the tool's 3D parts: (vertices in mm, flange frame; faces; colour) each."""
+        for items in self.tool_part_items:
+            for _, item in items:
+                self.view.removeItem(item)
+            items.clear()
+        for vertices_mm, faces, color in meshes:
+            data = gl.MeshData(vertexes=np.asarray(vertices_mm, float) / 1000.0, faces=np.asarray(faces))
+            for items in self.tool_part_items:
+                item = gl.GLMeshItem(meshdata=data, smooth=False, drawEdges=False, shader="robotLighting")
+                item.setDepthValue(1)
+                self.view.addItem(item)
+                items.append((rgba(color), item))
+        for index in (0, 1):
+            self._apply_tool_box(index)
+        self.update_poses()
+
     def _apply_tool_box(self, index):
         style = self.style("tool_box" + OVERLAY_SUFFIXES[index])
         alpha = self._robot_alpha[index] * style["opacity"]
         color = rgba(style["color"])
-        if index == 1 and "tool0" in self._target_collision_links:
+        colliding = index == 1 and "tool0" in self._target_collision_links
+        if colliding:
             color = (1.0, 0.18, 0.12, 1.0)
+        # Parts: their own colour, as opaque as the robot they are on.
+        part_alpha = self._robot_alpha[index]
+        part_shown = bool(style["visible"]) and part_alpha > 0.0
+        for part_color, item in self.tool_part_items[index]:
+            rgb = color[:3] if colliding else part_color[:3]
+            item.setColor((*rgb, part_alpha))
+            item.setGLOptions("opaque" if part_alpha >= 1.0 else "translucent")
+            item.setVisible(part_shown)
         edges, faces = self.tool_box_items[index]
         edges.setData(color=(*color[:3], alpha), width=style["width"])
         faces.setColor((*color[:3], alpha * 0.25))
@@ -1063,8 +1090,10 @@ class RobotView(QWidget):
                 for joint in self.model.arm_joints
             ]))
             tcp = poses.get("tool0", poses["link6"])
-            for item in self.tool_box_items[0 if tip is self.tool_tip_items[0] else 1]:
-                item.setTransform(pg.Transform3D(np.asarray(tcp, dtype=float)))
+            index = 0 if tip is self.tool_tip_items[0] else 1
+            flange = pg.Transform3D(np.asarray(tcp, dtype=float))
+            for item in (*self.tool_box_items[index], *(item for _, item in self.tool_part_items[index])):
+                item.setTransform(flange)
             axes.setData(pos=self._axis_segments(tcp, 0.06))
             tool = tool_pose(tcp, self.tool_offset)
             tool_axes.setData(pos=self._axis_segments(tool, 0.08))

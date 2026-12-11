@@ -55,10 +55,11 @@ def _robot_group(suffix, title, robot_opacity, overlay_opacity, who):
              f"TCP (tool tip) axes of the {who} robot and a line from the J6 flange."),
         Item(f"tcp_marker{suffix}", "TCP marker", "ball", {"visible": True, "color": "#ff1a1a", "size": 4.0},
              "Ball at the Cartesian point (TCP or flange, Angles & target tab); size is its radius in mm."),
-        Item(f"tool_box{suffix}", "Tool box", "line",
+        Item(f"tool_box{suffix}", "Tool", "line",
              {"visible": True, "opacity": overlay_opacity, "color": "#4fb8ff", "width": 2.0},
-             f"The pen holder as a box on the flange of the {who} robot (Tool tab), until there is a 3D "
-             "model of it. Red on the target when the self-collision guard finds it touching the arm."),
+             f"The tool on the flange of the {who} robot (Tool tab): its 3D parts in their own colours, "
+             "or the tool box (this colour, width and opacity) for a tool without parts. Red on the "
+             "target when the self-collision guard finds it touching the arm."),
         Item(f"joint_centers{suffix}", "Joint centres", "marker",
              {"visible": True, "opacity": overlay_opacity, "color": "#ffcc26", "marker": "dot", "size": 9.0},
              f"Joint centres of the {who} robot."),

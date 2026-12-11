@@ -266,10 +266,6 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         self.side_layout.insertWidget(0, box); self.connection_button.clicked.connect(self.toggle_connection)
 
     def _tool_box(self):
-        box = QWidget(); g = QGridLayout(box)
-        hint = QLabel("Tool head position on the J6 flange (flange frame)."); hint.setWordWrap(True)
-        g.addWidget(hint, 3, 0, 1, 2)
-        g.setColumnStretch(2, 1)
         # Shown on the Angles & target tab (_cartesian_controls).
         self.cartesian_reference = QComboBox()
         self.cartesian_reference.addItem(self.tr("TCP"), True)
@@ -280,69 +276,28 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
             "TCP: X/Y/Z and inverse kinematics use the tool centre point (the pen tip, Tool tab). "
             "Flange: they use the J6 flange. Both in robot coordinates; moves are always sent as "
             "joint angles.")
-        offset = getattr(config, "TOOL_OFFSET_MM", [0.0, 100.0, 50.0])
-        self.tool_offset = []
-        for i, (axis, value) in enumerate(zip("XYZ", offset)):
-            spin = QDoubleSpinBox(); spin.setRange(-500, 500); spin.setDecimals(1); spin.setSuffix(" mm")
-            spin.setValue(float(value)); spin.setAccessibleName(f"Tool offset {axis}")
-            spin.setToolTip(f"Tool head position along the J6 flange {axis} axis.")
-            g.addWidget(QLabel(f"Tool {axis}"), i, 0); g.addWidget(spin, i, 1)
-            self.tool_offset.append(spin)
-        self.tool_box = self._tool_box_spins(g, 4)
-        from ..robot.collision import tool_box_corners_mm
-        self.robot_view.set_tool_box(tool_box_corners_mm(self.tool_box_mm()))
-        self.tool_page = box
-        self.tabs.addTab(box, self.tr("Tool"))
+        from .tool_tab import ToolTab
+        self.tool_tab = self.tool_page = ToolTab(self)
+        self.tool_offset = self.tool_tab.tcp  # TCP spins (mm, flange frame).
+        self.tool_box = self.tool_tab.box     # Tool box spins, by TOOL_BOX_MM key.
+        self.tabs.addTab(self.tool_tab, self.tr("Tool"))
         self.robot_view.set_tool(self.tool_offset_mm(), self.cartesian_at_tool())
         self.cartesian_reference.currentIndexChanged.connect(self._tool_changed)
         for spin in self.tool_offset:
             spin.valueChanged.connect(self._tool_changed)
-        for spin in self.tool_box.values():
-            spin.valueChanged.connect(self._tool_box_changed)
-
-    def _tool_box_spins(self, g, row):
-        """Tool box size and position spins, from grid row `row`; a dict by TOOL_BOX_MM key."""
-        from ..robot.collision import TOOL_BOX_MM
-        saved = {**TOOL_BOX_MM, **dict(getattr(config, "TOOL_BOX_MM", {}) or {})}
-        title = QLabel(self.tr("Tool box")); title.setStyleSheet("font-weight: 600;")
-        g.addWidget(title, row, 0, 1, 2)
-        fields = [("x_up", "X up", "Length behind the flange axis, away from the pen tip (flange −X).", 0, 500),
-                  ("x_down", "X down", "Length from the flange axis towards the pen tip (flange +X).", 0, 500),
-                  ("y", "Y", "Width across the pen (flange Y), centred.", 0, 500),
-                  ("z", "Z", "Height out from the flange face (flange +Z).", 0, 500),
-                  ("x_offset", "Position X", "Moves the box along the flange X axis.", -500, 500),
-                  ("y_offset", "Position Y", "Moves the box along the flange Y axis.", -500, 500),
-                  ("z_offset", "Position Z", "Moves the box along the flange Z axis.", -500, 500)]
-        spins = {}
-        for i, (key, label, tip, low, high) in enumerate(fields, start=row + 1):
-            spin = QDoubleSpinBox(); spin.setRange(low, high); spin.setDecimals(1); spin.setSuffix(" mm")
-            spin.setValue(float(saved[key])); spin.setAccessibleName(f"Tool box {label}")
-            spin.setToolTip(tip + " The box stands for the pen holder in the collision checks until "
-                            "there is a 3D model of it.")
-            g.addWidget(QLabel(label), i, 0); g.addWidget(spin, i, 1)
-            spins[key] = spin
-        hint = QLabel("Pen holder as a box on the flange (flange frame, pen along +X). Checked against "
-                      "the arm and, on the way to the start, against the paper.")
-        hint.setWordWrap(True)
-        g.addWidget(hint, row + len(fields) + 1, 0, 1, 2)
-        g.setRowStretch(row + len(fields) + 2, 1)
-        return spins
 
     def tool_box_mm(self):
-        """The tool box (TOOL_BOX_MM keys, mm); None when it has no volume."""
-        box = {key: spin.value() for key, spin in self.tool_box.items()}
-        if box["x_up"] + box["x_down"] <= 0 or box["y"] <= 0 or box["z"] <= 0:
-            return None
-        return box
+        """The tool box (TOOL_BOX_MM keys, mm) when it stands for the tool; None when the tool
+        has 3D parts or the box has no volume."""
+        return self.tool_tab.box_mm()
 
-    def _tool_box_changed(self, *_):
-        from ..robot.collision import tool_box_corners_mm
-        self.robot_view.set_tool_box(tool_box_corners_mm(self.tool_box_mm()))
-        if self._collision_checker is not None:
-            self._collision_checker.set_tool_box(self.tool_box_mm())
-        self._schedule_collision_preview()
-        if hasattr(self, "plotter"):
-            self.plotter.invalidate_track()
+    def tool_points_mm(self):
+        """Every collision point of the tool (mm, flange frame: its parts or its box), or None."""
+        return self.tool_tab.points_mm()
+
+    def tool_key(self):
+        """Fingerprint of the tool's collision geometry (toolpath cache)."""
+        return self.tool_tab.key()
 
     def tool_offset_mm(self):
         return [spin.value() for spin in self.tool_offset]
@@ -645,7 +600,7 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
             from ..robot.collision import SelfCollisionChecker
             try:
                 self._collision_checker = SelfCollisionChecker(self.robot_view.model)
-                self._collision_checker.set_tool_box(self.tool_box_mm())
+                self._collision_checker.set_tool_shapes(self.tool_tab.shapes_mm)
             except Exception as exc:
                 self._collision_setup_error = str(exc)
             else:
@@ -1168,7 +1123,11 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         event.accept()
 
     def save_settings(self):
+        self.tool_tab.flush()  # The tool's own settings go to its tool.json.
+        tool_path = self.tool_tab.path_setting()
         config.save_settings(
+            remove=("TOOL_OFFSET_MM", "TOOL_BOX_MM"),  # Now in the tool's tool.json.
+            **({"TOOL_PATH": tool_path} if tool_path else {}),
             CONTROLLER_IP=self.ip.text().strip(),
             CONTROLLER_PORT=self.port.value(),
             POLL_HZ=self.rate.value(),
@@ -1181,8 +1140,6 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
             SELF_COLLISION_GUARD_ENABLED=self.self_collision_guard.isChecked(),
             TOOL_DOWN_AXIS=self.axis_down.currentIndex(),
             CARTESIAN_TARGET_AT_TOOL=self.cartesian_at_tool(),
-            TOOL_OFFSET_MM=self.tool_offset_mm(),
-            TOOL_BOX_MM={key: spin.value() for key, spin in self.tool_box.items()},
             PATH_TYPE=self.path_type.currentData(),
             MAIN_SPLITTER_SIZES=[int(v) for v in self.splitter.sizes()],
             # Last known robot pose, shown at the next start until feedback arrives (preview only).
