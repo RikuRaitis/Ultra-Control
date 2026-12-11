@@ -354,7 +354,13 @@ class AnglesTabTests(unittest.TestCase):
         self.window.show()
         self.app.processEvents()
         panel, gl = view.panel, view.view
-        self.assertEqual(panel.state["corner"], "top_right")
+        panel.load(panel.styles, {"corner": "top_left"})  # The default (the saved corner may differ).
+        self.assertEqual(panel.state["corner"], "top_left")
+        self.assertEqual((panel.x(), panel.y()), (12, 12))  # Top left: the 3D / 2D switch is top right.
+        switch = view.mode_switch
+        self.assertEqual(switch.x() + switch.width(), gl.width() - 12)
+        self.assertEqual(switch.y(), 12)
+        self.assertEqual(gl.compass_rect().right(), gl.width() - 12)
         panel.set_collapsed(True)  # Header only: the full list can be nearly as tall as the view.
         self.app.processEvents()
         panel.move(20, gl.height() - panel.height() - 40)  # Dropped near the lower left.
@@ -362,9 +368,10 @@ class AnglesTabTests(unittest.TestCase):
         self.assertEqual(panel.state["corner"], "bottom_left")
         self.assertEqual(panel.x(), 12)
         self.assertEqual(panel.y() + panel.height(), gl.height() - 12)
-        panel.move(10, 30)
+        panel.move(gl.width() - panel.width() - 10, 30)
         panel.snap()
-        self.assertGreater(panel.y(), 100)  # Top left: under the 3D / 2D switch and the compass.
+        self.assertEqual(panel.state["corner"], "top_right")
+        self.assertGreater(panel.y(), 100)  # Top right: under the 3D / 2D switch and the compass.
 
     def test_each_view_mode_keeps_its_robot_opacity(self):
         view = self.window.robot_view

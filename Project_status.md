@@ -7,19 +7,9 @@ Next robot session - Check if we can feed the "tool" coordinates directly contro
 
 Should we discard b-cap library? We are feeding points on the side anyway? Is there enough resons to keep it?
 
-Lets add real tool support to app
-- Tool is a folder that have 3d files and json file for configuration
-- Changing and modifying tool happens in tool tab, all settings in tab are stored to tool spesific json file
-- Change UI so that tool can be "Loaded" from the disk
-- Every tool can have (but doesn´t need to have) 3D model that will be used in 3D view and collision detection
-- Every tool 3D model can consist one or more 3D files. If 3D model is given, it can be used directly in collision detection, if not allow user to edit bounding box in UI numerically.
-- There must be way in UI to rotate and move the tool correct place in relation of flange face. Combined setting for all 3D models in that tool, but there needs to be option to move, rotate and scale (separately for each axis) single 3D file. In this case the pen model is generic and we might use longer or wider pens.
-- Create two tools for testing PenPloter and TestTool
-  - C:\Users\rikut\Desktop\käsivarsi robotti\Ultra Control\tools\PenPlotter
-  - C:\Users\rikut\Desktop\käsivarsi robotti\Ultra Control\tools\TestTool
-
-
-Plan first
+UI change.
+- Move the 3D/2D buttons to top/right corner as well as  the x direction box in 2d view
+- Move the Legend to top/left corner and remove the bounding box (transparent grey)
 
 
 
@@ -336,7 +326,8 @@ Open items only. Fixed items are removed once they are committed; git history ha
 
 - Settings tab (2026-12-12): full-detail robot model; *Check the tool against the wrist (link 5)*, off by default, because the link 5 envelope reaches the flange face and the tool always collided with it.
 - No tool (2026-12-12): the Tool tab can select no tool; the TCP is then the J6 flange.
-- Skip unreachable lines (2026-12-12): Plotter option, section 7.3.
+- Skip unreachable lines (2026-12-12): Plotter option, section 7.3. Fixed: when every round failed, the last round still dropped lines and the app crashed on the mismatched waypoints.
+- 3D view layout (2026-12-12): the 3D / 2D switch and the 2D X arrow are top right; the View panel is top left by default, without its grey box.
 
 ### 10.3 Watch
 

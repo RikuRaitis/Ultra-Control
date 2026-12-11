@@ -119,12 +119,12 @@ class TrackWorker(QThread):
     def run(self):
         try:
             track, turn_track, skipped = self.track, self.turn_track, []
-            for _ in range(SKIP_ROUNDS + 1):
+            for round_ in range(SKIP_ROUNDS + 1):
                 solution = self._solve(track, turn_track)
                 if solution is None:
                     return  # Cancelled.
-                if solution.reachable or self.rebuild is None:
-                    break
+                if solution.reachable or self.rebuild is None or round_ == SKIP_ROUNDS:
+                    break  # The solution always belongs to `track` / `turn_track`.
                 # Skip unreachable lines: drop every line with a problem waypoint and solve again,
                 # so what is plotted (travel included) is always checked as a whole.
                 used = turn_track if solution.lines_only else track

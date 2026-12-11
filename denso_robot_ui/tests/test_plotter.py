@@ -243,6 +243,7 @@ class PlotterTabTests(unittest.TestCase):
                 patch.object(config, "PLOTTER_ARC_MOVES", True, create=True), \
                 patch.object(config, "PLOTTER_LINE_MOVES", True, create=True), \
                 patch.object(config, "PLOTTER_TURN_PEN", False, create=True), \
+                patch.object(config, "PLOTTER_SKIP_UNREACHABLE", False, create=True), \
                 patch.object(config, "PLOTTER_TRAVEL_SPEED_MM_S", 800.0, create=True), \
                 patch.object(config, "PLOTTER_ACCELERATION_MM_S2", 2500.0, create=True), \
                 patch.object(config, "PLOTTER_PLACEMENT", {"x": 300, "y": 0, "z": 50}, create=True):
@@ -317,6 +318,15 @@ class PlotterTabTests(unittest.TestCase):
         plotter.skip_unreachable.setChecked(False)  # Changes the toolpath: generate again.
         self.assertIsNone(plotter.solution)
         self.assertFalse(view.plotter_items["skipped"].visible())
+        # No rounds left: the last failed solve is shown as it is, nothing dropped after it
+        # (it once dropped lines anyway and crashed on the mismatched waypoints).
+        plotter.skip_unreachable.setChecked(True)
+        with patch("denso_robot_ui.ui.plotter_tab.SKIP_ROUNDS", 0):
+            plotter.generate_track()
+            self.wait_for(lambda: plotter.worker is None, timeout=120)
+        self.assertFalse(plotter.solution.reachable)
+        self.assertEqual(plotter.track.stroke_count, 2)
+        self.assertEqual(len(plotter.solution.failed), len(plotter.track.points))
 
     def test_load_place_generate_and_simulate(self):
         plotter, view = self.plotter, self.window.robot_view

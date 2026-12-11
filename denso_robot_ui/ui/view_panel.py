@@ -36,7 +36,6 @@ MARKER_KEYS = tuple(key for key, _ in MARKERS)
 CORNERS = ("top_left", "top_right", "bottom_left", "bottom_right")
 LIGHT_MIX = 0.6  # A dual item's light shade: this far from its base colour towards white.
 PANEL_MARGIN = 12
-PANEL_ALPHA, PANEL_HOVER_ALPHA = 165, 235
 
 
 def _robot(key, label, opacity, tooltip):
@@ -226,7 +225,7 @@ def _apply_legacy(styles, config):
 def load_panel(saved, legacy=None):
     """Panel state (corner, collapsed, collapsed groups, what each group's eye brings back)
     from saved VIEW_PANEL."""
-    state = {"corner": "top_right", "collapsed": False, "collapsed_groups": [], "group_restore": {}}
+    state = {"corner": "top_left", "collapsed": False, "collapsed_groups": [], "group_restore": {}}
     if legacy is not None and getattr(legacy, "SHOW_VIEW_SETTINGS", None) is False:
         state["collapsed"] = True
     if isinstance(saved, dict):
@@ -507,16 +506,15 @@ class ViewPanel(QFrame):
     style_changed = Signal(str)  # Item key.
     panel_changed = Signal()     # Corner or collapsing changed.
 
-    def __init__(self, parent, top_left_offset=0):
+    def __init__(self, parent, top_right_offset=0):
         super().__init__(parent)
         self.setObjectName("viewPanel")
         self.styles = default_styles()
         self.state = load_panel(None)
         self.mode = "3d"  # Robot opacity is kept per camera mode.
         self.menu = None
-        self.top_left_offset = top_left_offset  # Room under the 3D / 2D switch in the top-left corner.
+        self.top_right_offset = top_right_offset  # Room under the 3D / 2D switch in the top-right corner.
         self._drag = None
-        self._hover = False
         self._apply_background()
         outer = QVBoxLayout(self)
         outer.setContentsMargins(8, 6, 8, 8); outer.setSpacing(2)
@@ -571,21 +569,11 @@ class ViewPanel(QFrame):
 
     # ----- Appearance -----
     def _apply_background(self):
-        alpha = PANEL_HOVER_ALPHA if self._hover else PANEL_ALPHA
+        # No box behind the panel (2026-12-12): the items sit straight on the view.
         self.setStyleSheet(
-            f"#viewPanel {{ background: rgba(40, 43, 47, {alpha}); border-radius: 8px; }}"
+            "#viewPanel { background: transparent; }"
             "#viewPanel QLabel { color: white; }"
             "#viewPanel QToolButton { color: white; border: none; font-weight: bold; }")
-
-    def enterEvent(self, event):
-        self._hover = True
-        self._apply_background()
-        super().enterEvent(event)
-
-    def leaveEvent(self, event):
-        self._hover = False
-        self._apply_background()
-        super().leaveEvent(event)
 
     def _show_state(self):
         collapsed = self.state["collapsed"]
@@ -715,7 +703,7 @@ class ViewPanel(QFrame):
         if parent is None:
             return
         corner = self.state["corner"]
-        top = PANEL_MARGIN + (self.top_left_offset if corner == "top_left" else 0)
+        top = PANEL_MARGIN + (self.top_right_offset if corner == "top_right" else 0)
         available = max(80, parent.height() - top - PANEL_MARGIN)
         self.body.adjustSize()
         content = self.header.sizeHint().height() + 14

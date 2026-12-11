@@ -57,7 +57,8 @@ TOP_MAX_DISTANCE = 3.0 / (2 * math.tan(math.radians(TOP_FOV_DEG) / 2))   # About
 DEFAULT_FOV_DEG = 60.0
 TOP_ROTATE_DEG_PER_PX = 0.4   # 2D right-drag: turn per pixel of horizontal movement.
 TOP_SNAP_DEG = 15.0           # 2D right-drag with Ctrl: turn in steps from the fitted angle.
-COMPASS_RECT = QRectF(12, 62, 44, 44)  # 2D: robot X arrow under the 3D / 2D switch (click: refit).
+OVERLAY_MARGIN = 12  # The 3D / 2D switch and the 2D compass: top right, this far from the edges.
+COMPASS_SIZE, COMPASS_TOP = 44, 62  # 2D: robot X arrow under the 3D / 2D switch (click: refit).
 VIEW_MODES = ("3d", "2d")
 # Plotter layer -> the View panel item whose style it takes. Layers not listed keep their own
 # fixed look (the track before its moves are known and the pen-angle search).
@@ -117,6 +118,19 @@ class ScaledGLViewWidget(gl.GLViewWidget):
     marker_layers = ()  # MarkerLayer objects painted over the scene.
     top_down = False
     top_base_azimuth = 180.0
+    top_right_widget = None  # Kept in the top-right corner (the 3D / 2D switch).
+
+    def compass_rect(self):
+        return QRectF(self.width() - OVERLAY_MARGIN - COMPASS_SIZE, COMPASS_TOP, COMPASS_SIZE, COMPASS_SIZE)
+
+    def place_top_right(self):
+        if self.top_right_widget is not None:
+            self.top_right_widget.move(max(0, self.width() - self.top_right_widget.width() - OVERLAY_MARGIN),
+                                       OVERLAY_MARGIN)
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        self.place_top_right()
     compass_clicked = None
 
     def _shift(self, ev):
@@ -130,7 +144,7 @@ class ScaledGLViewWidget(gl.GLViewWidget):
         if self.top_down:
             self._pan_from = ev.position()
             self._rotating = None
-            if COMPASS_RECT.contains(ev.position()) and self.compass_clicked is not None:
+            if self.compass_rect().contains(ev.position()) and self.compass_clicked is not None:
                 self._pan_from = None
                 self.compass_clicked()
             elif ev.button() == Qt.RightButton:
@@ -232,7 +246,7 @@ class ScaledGLViewWidget(gl.GLViewWidget):
         return math.degrees(math.atan2(-(b.y() - a.y()), b.x() - a.x()))
 
     def _paint_compass(self, painter):
-        rect = COMPASS_RECT
+        rect = self.compass_rect()
         painter.setPen(Qt.NoPen)
         painter.setBrush(QColor(40, 43, 47, 220))
         painter.drawRoundedRect(rect, 8, 8)
@@ -430,7 +444,7 @@ class RobotView(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self.view, 1)
-        # 3D / 2D camera mode, top left. Clicking a mode again resets (3D) or refits (2D) the camera.
+        # 3D / 2D camera mode, top right. Clicking a mode again resets (3D) or refits (2D) the camera.
         self.mode_switch = QWidget(self.view)
         self.mode_switch.setObjectName("viewMode")
         self.mode_switch.setStyleSheet(
@@ -456,9 +470,10 @@ class RobotView(QWidget):
             self.mode_buttons[mode] = button
         self.mode_buttons["3d"].setChecked(True)
         self.mode_switch.adjustSize()
-        self.mode_switch.move(12, 12)  # Top left; the 2D compass sits under it.
+        self.view.top_right_widget = self.mode_switch  # Top right; the 2D compass sits under it.
+        self.view.place_top_right()
         # The View panel: every item's visibility and style (see view_panel).
-        self.panel = ViewPanel(self.view, top_left_offset=int(COMPASS_RECT.bottom()) - 12 + 8)
+        self.panel = ViewPanel(self.view, top_right_offset=COMPASS_TOP + COMPASS_SIZE - OVERLAY_MARGIN + 8)
         self.panel.style_changed.connect(self.apply_style)
         self.grid_item = grid = gl.GLGridItem()
         grid.setSize(1.2, 1.2)
