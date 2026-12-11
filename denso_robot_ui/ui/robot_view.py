@@ -64,7 +64,7 @@ VIEW_MODES = ("3d", "2d")
 LAYER_STYLE = {"outline": "outline", "track_up": "travel", "sim_trail": "sim", "actual_trail": "actual",
                "pen_down": "pen_down", "pen_up": "pen_up", "stops": "stops", "joins": "joins",
                "waypoints": "waypoints", "track_bad": "unreachable", "sim_pen": "sim_pen",
-               "pen_turns": "pen_turns"}
+               "pen_turns": "pen_turns", "skipped": "skipped"}
 # Layers coloured by type, one line item per type (each type has its own style): prefix, types.
 TYPED_LAYERS = {"drawing": ("drawing_", ("line", "arc", "curve")),
                 "track_moves": ("move_", ("linear", "arc", "spline"))}
@@ -470,6 +470,7 @@ class RobotView(QWidget):
         self._add_world_axes()
         self.world_axis_items.append(axes)
         self.solid_items, self.target_items = [], []
+        self.full_detail = False  # Simplified meshes (set_full_detail).
         self._robot_alpha = [1.0, 0.55]  # Live, target preview.
         for visual in self.model.simplified_visuals:
             mesh = gl.MeshData(vertexes=visual.vertices, faces=visual.faces)
@@ -559,6 +560,7 @@ class RobotView(QWidget):
         for key, color, width, mode in (
                 ("outline", DRAWING_OUTLINE_COLOR, 1, "line_strip"),
                 ("track_up", TRACK_UP_COLOR, 1, "lines"),
+                ("skipped", POINT_UNREACHABLE_COLOR, 2, "lines"),
                 ("track_down", TRACK_DOWN_COLOR, 2, "lines"),
                 ("sim_trail", SIM_TRAIL_COLOR, 3, "lines"),
                 ("search_trail", SEARCH_TRAIL_COLOR, 3, "line_strip"),
@@ -645,6 +647,17 @@ class RobotView(QWidget):
                 face_item.setMeshData(vertexes=c, faces=faces)
         for index in (0, 1):
             self._apply_tool_box(index)
+        self.update_poses()
+
+    def set_full_detail(self, full):
+        """Draw the robot with its full meshes (about 55,000 triangles) or the simplified ones
+        (about 19,000; the default). The collision check always uses the full meshes."""
+        self.full_detail = bool(full)
+        visuals = self.model.visuals if self.full_detail else self.model.simplified_visuals
+        for items in (self.solid_items, self.target_items):
+            for index, (visual, (_, item)) in enumerate(zip(visuals, items)):
+                item.setMeshData(meshdata=gl.MeshData(vertexes=visual.vertices, faces=visual.faces))
+                items[index] = (visual, item)
         self.update_poses()
 
     def set_tool_parts(self, meshes):
@@ -907,7 +920,7 @@ class RobotView(QWidget):
         if data_mm is None or len(data_mm) == 0:
             item.setVisible(False)
             return
-        if key in ("track_up", "track_down", "sim_trail"):
+        if key in ("track_up", "track_down", "sim_trail", "skipped"):
             positions = self._line_pairs(data_mm)
         else:
             positions = np.asarray(data_mm, dtype=float).reshape(-1, 3) / 1000.0

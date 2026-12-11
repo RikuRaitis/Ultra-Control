@@ -349,12 +349,25 @@ class ToolBoxTests(unittest.TestCase):
 
     def test_box_reaching_into_the_arm_is_found_and_named(self):
         from denso_robot_ui.robot.collision import pairs_text
+        self.guard.set_tool_wrist_check(True)
+        self.addCleanup(self.guard.set_tool_wrist_check, False)
         self.guard.set_tool_box({**self.default, "z_offset": -150.0})  # Back through the wrist.
         pairs = self.guard.collisions(self.PLOTTING)
         self.assertIn(("link5", "tool0"), pairs)
         self.assertIn("link5 / tool", pairs_text(pairs))
         self.guard.set_tool_box(None)
         self.assertEqual(self.guard.collisions(self.PLOTTING), ())
+
+    def test_wrist_check_is_a_setting(self):
+        box = {**self.default, "z_offset": -2.0}  # Just behind the flange face: touches link5's envelope.
+        self.guard.set_tool_box(box)
+        self.assertNotIn(("link5", "tool0"), self.guard.collisions(self.PLOTTING))  # Off by default.
+        self.guard.set_tool_wrist_check(True)
+        self.addCleanup(self.guard.set_tool_wrist_check, False)
+        self.assertIn(("link5", "tool0"), self.guard.collisions(self.PLOTTING))
+        self.assertEqual(self.guard.tool_box_mm, box)
+        self.guard.set_tool_box({**self.default, "z_offset": -0.0001})  # On the face (rounding): never reaches it.
+        self.assertNotIn(("link5", "tool0"), self.guard.collisions(self.PLOTTING))
 
     def test_long_box_hits_the_arm_with_the_wrist_bent(self):
         self.guard.set_tool_box({**self.default, "x_up": 200.0})

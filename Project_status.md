@@ -115,6 +115,7 @@ Safety stays as it is today: every path is checked before it is sent, Stop works
   - other curves → Move S (free curve) through points placed so the app's stand-in spline stays within 0.05 mm of the drawing (section 8).
 - Moves on the paper split at sharp corners (default 40°). *Stop at sharp corners* is off by default, so the arm passes corners with `@P`.
 - Every waypoint is solved with the app's arm model and checked for reach, joint limits and joint jumps. Generate compares pen angles about the pen's own axis and picks the one with the least wrist travel. *Let the pen angle change* (Advanced) lets the pen turn where no single angle reaches; that toolpath uses lines only.
+- *Skip unreachable lines* (Advanced, off by default): when no full toolpath is found, every line with a failed waypoint is dropped and the rest is solved again in full (up to 5 rounds). Only a fully checked toolpath is plotted; the skipped lines show red in the 3D view (*Skipped lines*) and the status says "N of M lines skipped". A saved toolpath keeps its skipped lines.
 - The whole toolpath is checked for self-collision at Generate; plot moves of a checked toolpath skip the per-move check.
 - Pen changes: lift and travel pass through in the air (`@P`); the pen stops 1 mm above the paper and goes straight down. The move to the start rises straight up, crosses at a safe height and comes straight down (`plotter/start_path.py`), so the pen does not drag across the paper.
 - Free curves are defined in the background from the start of the plot (since 2026-12-11; before, one ahead): the first three when the run starts, then each one as soon as the curve three before it has finished, because the controller keeps only curves 1–3 (used in turn, at most 200 points per curve). The worker defines in parts of about 30 ms and sends waiting moves in between, so a long definition no longer holds back the lines after a curve.
@@ -255,9 +256,10 @@ Terms follow industrial-robot (DENSO) and CNC / plotter usage. **Rule:** use the
 | Joint (J1–J6) | One robot axis; its position is an angle in degrees. |
 | Flange | The J6 mounting face where the tool is attached. |
 | TCP (tool center point) | The working point of the tool: here the pen tip. Set on the Tool tab as an offset from the flange. |
-| Tool | What is mounted on the flange: a folder under `tools/` with `tool.json` and optional 3D files (Tool tab: **Load…**). Holds the TCP, the mounting, the parts and the tool box. The self-collision guard checks it against the arm, the way to the start keeps it above the paper, and the 3D view draws it (View panel: Tool). Added 2026-12-11. |
+| Tool | What is mounted on the flange: a folder under `tools/` with `tool.json` and optional 3D files (Tool tab: **Load…**), or **No tool** (the TCP is the flange, DENSO tool 0; nothing drawn or checked; saved as `TOOL_PATH` ""). Holds the TCP, the mounting, the parts and the tool box. The self-collision guard checks it against the arm, the way to the start keeps it above the paper, and the 3D view draws it (View panel: Tool). Added 2026-12-11. |
 | Mounting | Position and rotation of the whole tool on the flange (flange frame; rotations X, then Y, then Z). Added 2026-12-11. |
 | Part | One 3D file of a tool, with its own position, rotation, scale per axis and *Collision* (checked by the guard as its convex envelope). Added 2026-12-11. |
+| Settings (tab) | App settings that belong to no other tab. *Full-detail robot model in the 3D view*: the robot's full meshes (about 55,000 triangles) instead of the simplified ones (about 19,000, the default); saved as `VIEW_FULL_DETAIL_ROBOT`. The self-collision guard always uses the full meshes. *Check the tool against the wrist (link 5)*: off by default (`COLLISION_TOOL_WRIST_CHECK`), because link5's convex envelope reaches the flange face and any tool mounted on it seemed to collide in every pose (every toolpath then failed the guard, 2026-12-11). The tool is always checked against the base and links 1–4; a tool wholly in front of the flange face (0.5 mm tolerance) is never checked against link5. Added 2026-12-11. |
 | Tool box | A tool without 3D parts, as a box on the flange (Tool tab: X up, X down, Y, Z and position). Also stands in when a part file cannot be read. |
 | Target | The pose the robot is asked to move to. |
 | Actual | The pose the controller reports (feedback). |
@@ -283,6 +285,7 @@ Terms follow industrial-robot (DENSO) and CNC / plotter usage. **Rule:** use the
 | Tolerance | How far a simplified toolpath may deviate from the drawing. |
 | Sharp corner | The turn angle where moves split; *Stop at sharp corners* decides whether the arm stops there. |
 | Pen angle | The pen's turn about its own axis. *Let the pen angle change*: the pen may turn where it must. |
+| Skip unreachable lines | Plotter option: plot only the lines that can be reached; the rest are *Skipped lines* (red in the 3D view) and are not plotted. |
 | Command list | Every request a plot sends to the controller (b-CAP), in order, with its values. |
 | Self-motion | Joint motion that keeps the tool point in place (null-space motion). |
 | Orientation | Free / Tool Z down / Tool X down / Tool Y down: locks the tool orientation. |
@@ -331,7 +334,9 @@ Open items only. Fixed items are removed once they are committed; git history ha
 
 ### 10.2 Fixed, not yet committed
 
-- Tool support (2026-12-11): tool folders, Tool tab with Load…, 3D parts in the view and the collision check (section 7.6).
+- Settings tab (2026-12-12): full-detail robot model; *Check the tool against the wrist (link 5)*, off by default, because the link 5 envelope reaches the flange face and the tool always collided with it.
+- No tool (2026-12-12): the Tool tab can select no tool; the TCP is then the J6 flange.
+- Skip unreachable lines (2026-12-12): Plotter option, section 7.3.
 
 ### 10.3 Watch
 

@@ -117,6 +117,9 @@ GROUPS = (
         _marker("joins", "Blend point", "#a6a6b3", 5.0,
                 "Where one move flows into the next without stopping (blending)."),
         _marker("unreachable", "Unreachable", "#ff4040", 7.0, "Toolpath waypoints the robot cannot reach."),
+        _line("skipped", "Skipped lines", "#ff4040", 0.9, 2.0,
+              "Lines of the drawing left out of the toolpath because the robot cannot reach them "
+              "(Skip unreachable lines)."),
         _marker("pen_turns", "Pen angle changes", "#ffe14d", 7.0,
                 "Waypoints where the pen turns about its own axis (Let the pen angle change).", marker="diamond"),
     )),

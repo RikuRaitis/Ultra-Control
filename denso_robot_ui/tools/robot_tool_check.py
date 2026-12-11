@@ -282,6 +282,7 @@ def main(argv=None):
     try:
         from ..robot.collision import SelfCollisionChecker
         checker = SelfCollisionChecker(model)
+        checker.tool_wrist_check = bool(getattr(config, "COLLISION_TOOL_WRIST_CHECK", False))
         checker.set_tool_shapes(collision_shapes_mm(tool, tool_meshes(tool)))
     except Exception as exc:  # The plan is still printed; motion needs the check.
         print(f"Self-collision checker unavailable: {exc}")

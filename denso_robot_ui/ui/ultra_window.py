@@ -134,7 +134,7 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         self.test_tab = TestTab(self)
         self.tabs.addTab(self.test_tab, "Test")
         for index, page in enumerate((self.joint_page, self.plotter, self.tool_page, self.points_page,
-                                      self.poses_page, self.self_motion, self.test_tab)):
+                                      self.poses_page, self.self_motion, self.settings_page, self.test_tab)):
             self.tabs.tabBar().moveTab(self.tabs.indexOf(page), index)
         self.tabs.setCurrentWidget(self.joint_page)
         self.tabs.currentChanged.connect(self._tab_changed)
@@ -178,6 +178,7 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         self.tabs = ScrollTabs(); side_layout.addWidget(self.tabs, 1)
         self._tool_box(); self._motion_box(); self._joint_box(); self._points_box(); self._poses_box()
         self.self_motion = SelfMotionTab(self); self.tabs.addTab(self.self_motion, self.tr("Self-motion"))
+        self._settings_tab()
         self._view_settings()
         side_layout.addWidget(self.motion_box)  # Always visible below the scrolling panel.
         self._status_bar()
@@ -286,6 +287,39 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         for spin in self.tool_offset:
             spin.valueChanged.connect(self._tool_changed)
 
+    def _settings_tab(self):
+        """App settings that belong to no other tab."""
+        page = QWidget(); g = QGridLayout(page)
+        self.full_detail_robot = QCheckBox(self.tr("Full-detail robot model in the 3D view"))
+        self.full_detail_robot.setToolTip(self.tr(
+            "Draw the robot with its full meshes (about 55,000 triangles) instead of the simplified ones "
+            "(about 19,000). Sharper edges; the 3D view may turn more slowly. The self-collision guard "
+            "always uses the full meshes."))
+        self.full_detail_robot.setChecked(bool(getattr(config, "VIEW_FULL_DETAIL_ROBOT", False)))
+        if self.full_detail_robot.isChecked():
+            self.robot_view.set_full_detail(True)
+        self.full_detail_robot.toggled.connect(self.robot_view.set_full_detail)
+        g.addWidget(self.full_detail_robot, 0, 0)
+        self.tool_wrist_check = QCheckBox(self.tr("Check the tool against the wrist (link 5)"))
+        self.tool_wrist_check.setToolTip(self.tr(
+            "The self-collision guard also checks the tool against link 5, the wrist housing behind the "
+            "flange. Off by default: the wrist model's envelope reaches the flange face, so a tool mounted "
+            "on the face always seems to touch it. The tool is always checked against the base and "
+            "links 1–4. A tool that lies wholly in front of the flange face can never reach the wrist."))
+        self.tool_wrist_check.setChecked(bool(getattr(config, "COLLISION_TOOL_WRIST_CHECK", False)))
+        self.tool_wrist_check.toggled.connect(self._tool_wrist_check_changed)
+        g.addWidget(self.tool_wrist_check, 1, 0)
+        g.setRowStretch(2, 1)
+        self.settings_page = page
+        self.tabs.addTab(page, self.tr("Settings"))
+
+    def _tool_wrist_check_changed(self, checked):
+        if self._collision_checker is not None:
+            self._collision_checker.set_tool_wrist_check(checked)
+        self._schedule_collision_preview()
+        if hasattr(self, "plotter"):
+            self.plotter.invalidate_track()
+
     def tool_box_mm(self):
         """The tool box (TOOL_BOX_MM keys, mm) when it stands for the tool; None when the tool
         has 3D parts or the box has no volume."""
@@ -296,8 +330,8 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         return self.tool_tab.points_mm()
 
     def tool_key(self):
-        """Fingerprint of the tool's collision geometry (toolpath cache)."""
-        return self.tool_tab.key()
+        """Fingerprint of the tool's collision geometry and wrist check (toolpath cache)."""
+        return self.tool_tab.key() + ("+wrist" if self.tool_wrist_check.isChecked() else "")
 
     def tool_offset_mm(self):
         return [spin.value() for spin in self.tool_offset]
@@ -600,6 +634,7 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
             from ..robot.collision import SelfCollisionChecker
             try:
                 self._collision_checker = SelfCollisionChecker(self.robot_view.model)
+                self._collision_checker.tool_wrist_check = self.tool_wrist_check.isChecked()
                 self._collision_checker.set_tool_shapes(self.tool_tab.shapes_mm)
             except Exception as exc:
                 self._collision_setup_error = str(exc)
@@ -1124,10 +1159,9 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
 
     def save_settings(self):
         self.tool_tab.flush()  # The tool's own settings go to its tool.json.
-        tool_path = self.tool_tab.path_setting()
         config.save_settings(
             remove=("TOOL_OFFSET_MM", "TOOL_BOX_MM"),  # Now in the tool's tool.json.
-            **({"TOOL_PATH": tool_path} if tool_path else {}),
+            TOOL_PATH=self.tool_tab.path_setting(),  # "" for no tool.
             CONTROLLER_IP=self.ip.text().strip(),
             CONTROLLER_PORT=self.port.value(),
             POLL_HZ=self.rate.value(),
@@ -1137,6 +1171,8 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
             VIEW_ITEMS=self.robot_view.panel.style_settings(),
             VIEW_PANEL=self.robot_view.panel.panel_settings(),
             VIEW_MODE=self.robot_view.view_mode,
+            VIEW_FULL_DETAIL_ROBOT=self.full_detail_robot.isChecked(),
+            COLLISION_TOOL_WRIST_CHECK=self.tool_wrist_check.isChecked(),
             SELF_COLLISION_GUARD_ENABLED=self.self_collision_guard.isChecked(),
             TOOL_DOWN_AXIS=self.axis_down.currentIndex(),
             CARTESIAN_TARGET_AT_TOOL=self.cartesian_at_tool(),

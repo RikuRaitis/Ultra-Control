@@ -654,6 +654,41 @@ def build_track(strokes3d, normal, start_lift_mm, travel_lift_mm,
                  np.array(via), np.array(curve))
 
 
+LINE_END_MM = 0.05  # Skip unreachable lines: a line is matched by its ends within this distance.
+
+
+def line_ends(track, lines):
+    """(start, end) of the drawn part of each given line (track line numbers), mm. They
+    identify the line in the drawing's line lists, whose order the track does not keep."""
+    ends = []
+    for line in lines:
+        drawn = np.flatnonzero((track.stroke == line) & track.down)
+        if len(drawn):
+            ends.append((track.points[drawn[0] - 1].copy(), track.points[drawn[-1]].copy()))
+    return ends
+
+
+def matches_ends(first, last, ends, tolerance=LINE_END_MM):
+    """True when a line from `first` to `last` (either way round) is one of `ends`."""
+    first, last = np.asarray(first, float), np.asarray(last, float)
+    close = lambda a, b: float(np.linalg.norm(a - np.asarray(b, float))) <= tolerance
+    return any((close(first, s) and close(last, e)) or (close(first, e) and close(last, s)) for s, e in ends)
+
+
+def stroke_ends(stroke):
+    return stroke[0], stroke[-1]
+
+
+def path_ends(path):
+    """First and last point of a placed path (place_paths: [(kind, points), ...])."""
+    return path[0][1][0], path[-1][1][-1]
+
+
+def without_lines(items, ends, ends_of):
+    """`items` (strokes or placed paths) without the lines in `ends`."""
+    return [item for item in items if not matches_ends(*ends_of(item), ends)]
+
+
 @dataclass
 class TrackSolution:
     joints: np.ndarray  # (M, 6) degrees; NaN rows where no solution.

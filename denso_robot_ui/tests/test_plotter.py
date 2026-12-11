@@ -281,6 +281,43 @@ class PlotterTabTests(unittest.TestCase):
         plotter.run_ended("Run", "Run stopped", True)  # Point runs are not the plotter's.
         self.assertEqual(plotter.track_status.styleSheet(), "")
 
+    def test_skip_unreachable_lines(self):
+        plotter, view = self.plotter, self.window.robot_view
+        # Two 20 mm lines 1 m apart: with the drawing's centre at X 810 mm the first is at
+        # X 300 mm (reachable) and the second at X 1300 mm (out of reach).
+        svg = Path(self.directory.name) / "two.svg"
+        svg.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="1020mm" height="10mm" '
+                       'viewBox="0 0 1020 10"><path d="M0 5 H20"/><path d="M1000 5 H1020"/></svg>',
+                       encoding="utf-8")
+        plotter.load_file(str(svg))
+        plotter.place_spins["x"].setValue(810.0)
+        plotter.generate_track()
+        self.wait_for(lambda: plotter.worker is None, timeout=120)
+        self.assertFalse(plotter.solution.reachable)  # Off (normal): nothing can be plotted.
+        plotter.skip_unreachable.setChecked(True)
+        plotter.generate_track()
+        self.wait_for(lambda: plotter.worker is None, timeout=120)
+        self.assertTrue(plotter.solution.reachable, plotter.track_status.text())
+        self.assertEqual(plotter.track.stroke_count, 1)
+        self.assertIn("1 of 2 lines skipped", plotter.track_status.text())
+        self.assertLess(plotter.track.points[:, 0].max(), 400.0)  # Only the reachable line.
+        self.assertTrue(view.plotter_items["skipped"].visible())
+        self.assertGreater(view.plotter_items["skipped"].pos[:, 0].min() * 1000, 1290.0)
+        self.assertTrue(plotter.can_simulate())
+        # Saved with the toolpath; the next Generate restores it without solving.
+        saved = plotter._toolpath_setting()
+        self.assertEqual(len(saved["skipped"]), 1)
+        points = plotter.track.points.copy()
+        with patch.object(config, "PLOTTER_TOOLPATH", saved, create=True):
+            plotter.generate_track()
+            self.assertIsNone(plotter.worker)
+        self.assertIn("restored", plotter.track_status.text())
+        np.testing.assert_allclose(plotter.track.points, points)
+        self.assertTrue(view.plotter_items["skipped"].visible())
+        plotter.skip_unreachable.setChecked(False)  # Changes the toolpath: generate again.
+        self.assertIsNone(plotter.solution)
+        self.assertFalse(view.plotter_items["skipped"].visible())
+
     def test_load_place_generate_and_simulate(self):
         plotter, view = self.plotter, self.window.robot_view
         self.assertEqual(self.window.tabs.tabText(self.window.tabs.indexOf(plotter)), "Plotter")

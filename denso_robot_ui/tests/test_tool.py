@@ -143,7 +143,8 @@ class ToolTabTests(unittest.TestCase):
         save_tool(Tool(self.folder, "Model tool", [100.0, 0.0, 30.0],
                        parts=[Part("holder.stl", color="#3f7cc0"), Part("pen.stl")]))
         self.box_tool = make_test_tool("Box tool", tcp_mm=[0.0, 0.0, 80.0])
-        with patch.object(config, "TOOL_PATH", str(self.folder), create=True):
+        with patch.object(config, "TOOL_PATH", str(self.folder), create=True), \
+                patch.object(config, "COLLISION_TOOL_WRIST_CHECK", False, create=True):
             self.window = UltraWindow(MockRobotClient(), mock=True)
         self.tab = self.window.tool_tab
 
@@ -214,6 +215,54 @@ class ToolTabTests(unittest.TestCase):
         self.assertFalse(self.tab.load(self.folder / "missing"))
         self.assertIn("Tool not loaded", self.tab.status.text())
         self.assertEqual(self.tab.name_label.text(), "Box tool")  # Unchanged.
+
+    def test_no_tool(self):
+        window, view = self.window, self.window.robot_view
+        guard = window.collision_checker()
+        self.tab.select_none()
+        self.assertEqual(self.tab.name_label.text(), "No tool")
+        self.assertEqual(window.tool_offset_mm(), [0.0, 0.0, 0.0])  # The TCP is the flange.
+        np.testing.assert_allclose(view.tool_offset, [0.0, 0.0, 0.0])
+        self.assertEqual([len(items) for items in view.tool_part_items], [0, 0])
+        self.assertIsNone(view.tool_box_corners)
+        self.assertIsNone(window.tool_box_mm())
+        self.assertIsNone(window.tool_points_mm())
+        self.assertEqual(guard.tool_shapes_mm, [])
+        self.assertTrue(self.tab.body.isHidden())
+        self.assertFalse(self.tab.none_button.isEnabled())
+        self.assertEqual(self.tab.path_setting(), "")
+        with patch.object(config, "save_settings") as save:
+            window.save_settings()
+        self.assertEqual(save.call_args.kwargs["TOOL_PATH"], "")
+        self.assertTrue(self.tab.load(self.folder))  # And back.
+        self.assertFalse(self.tab.body.isHidden())
+        self.assertEqual(len(guard.tool_shapes_mm), 2)
+
+    def test_wrist_check_setting(self):
+        window = self.window
+        guard = window.collision_checker()
+        self.assertFalse(window.tool_wrist_check.isChecked())  # The test settings' default.
+        self.assertFalse(guard.tool_wrist_check)
+        key = window.tool_key()
+        window.tool_wrist_check.setChecked(True)
+        self.assertTrue(guard.tool_wrist_check)
+        self.assertNotEqual(window.tool_key(), key)  # A cached toolpath is not reused.
+        with patch.object(config, "save_settings") as save:
+            window.save_settings()
+        self.assertTrue(save.call_args.kwargs["COLLISION_TOOL_WRIST_CHECK"])
+        window.tool_wrist_check.setChecked(False)
+
+    def test_no_tool_saved_is_used_at_start(self):
+        with patch.object(config, "TOOL_PATH", "", create=True):
+            window = UltraWindow(MockRobotClient(), mock=True)
+        try:
+            self.assertEqual(window.tool_tab.name_label.text(), "No tool")
+            self.assertIsNone(window.tool_points_mm())
+        finally:
+            window.close()
+            deadline = time.monotonic() + 5
+            while window.thread.isRunning() and time.monotonic() < deadline:
+                QTest.qWait(10)
 
     def test_unreadable_part_falls_back_to_the_box(self):
         (self.folder / "pen.stl").unlink()

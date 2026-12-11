@@ -253,7 +253,9 @@ def folder_from_setting(value):
 
 def settings_tool():
     """The tool the app loaded last (settings TOOL_PATH, else tools/PenPlotter), for scripts.
-    Raises ToolError."""
+    Raises ToolError, also when no tool is selected (TOOL_PATH "")."""
     from .. import config
     saved = getattr(config, "TOOL_PATH", None)
+    if saved == "":
+        raise ToolError("No tool selected (Tool tab)")
     return load_tool(folder_from_setting(saved) if saved else DEFAULT_TOOL)

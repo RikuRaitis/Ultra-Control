@@ -18,6 +18,7 @@ TOOL_LINK = "tool0"  # The flange frame; the tool box is fixed to it.
 # Tool box defaults (mm, flange frame; the pen points along +X): from the flange axis 90 mm
 # back (X up) and 80 mm towards the pen tip (X down), 50 mm wide (Y, centred), 60 mm out
 # from the flange face (Z); moved by the x/y/z offsets. User's pen holder, 2026-12-11.
+FLANGE_FACE_TOLERANCE_M = 0.0005  # A tool starting this close behind the flange face is on it (rounding).
 TOOL_BOX_MM = {"x_up": 90.0, "x_down": 80.0, "y": 50.0, "z": 60.0, "x_offset": 0.0, "y_offset": 0.0, "z_offset": 0.0}
 
 
@@ -90,6 +91,7 @@ class SelfCollisionChecker:
         self._ConvexHull = ConvexHull
         self.tool_box_mm = None
         self.tool_shapes_mm = []
+        self.tool_wrist_check = False
         self._geometry = (self.boxes, self._pairs(self.boxes))
 
     @property
@@ -108,6 +110,14 @@ class SelfCollisionChecker:
         self.set_tool_shapes([] if corners is None else [corners])
         self.tool_box_mm = dict(box_mm) if box_mm else None
 
+    def set_tool_wrist_check(self, check):
+        """Check the tool against link5 (the wrist) too (Settings tab). Off by default: link5's
+        envelope reaches the flange face, so any tool mounted on the face would touch it."""
+        self.tool_wrist_check = bool(check)
+        box = self.tool_box_mm
+        self.set_tool_shapes(self.tool_shapes_mm)
+        self.tool_box_mm = box
+
     def set_tool_shapes(self, shapes_mm):
         """Check the tool as convex envelopes on the flange, one per point set (mm, flange
         frame; a tool's parts or its box); empty for no tool. Safe while another thread
@@ -117,7 +127,9 @@ class SelfCollisionChecker:
         skip = ()
         # link5 lies behind the flange face (flange z <= 0) and J6 turns about the flange
         # axis, so a tool on the face's pen side can never reach it; the padding would.
-        if shapes and min(points[:, 2].min() for points in shapes) >= 0.0:
+        # Without the wrist check, link5 is never checked against the tool.
+        in_front = shapes and min(points[:, 2].min() for points in shapes) >= -FLANGE_FACE_TOLERANCE_M
+        if not self.tool_wrist_check or in_front:
             skip = (frozenset(("link5", TOOL_LINK)),)
         for points in shapes:
             low, high = points.min(axis=0), points.max(axis=0)

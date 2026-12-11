@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (QCheckBox, QDoubleSpinBox, QFileDialog, QGridLayo
                                QPushButton, QWidget)
 
 from .. import config
-from ..robot.collision import TOOL_BOX_MM, tool_box_corners_mm
+from ..robot.collision import tool_box_corners_mm
 from ..robot.tool import (DEFAULT_TOOL, SCALE_RANGE, TOOLS_DIR, Tool, ToolError, box_volume,
                           collision_shapes_mm, folder_from_setting, load_tool, path_setting, save_tool,
                           tool_meshes)
@@ -44,17 +44,22 @@ def _title(text):
     return label
 
 
+def no_tool():
+    """No tool on the flange: the TCP is the flange, nothing is drawn or checked."""
+    return Tool(None, "No tool", [0.0, 0.0, 0.0])
+
+
 def _startup_tool():
-    """The tool loaded last (settings TOOL_PATH), else tools/PenPlotter; (tool, error text)."""
+    """The tool loaded last (settings TOOL_PATH; "" is no tool), else tools/PenPlotter;
+    (tool, error text). A tool that cannot be loaded gives no tool and the reason."""
     saved = getattr(config, "TOOL_PATH", None)
-    folder = folder_from_setting(saved) if saved else DEFAULT_TOOL
+    if saved == "":
+        return no_tool(), ""
     try:
-        return load_tool(folder), ""
+        return load_tool(folder_from_setting(saved) if saved else DEFAULT_TOOL), ""
     except ToolError as exc:
         LOG.warning("Tool not loaded: %s", exc)
-        box = {**TOOL_BOX_MM, **dict(getattr(config, "TOOL_BOX_MM", {}) or {})}
-        tcp = getattr(config, "TOOL_OFFSET_MM", [0.0, 100.0, 50.0])
-        return Tool(None, "No tool", [float(v) for v in tcp], box_mm=box), str(exc)
+        return no_tool(), str(exc)
 
 
 class ToolTab(QWidget):
@@ -79,21 +84,31 @@ class ToolTab(QWidget):
 
     # ----- UI -----
     def _build(self):
-        g = QGridLayout(self)
-        g.setColumnStretch(2, 1)
-        row = 0
+        header = QGridLayout(self)
+        header.setColumnStretch(3, 1)
         self.name_label = QLabel()
         self.name_label.setStyleSheet("font-weight: 600;")
         self.load_button = QPushButton(self.tr("Load…"))
         self.load_button.setToolTip(self.tr("Load a tool folder (tool.json and its 3D files). A folder "
                                             "without tool.json gets one, with every 3D file in it as a part."))
         self.load_button.clicked.connect(self.choose_tool)
-        g.addWidget(self.name_label, row, 0); g.addWidget(self.load_button, row, 1)
-        row += 1
+        self.none_button = QPushButton(self.tr("No tool"))
+        self.none_button.setToolTip(self.tr("Work without a tool: the TCP is the J6 flange (DENSO tool 0), "
+                                            "and no tool is drawn or checked for collisions."))
+        self.none_button.clicked.connect(self.select_none)
+        header.addWidget(self.name_label, 0, 0); header.addWidget(self.load_button, 0, 1)
+        header.addWidget(self.none_button, 0, 2)
         self.status = QLabel()
         self.status.setWordWrap(True)
-        g.addWidget(self.status, row, 0, 1, 3)
-        row += 1
+        header.addWidget(self.status, 1, 0, 1, 4)
+        # Everything below is the loaded tool's; hidden with no tool.
+        self.body = QWidget()
+        header.addWidget(self.body, 2, 0, 1, 4)
+        header.setRowStretch(3, 1)
+        g = QGridLayout(self.body)
+        g.setContentsMargins(0, 0, 0, 0)
+        g.setColumnStretch(2, 1)
+        row = 0
         g.addWidget(_title(self.tr("TCP")), row, 0, 1, 2)
         row += 1
         self.tcp = []
@@ -195,8 +210,11 @@ class ToolTab(QWidget):
     def _show_tool(self):
         tool = self.tool
         self.name_label.setText(tool.name)
-        self.name_label.setToolTip(str(tool.folder) if tool.folder else self.tr("No tool folder: changes are not saved."))
-        self.status.setText("")
+        self.name_label.setToolTip(str(tool.folder) if tool.folder else self.tr("The TCP is the J6 flange."))
+        self.status.setText("" if tool.folder is not None else
+                            self.tr("No tool: the TCP is the J6 flange; no tool is drawn or checked for collisions."))
+        self.body.setVisible(tool.folder is not None)
+        self.none_button.setEnabled(tool.folder is not None)
         for spins, values in ((self.tcp, tool.tcp_mm), (self.mounting_position, tool.mounting_position_mm),
                               (self.mounting_rotation, tool.mounting_rotation_deg)):
             for spin, value in zip(spins, values):
@@ -234,13 +252,13 @@ class ToolTab(QWidget):
             meshes = None
             self.status.setText(self.tr("3D parts not shown; the tool box stands for the tool: ") + str(exc))
         self.has_parts = bool(meshes)
+        box = None if self.has_parts or tool.folder is None else tool_box_corners_mm(box_volume(tool.box_mm))
         if self.has_parts:
             self.shapes_mm = collision_shapes_mm(tool, meshes)
         else:
-            corners = tool_box_corners_mm(box_volume(tool.box_mm))
-            self.shapes_mm = [] if corners is None else [corners]
+            self.shapes_mm = [] if box is None else [box]
         view.set_tool_parts([(m.vertices_mm, m.faces, m.part.color) for m in meshes or []])
-        view.set_tool_box(None if self.has_parts else tool_box_corners_mm(box_volume(tool.box_mm)))
+        view.set_tool_box(box)
         for widget in self.box_widgets + list(self.box.values()):
             widget.setVisible(not tool.parts or not self.has_parts)
         for widget in self.part_widgets + self.part_labels:
@@ -318,10 +336,20 @@ class ToolTab(QWidget):
         LOG.info("Tool loaded: %s", tool.folder)
         return True
 
+    def select_none(self):
+        """No tool: the TCP is the flange; nothing is drawn or checked for a tool."""
+        self.flush()
+        self.tool = no_tool()
+        self._show_tool()
+        self.window._tool_changed()
+        LOG.info("No tool")
+
     # ----- For the rest of the app -----
     def box_mm(self):
         """The tool box when it stands for the tool (no 3D parts shown) and has a volume, else None."""
-        return None if self.has_parts else box_volume({key: spin.value() for key, spin in self.box.items()})
+        if self.has_parts or self.tool.folder is None:
+            return None
+        return box_volume({key: spin.value() for key, spin in self.box.items()})
 
     def points_mm(self):
         """Every collision point of the tool (mm, flange frame), or None without a tool."""
@@ -335,5 +363,5 @@ class ToolTab(QWidget):
         return digest.hexdigest()
 
     def path_setting(self):
-        """TOOL_PATH for settings.json, or None without a tool folder."""
-        return path_setting(self.tool.folder) if self.tool.folder is not None else None
+        """TOOL_PATH for settings.json; "" for no tool."""
+        return path_setting(self.tool.folder) if self.tool.folder is not None else ""
