@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import time
 import numpy as np
-from PySide6.QtCore import Slot
+from PySide6.QtCore import QTimer, Slot
 from . import motion_preview
 from ..plotter.timing import speed_mm_s
 
@@ -19,6 +19,20 @@ SEQUENCE_SETTLE_S = 2.0
 # robot from standing still between moves. The Polling setting applies again after.
 RUN_POLL_HZ = 20
 CONTINUOUS_LOOKAHEAD = 2  # Continuous motion: one move waiting at the RC7, the next being sent.
+# The RC7 keeps free curves 1-20 (client SPLINE_CURVES, used in turn; robot_curve_check
+# 2026-12-11): a curve is defined only when the one that last used its number has finished.
+# A plot defines the first SPLINE_SLOTS curves before its first move, with the arm still:
+# curve points need RobSlave's command slot T0, which a move queued ahead holds until the
+# running move ends, so points defined during the plot made the arm wait before curves.
+SPLINE_SLOTS = 20
+DEFINE_POLL_MS = 50
+# Each free-curve point is one command through RobSlave's single command slot T0, and a move
+# queued ahead sits in T0 until the running move ends (app.log 2026-12-11 13:04: 46 ms per
+# point, the arm waiting 0.2-1.2 s before 8 of 12 curves). While a curve is still being
+# defined, the next move is therefore queued only this long before the running move's planned
+# end, so the points go in while the arm moves. Too short loses that join's blend. 0.4 s held
+# almost nothing: most logo moves take 0.1-0.4 s at 10% (robot, 2026-12-11 13:16).
+QUEUE_HOLD_MARGIN_S = 0.15
 # Simulate preview of Move: joint speed at 100% (an estimate for the animation, not the
 # controller's documented joint speed).
 PREVIEW_JOINT_SPEED_DEG_S = 180.0
@@ -55,7 +69,7 @@ class RunEngineMixin:
 
     def start_moves(self, kind, names, joints, paths, status_label, on_move=None, blends=None,
                     prechecked=False, trust_motion_complete=False, vias=None, speed=None,
-                    acceleration=None, shares=None, aheads=None):
+                    acceleration=None, shares=None, aheads=None, durations=None):
         """Run joint targets in order, each with its own path type (used by the plotter).
         Path "arc" moves need vias[i]: the joint position the arc passes through. Path
         "spline" moves (Move S) need vias[i]: the joint points of the free curve, from
@@ -80,6 +94,9 @@ class RunEngineMixin:
         A chain of blended moves ends with a normal move that settles on its target.
         aheads[i]: move i stops on its target, but move i + 1 is sent while it runs, so
         the arm starts it without waiting for the app.
+        durations[i]: move i's planned duration (s, None unknown). While free curves are being
+        defined, the next move is queued only QUEUE_HOLD_MARGIN_S before the running move's
+        planned end, which keeps RobSlave's command slot free for the curve points.
         """
         if self.sequence is not None or not self._can_run:
             self.message(f"{kind} rejected: controller not ready or another run is active")
@@ -96,15 +113,34 @@ class RunEngineMixin:
                          "vias": list(vias) if vias else [None] * len(joints),
                          "speed": float(speed) if speed is not None else self.speed.value(),
                          "shares": list(shares) if shares and any(v is not None for v in shares) else None,
-                         "restore_acceleration": acceleration is not None}
+                         "restore_acceleration": acceleration is not None,
+                         "durations": list(durations) if durations and any(d is not None for d in durations) else None,
+                         "started_at": {}}
         if acceleration is not None:
             self.acceleration_requested.emit(float(acceleration) if acceleration else None)
         if prechecked:
             self.prechecked_requested.emit([tuple(j) for j in joints[1:]])
         continuous = ", continuous" if self.sequence["blends"] else ""
         self.message(f"{kind}: {len(joints)} moves ({self.sequence['speed']:g}%{continuous})")
-        self._send_sequence_move()
+        seq = self.sequence
+        self._prepare_splines(seq)
+        if self._definitions_pending():
+            seq["defining_since"] = time.monotonic()
+            status_label.setText(f"{kind}: defining free curves before the first move…")
+            QTimer.singleShot(DEFINE_POLL_MS, lambda: self._start_when_defined(seq))
+        else:
+            self._send_sequence_move()
         return True
+
+    def _start_when_defined(self, seq):
+        """The plot's first move goes out once the curves asked for at the start are defined."""
+        if self.sequence is not seq:
+            return  # Stopped meanwhile.
+        if self._definitions_pending():
+            QTimer.singleShot(DEFINE_POLL_MS, lambda: self._start_when_defined(seq))
+            return
+        LOG.info("Free curves defined before the first move in %.2f s", time.monotonic() - seq["defining_since"])
+        self._send_sequence_move()
 
     @staticmethod
     def _step_name(seq):
@@ -136,6 +172,7 @@ class RunEngineMixin:
         seq["moved"] = True
         seq["last_joints"] = None
         seq["sent"] = seq["index"]
+        seq.setdefault("started_at", {})[seq["index"]] = time.monotonic()
         self._update_sequence_status()
         self.move_pending = True; self._update_controls()
         path = seq["paths"][seq["index"]] if "paths" in seq else self.path_type.currentData()
@@ -147,17 +184,29 @@ class RunEngineMixin:
                                            self._via(seq, seq["index"]), share)
         else:
             self.move_requested.emit(tuple(joints), speed, path)
-        self._prepare_next_spline(seq, seq["index"])
+        self._prepare_splines(seq)
 
-    def _prepare_next_spline(self, seq, sent):
-        """After move `sent` went out, define the next free curve while the arm runs, so
-        it is ready when its move is sent. One curve ahead at most: the controller keeps
-        three curves, and one may still be running while the next waits behind it."""
-        paths = seq.get("paths") or ()
-        following = next((i for i in range(sent + 1, len(paths)) if paths[i] == "spline"), None)
-        if following is not None and following > seq.get("prepared", -1):
-            seq["prepared"] = following
-            self.spline_prepare_requested.emit(self._via(seq, following))
+    def _prepare_splines(self, seq):
+        """Ask the worker to define coming free curves while the arm runs, as early as the
+        controller allows: the first three at the start of the run (after its first move
+        went out), then each one as soon as the curve three before it has finished. So a
+        curve is usually ready long before its move, also after short lines (the logo's
+        joins waited 0.5-2 s for curves defined one ahead, app.log 2026-12-11)."""
+        if seq.get("repeat"):
+            return  # Point runs have no free curves.
+        curves = seq.get("curves")
+        if curves is None:
+            curves = seq["curves"] = [i for i, path in enumerate(seq.get("paths") or ()) if path == "spline"]
+        count = seq.get("prepared", 0)
+        while count < len(curves):
+            move = curves[count]
+            if count >= SPLINE_SLOTS and curves[count - SPLINE_SLOTS] >= seq["index"]:
+                break  # Its curve number may still be running or waiting.
+            if move > seq.get("sent", -1):  # A move already sent defines its own curve.
+                self._curve_requests = getattr(self, "_curve_requests", 0) + 1
+                self.spline_prepare_requested.emit(self._via(seq, move))
+            count += 1
+        seq["prepared"] = count
 
     @staticmethod
     def _via(seq, index):
@@ -195,6 +244,8 @@ class RunEngineMixin:
         # moment there is room, without waiting for a poll.
         if sent - seq["index"] >= CONTINUOUS_LOOKAHEAD or not self._queues_after(seq, sent):
             return
+        if self._hold_queue(seq):
+            return
         following = sent + 1
         seq["sent"] = following
         seq["queue"] = "sending"
@@ -203,7 +254,33 @@ class RunEngineMixin:
                                        seq.get("speed", self.speed.value()), seq["paths"][following],
                                        self._blends_after(seq, following), self._via(seq, following),
                                        self._share(seq, following))
-        self._prepare_next_spline(seq, following)
+        self._prepare_splines(seq)
+
+    def _definitions_pending(self):
+        """Curves asked for and not yet defined or dropped. Counted, not read from the worker's
+        queue: a request reaches the worker a moment after it is sent (queued signal), and the
+        plot's first move went out before it (robot, 2026-12-11 13:30)."""
+        worker = getattr(self, "worker", None)
+        return bool(worker is not None and getattr(self, "_curve_requests", 0) > getattr(worker, "curves_handled", 0))
+
+    def _hold_queue(self, seq):
+        """True while the next move should wait (see QUEUE_HOLD_MARGIN_S); a timer then
+        tries again at the planned time."""
+        durations, running = seq.get("durations"), seq["index"]
+        if not durations or seq["sent"] != running or durations[running] is None:
+            return False
+        started = seq.get("started_at", {}).get(running)
+        if started is None or not self._definitions_pending():
+            return False
+        remaining = started + durations[running] - QUEUE_HOLD_MARGIN_S - time.monotonic()
+        if remaining <= 0:
+            return False
+        if seq.get("hold_for") != running:
+            seq["hold_for"] = running
+            LOG.info("Next move held %.2f s while a free curve is defined (move %d of %.2f s)",
+                     remaining, running + 1, durations[running])
+            QTimer.singleShot(int(remaining * 1000) + 1, lambda: self.sequence is seq and self._continue_chain())
+        return True
 
     def _track_chain(self, joints):
         """Follow the robot through queued moves: it has started the next move once it
@@ -214,10 +291,21 @@ class RunEngineMixin:
             if np.linalg.norm(np.asarray(joints[:6], float) - following) > np.linalg.norm(following - here) + 0.05:
                 break
             seq["index"] += 1
+            self._mark_started(seq, seq["index"])
             if seq.get("on_move"):
                 seq["on_move"](seq["index"])
             self._show_joint_target(seq["joints"][seq["index"]])
             self._update_sequence_status()
+
+    @staticmethod
+    def _mark_started(seq, index):
+        """A queued move has started: seen in the feedback (late, by its lag), or planned (the
+        move before it started + its planned duration), whichever is earlier."""
+        now, started, durations = time.monotonic(), seq.setdefault("started_at", {}), seq.get("durations")
+        before = started.get(index - 1)
+        if durations and before is not None and durations[index - 1] is not None:
+            now = min(now, before + durations[index - 1])
+        started.setdefault(index, now)
 
     @Slot(bool)
     def move_result(self, accepted):
@@ -314,6 +402,8 @@ class RunEngineMixin:
             self._sequence_feedback(state.joints)
         else:
             self._continue_chain()
+        if self.sequence is seq:
+            self._prepare_splines(seq)  # The arm may have finished a curve.
 
     # ----- Simulate preview -----
     def _start_preview(self, legs=None, start=None, speed=None, what="the move", planned=None, on_done=None):
@@ -326,6 +416,7 @@ class RunEngineMixin:
         if planned is not None:
             self._preview_move = {"planned": planned, "t0": time.monotonic(),
                                   "duration": motion_preview.total_s(planned), "on_done": on_done}
+            self.show_simulated_pose(motion_preview.pose_at(planned, 0.0))  # First frame now (see below).
             self._preview_timer.start()
             self._update_controls()
             return
@@ -343,6 +434,9 @@ class RunEngineMixin:
             return
         self._preview_move = {"planned": planned, "t0": time.monotonic(),
                               "duration": motion_preview.total_s(planned)}
+        # Show the first frame now: the caller has already set the target to the end pose,
+        # and the target robot would show it until the timer's first tick (a visible jump).
+        self.show_simulated_pose(motion_preview.pose_at(planned, 0.0))
         self._preview_timer.start()
         self.message(f"Simulating {what}: about {self._preview_move['duration']:.1f} s")
         self._update_controls()

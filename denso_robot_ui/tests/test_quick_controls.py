@@ -86,10 +86,13 @@ class QuickControlTests(unittest.TestCase):
         self.assertTrue(window.pose_buttons[0].isEnabled())
         self.assertFalse(window.pose_buttons[1].isEnabled())  # Not set yet.
         window.preview_rate = 20.0
+        before = [s.value() for s in window.joint_spins]
         window.pose_buttons[0].click()  # Simulate: the target travels there.
-        self.assertEqual([round(s.value()) for s in window.joint_spins], [0, 0, 90, 0, 90, 0])
-        self.assertIsNotNone(window._preview_move)  # Played, not a jump.
-        window._preview_move["t0"] -= window._preview_move["duration"] / 2 / window.preview_rate
+        self.assertEqual([round(v) for v in window._simulated_target], [0, 0, 90, 0, 90, 0])
+        self.assertIsNotNone(window._preview_move)  # Played, not a jump:
+        np.testing.assert_allclose([s.value() for s in window.joint_spins], before, atol=0.01)  # Starts here.
+        # Exactly half way, however long the test took since the click (a PTP preview is short).
+        window._preview_move["t0"] = time.monotonic() - window._preview_move["duration"] / 2 / window.preview_rate
         window._preview_step()  # Half way: Angles & target shows the simulated pose.
         shown = [s.value() for s in window.joint_spins]
         np.testing.assert_allclose(shown, [window.robot_view.target[f"joint{i}"] for i in range(1, 7)], atol=0.006)
@@ -109,7 +112,11 @@ class QuickControlTests(unittest.TestCase):
         self.connect()
         window.execute_mode.setChecked(True)
         self.wait_for(lambda: window._can_run)
+        window.path_type.setCurrentIndex(window.path_type.findData("linear"))
+        sent = []
+        window.move_requested.connect(lambda *args: sent.append(args))
         window.pose_buttons[0].click()  # Execute: the robot goes there.
+        self.assertEqual(sent[0][2], "joint")  # Always PTP: a pose may be in another arm configuration.
         self.wait_for(lambda: not window.move_pending and abs(window.snapshot.joints[2] - 90) < 0.05, 30)
 
     def test_wheel_scrolls_the_tab_until_a_field_is_clicked(self):

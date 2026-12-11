@@ -251,7 +251,13 @@ class SelfMotionTab(QWidget):
             joints = [s.value() for s in window.joint_spins]
         else:
             joints = list(window.snapshot.joints[:6])
-        self.tcp = tool_pose(window.robot_view.model.tcp_pose(dict(zip(NAMES, joints))), offset)[:3, 3].copy()
+        if abs(joints[4]) < J5_MIN_DEG:
+            # At the wrist singularity J4 and J6 turn about one axis: the tool cannot turn
+            # about the pen tip from here, so every draw would fail.
+            window.message(f"Self-motion not started: J5 is {joints[4]:.1f}°, at the wrist singularity; "
+                           f"move J5 to at least ±{J5_MIN_DEG:g}° first", logging.WARNING)
+            return
+        self.tcp =tool_pose(window.robot_view.model.tcp_pose(dict(zip(NAMES, joints))), offset)[:3, 3].copy()
         self.axis = (None, 2, 0, 1)[self.orientation.currentData()]
         self.running, self.steps, self._exact = True, 0, None
         limit = "" if self.axis is None else f", tilt limit {self.tilt.value():g}°"

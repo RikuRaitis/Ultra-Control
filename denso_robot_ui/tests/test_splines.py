@@ -120,10 +120,14 @@ class SplineClientTests(unittest.TestCase):
         self.client.move_joints(self.points[-1], 10., path="spline", via=self.points, share=50)
         self.assertEqual(len(self.commands()), count + 1)
         self.assertEqual(self.commands()[-1], [1003, 0, 0, 1, 0, 0, 0, 1, 50, -1])
-        # The next curves (defined while the first runs) take curves 2, 3, then 1 again.
+        # The next curves (defined while the first runs) take curves 2, 3, ..., 20, then 1 again.
+        self.assertEqual(self.client.SPLINE_CURVES, tuple(range(1, 21)))
         following = [(np.array(p) + [0.8, 0.4, 0, 0, 0, 0]).tolist() for p in self.points]
         self.assertEqual(self.client.prepare_spline(following), 2)
         self.assertEqual(self.client.prepare_spline(self.points[::-1]), 3)
+        for curve in range(4, 21):
+            shifted = [(np.array(p) + [0.01 * curve, 0, 0, 0, 0, 0]).tolist() for p in self.points]
+            self.assertEqual(self.client.prepare_spline(shifted), curve)
         self.assertEqual(self.client.prepare_spline(following[::-1]), 1)
         self.comp = 0
         self.client.queue_move(following[-1], self.points[-1], 10., path="spline", via=following, blend=True)
@@ -260,8 +264,15 @@ class SplineClientTests(unittest.TestCase):
     def test_definition_yields_to_feedback_between_points_and_stop_ends_it(self):
         steps = []
         self.client.between_steps = lambda: steps.append(len(self.commands()))
+        self.client.SPLINE_FEEDBACK_S = 0.0  # Every point.
         self.client.prepare_spline(self.points)
         self.assertEqual(len(steps), len(self.points))  # One yield per point, T0 free each time.
+        # At the normal interval a fast definition reads feedback once, after the first point.
+        del self.client.SPLINE_FEEDBACK_S
+        steps.clear()
+        start = len(self.commands())
+        self.client.prepare_spline([(np.array(p) + [0.3, 0, 0, 0, 0, 0]).tolist() for p in self.points])
+        self.assertEqual(steps, [start + 2])  # Clear, then the first point.
         # Stop (here from the yield, as the GUI does from its own thread) ends it at the next point.
         before = len(self.commands())
         self.client.between_steps = self.client.request_stop
@@ -279,6 +290,34 @@ class SplineClientTests(unittest.TestCase):
         with self.assertRaisesRegex(MotionRejected, "Stopped while defining"):
             self.client.prepare_spline(self.points, cancelled=cancelled)
         self.assertLess(len(self.commands()), len(self.points))
+
+    def test_definition_in_parts_carries_on_and_keeps_its_curve_number(self):
+        """With a budget, a definition stops after a part (one point at least) and the next
+        call carries on; other curves can be defined meanwhile, in their own numbers."""
+        start = len(self.commands())
+        self.assertIsNone(self.client.prepare_spline(self.points, budget_s=0.0))
+        self.assertEqual(len(self.commands()), start + 2)  # Clear and one point.
+        following = [(np.array(p) + [0.8, 0.4, 0, 0, 0, 0]).tolist() for p in self.points]
+        self.assertEqual(self.client.prepare_spline(following), 2)  # Another curve, its own number.
+        while (curve := self.client.prepare_spline(self.points, budget_s=0.0)) is None:
+            pass
+        self.assertEqual(curve, 1)
+        ones = [c for c in self.commands()[start:] if c[0] in (10007, 10008) and c[1] == 1]
+        self.assertEqual(ones, [[10007, 1, 0, 0, 0, 0, 0, 0, 0, -1]]
+                         + [[10008, 1, 2, 4, 0, 0, 0, 0, 0, -1]] * len(self.points))
+        self.assertEqual(self.client.prepare_spline(self.points), 1)  # Defined: nothing sent.
+        self.assertEqual(len(self.commands()), start + 2 + len(self.points) + 1 + len(self.points) - 1)
+        # A move that needs a curve still being defined finishes it without a budget.
+        third = [(np.array(p) + [0.3, 0.1, 0, 0, 0, 0]).tolist() for p in self.points]
+        self.assertIsNone(self.client.prepare_spline(third, budget_s=0.0))
+        self.assertEqual(self.client.prepare_spline(third), 3)
+        # Stop drops a part-defined curve: the next request starts it again from the clear.
+        fourth = [(np.array(p) + [0.5, 0.2, 0, 0, 0, 0]).tolist() for p in self.points]
+        self.assertIsNone(self.client.prepare_spline(fourth, budget_s=0.0))
+        self.client.request_stop()
+        with self.assertRaises(MotionRejected):
+            self.client.prepare_spline(fourth, budget_s=0.0)
+        self.assertEqual(self.client._partial, {})
 
     def test_robslave_that_stops_taking_commands_is_uncertain(self):
         self.robslave.hold = True  # Like a controller error: RobSlave no longer takes commands.

@@ -88,8 +88,8 @@ class ModeButton(QPushButton):
 
 
 PRESET_POSE_COUNT = 4
-JOG_HELP = ("\nSimulate: only the target moves. Jog: the robot follows straight away. Execute: the robot "
-            "moves from its actual pose (unsent target changes are dropped).")
+JOG_HELP = ("\nSimulate: only the target moves. Execute: the robot moves straight away, from its actual pose "
+            "(unsent target changes are dropped).")
 
 
 class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
@@ -184,6 +184,9 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         # Built last: it reports through the status bar while restoring the saved drawing.
         self.plotter = PlotterTab(self)
         self.tabs.addTab(self.plotter, "Plotter")
+        for button in self.plotter.pen_row.step_buttons:
+            button.setToolTip(button.toolTip() + JOG_HELP)
+        self.plotter.sync_pen_row()
         QTimer.singleShot(0, self._after_show)
 
     def _after_show(self):
@@ -220,7 +223,7 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
 
     def _connection_box(self):
         """Row 1: Simulate / Execute. Row 2: controller address and Connect. Row 3: preset
-        pose buttons (_poses_box). Row 4: Jog and the self-collision guard (_motion_box).
+        pose buttons (_poses_box). Row 4: the self-collision guard (_motion_box).
         Execute connects, starts RobSlave and turns the motors on; it turns yellow, with the
         reason, when any of them drops or the safety inputs block (2026-12-10)."""
         box = QGroupBox(self.tr("Connection and status")); g = QGridLayout(box)
@@ -250,21 +253,14 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         ip_label = QLabel("IP"); ip_label.setToolTip("Controller IP address or host name")
         g.addWidget(ip_label,1,0); g.addWidget(self.ip,1,1); g.addWidget(self.port,1,2)
         g.addWidget(self.rate,1,3); g.addWidget(self.connection_button,1,4)
-        # Jog: with Execute, target changes are sent straight away (Angles & target, Plotter).
-        self.live_mode = QCheckBox(self.tr("Jog"))
-        self.live_mode.setToolTip(self.tr(
-            "Jog (with Execute): target changes on the Angles & target tab and the Plotter's paper height are "
-            "sent to the robot straight away (when it is ready and still). Only on those two tabs; the target "
-            "starts from the actual pose."))
-        self._live_sent = None
-        self._options_row = QHBoxLayout(); self._options_row.addWidget(self.live_mode)
+        # Execute: only the jog step buttons move the robot straight away; target changes wait for a move.
+        self._options_row = QHBoxLayout()
         g.addLayout(self._options_row,3,0,1,5)  # The self-collision guard joins it (_motion_box).
         self._connection_grid = g  # The preset pose buttons join it (_poses_box).
         self._robot_step = None  # Execute / Simulate: ("on" | "off", step requested, time) while switching.
         self.mode_group.buttonToggled.connect(self._mode_changed)
         self.execute_mode.clicked.connect(self.enable_robot)
         self.simulate_mode.clicked.connect(self.disable_robot)
-        self.live_mode.toggled.connect(self._jog_changed)
         self.rate.valueChanged.connect(self.rate_requested.emit)
         # Always visible above the scrolling panel.
         self.side_layout.insertWidget(0, box); self.connection_button.clicked.connect(self.toggle_connection)
@@ -487,8 +483,8 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         button.setText(name or self.tr("Pose {n}").format(n=index + 1))
         if button.property("defined"):
             angles = ", ".join(f"{s.value():.1f}" for s in self.pose_spins[index])
-            button.setToolTip(self.tr("Go to {name}: J1–J6 {angles} °. Simulate sets the target; Jog and Execute "
-                                      "move the robot (Interpolation and Speed in the Motion box).").format(name=button.text(),
+            button.setToolTip(self.tr("Go to {name}: J1–J6 {angles} °. Simulate plays the move on the target; "
+                                      "Execute moves the robot. Always a PTP (joint) move at the Motion box Speed.").format(name=button.text(),
                                                                                               angles=angles))
         else:
             button.setToolTip(self.tr("Not set yet: set it on the Poses tab."))
@@ -584,7 +580,6 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         self._sync_xyz_from_target()
         self._schedule_collision_preview()
         self._update_controls()
-        self._live_sync()
 
     def _collision_guard_changed(self, enabled):
         LOG.info("Self-collision guard %s", "on" if enabled else "off")
@@ -749,7 +744,7 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         if hasattr(self, "plotter"):
             tip = None if joints is None else self.robot_view.current_pose(
                 self.robot_view.tool_offset)[2, 3] * 1000.0
-            self.plotter.z_row.set_actual(tip)
+            self.plotter.pen_row.set_actual(tip)
 
     def _sync_slider(self, slider, value):
         with QSignalBlocker(slider): slider.setValue(round(value*10))
@@ -762,6 +757,8 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
                 spin.setValue(float(value))
         finally:
             self.editing_xyz = False
+        if hasattr(self, "plotter"):
+            self.plotter.sync_pen_row()
 
     def target_changed(self, joint=None):
         """A joint target changed (`joint`: 0-based index of the edited joint, None when the
@@ -796,7 +793,6 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         self._sync_xyz_from_target()
         self._schedule_collision_preview()
         self._update_controls()
-        self._live_sync()
 
     def _copy_joint_targets(self, joints):
         for spin, slider, value in zip(self.joint_spins, self.joint_sliders, joints):
@@ -814,9 +810,10 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         # Frequent while dragging sliders: shown in the status bar, kept out of the log file.
         if not solution.converged:
             self.message(f"Closest IK target: {solution.position_error*1000:.1f} mm residual", logging.DEBUG)
+        if hasattr(self, "plotter"):
+            self.plotter.sync_pen_row()
         self._schedule_collision_preview()
         self._update_controls()
-        self._live_sync()
     def toggle_connection(self):
         if self.state == "Connected":
             self.disconnect_robot()
@@ -861,8 +858,8 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
 
     def jog_step(self, row, step):
         """A jog step button (+10, +1, −1, −10 mm or °) on a joint or X/Y/Z row.
-        Simulate: only the target moves. Jog: the target moves and is sent straight away.
-        Execute: the robot moves by the step from where it is (the targets are first set to
+        Simulate: only the target moves.
+        Execute: the robot moves by the step straight away, from where it is (the targets are first set to
         the actual pose, so other unsent target changes are dropped)."""
         if self._sends_moves():
             if not self._robot_can_take("Jog step"):
@@ -878,7 +875,9 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
 
     def move_to_joints(self, joints, what):
         """Go to a joint pose (preset pose buttons). Simulate: the target travels there.
-        Jog: the target is set and sent straight away. Execute: the robot moves there."""
+        Execute: the robot moves there.
+        Always a joint move, whatever the Interpolation: a pose may have another arm
+        configuration (e.g. the wrist flipped), which no linear move can reach."""
         if self._sends_moves() and not self._robot_can_take(what):
             return
         previous = [s.value() for s in self.joint_spins]
@@ -886,17 +885,14 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
             self._stop_preview()
         self._copy_joint_targets(joints)
         if self.simulate_mode.isChecked():
-            # Travel from the previous target, as the arm would (Interpolation and Speed).
-            self._start_preview(start=previous, what=what)
+            # Travel from the previous target, as the arm would (joint move, Speed).
+            self._start_preview(legs=[([s.value() for s in self.joint_spins], "joint")], start=previous, what=what)
             return
-        if self._sends_moves():
-            self._send_target(what)
-        else:
-            self.message(f"{what}: target set")
+        self._send_target(what, path="joint")
 
     def _sends_moves(self):
-        """Execute without Jog: buttons send their own move (with Jog, target changes are sent)."""
-        return self.execute_mode.isChecked() and not self.live_mode.isChecked()
+        """Execute: the jog step and pose buttons send their own move; target edits are not sent."""
+        return self.execute_mode.isChecked()
 
     def _robot_can_take(self, what):
         """Execute mode: True when a move can be sent now; otherwise says why."""
@@ -910,20 +906,20 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
             return False
         return True
 
-    def _send_target(self, what):
+    def _send_target(self, what, path=None):
         self._flush_collision_preview()
         if self.self_collision_guard.isChecked() and (self._collision_pairs or self._collision_check_error):
             self.message(f"{what} not sent: {self.collision_status.text()}")
             return
-        self._request_move(tuple(s.value() for s in self.joint_spins), what)
+        self._request_move(tuple(s.value() for s in self.joint_spins), what, path)
 
-    def _request_move(self, joints, what):
-        """Send a joint move to the robot with the Motion box's Interpolation and Speed."""
-        LOG.info("%s: target %s, %s, speed %g%%", what, [round(j, 2) for j in joints],
-                 self.path_type.currentData(), self.speed.value())
+    def _request_move(self, joints, what, path=None):
+        """Send a move to the robot with the Motion box's Speed and Interpolation (or `path`)."""
+        path = path or self.path_type.currentData()
+        LOG.info("%s: target %s, %s, speed %g%%", what, [round(j, 2) for j in joints], path, self.speed.value())
         self.move_pending = True
         self._update_controls()
-        self.move_requested.emit(joints, self.speed.value(), self.path_type.currentData())
+        self.move_requested.emit(joints, self.speed.value(), path)
 
     def execute_target(self):
         if self.execute.isEnabled():
@@ -956,7 +952,6 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         m=state.motion
         self.readiness.setText(m.reason if m else "No motion readiness data")
         self._advance_robot_step();self._update_controls()
-        self._live_sync()
         self.readiness.setToolTip(self.readiness.text())
         self.readiness.setVisible(not (m and (m.can_execute or m.moving)))
         self._run_feedback(state, m)
@@ -984,76 +979,21 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
     def move_done(self):
         self.move_pending=False;self._update_controls()
         self._continue_chain()
-        self._live_sync()
     @Slot()
     def slave_done(self):self.start_pending=False;self._update_controls()
     @Slot()
     def motor_done(self):self.motor_pending=False;self._update_controls()
-    def _live_tab(self):
-        page = self.tabs.currentWidget()
-        return page is not None and page in (getattr(self, "joint_page", None), getattr(self, "plotter", None))
-
     def _tab_changed(self, *_):
         if self.self_motion.running and self.tabs.currentWidget() is not self.self_motion:
             self.self_motion.stop("stopped: tab changed")
-        if self.live_mode.isChecked() and not self._live_tab():
-            self.live_mode.setChecked(False)  # Jog only on Angles & target and Plotter.
         self._update_controls()
 
     def _mode_changed(self, button, checked):
         if not checked:
             return
-        if button is self.simulate_mode and self.live_mode.isChecked():
-            self.live_mode.setChecked(False)  # Jog needs Execute.
         self.message("Execute mode: commands are sent to the robot" if button is self.execute_mode else
                      "Simulate mode: nothing is sent to the robot")
         self._update_controls()
-
-    def _jog_changed(self, checked):
-        if checked:
-            # Start from where the robot is, so turning Jog on does not move it.
-            if self.snapshot is not None:
-                self._live_sent = tuple(round(float(v), 2) for v in self.snapshot.joints[:6])
-                self._copy_joint_targets(self.snapshot.joints)
-            self._live_sent = tuple(round(v, 2) for v in (s.value() for s in self.joint_spins))
-            self.message("Jog: target changes are sent to the robot straight away")
-        self._update_controls()
-
-    def _live_sync(self):
-        """Live mode: send the target when it changed and the robot is ready and still."""
-        if not self.live_mode.isChecked():
-            return
-        feedback = self.snapshot.motion if self.state == "Connected" and self.have_state and self.snapshot else None
-        if (feedback is None or not feedback.can_execute or self.move_pending or self.start_pending
-                or self.motor_pending or self.sequence is not None):
-            return  # Sent from show_state / move_done when the robot is ready again.
-        joints = tuple(round(s.value(), 2) for s in self.joint_spins)
-        if joints == self._live_sent:
-            return
-        self._flush_collision_preview()
-        if self.self_collision_guard.isChecked() and (self._collision_pairs or self._collision_check_error):
-            return  # The status bar shows why; the target can be changed again.
-        self._live_sent = joints
-        self._request_move(joints, "Live move")
-
-    def live_tool_z(self, z_mm):
-        """Live mode (plotter paper Z): move the tool head to height `z_mm`, keeping its X/Y
-        and the tool orientation of the current target."""
-        from ..plotter.track import POSE_ITERATIONS
-        from .robot_model import tool_pose
-        model, offset = self.robot_view.model, self.robot_view.tool_offset
-        names = [f"joint{i}" for i in range(1, 7)]
-        joints = [s.value() for s in self.joint_spins]
-        flange = model.tcp_pose(dict(zip(names, joints)))
-        tool = tool_pose(flange, offset)[:3, 3].copy()
-        tool[2] = z_mm / 1000.0
-        rotation = flange[:3, :3]
-        values, position_error, rotation_error = model.solve_flange_pose(
-            joints, tool - rotation @ offset, rotation, POSE_ITERATIONS)
-        if position_error > 0.0005 or rotation_error > 0.5:
-            self.message(f"Jog: paper height {z_mm:.1f} mm is not reachable from this pose")
-            return
-        self._show_joint_target(values)
 
     def _update_controls(self):
         if getattr(self, "_updating_controls", False):
@@ -1084,8 +1024,7 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         on_self_motion = self.tabs.currentWidget() is self.self_motion
         self.speed.setEnabled(motion_tab or on_self_motion)  # Self-motion uses them, always Linear.
         self.acceleration.setEnabled(motion_tab or on_self_motion)
-        live = self.live_mode.isChecked() and self.execute_mode.isChecked()
-        executing = self.execute_mode.isChecked() and not live  # Jog sends target changes itself.
+        executing = self.execute_mode.isChecked()
         self._show_execute_state(moving)
         self.copy_actual.setEnabled(self.have_state and not busy)
         stopping = connected and (self.move_pending or moving or running_any)
@@ -1097,12 +1036,8 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         enabled = self._can_run and not collision_blocked
         # Switching mode while anything runs or moves is not allowed (Stop first).
         plotting = hasattr(self, "plotter") and self.plotter.plotting
-        for button in (self.simulate_mode, self.live_mode, self.execute_mode):
+        for button in (self.simulate_mode, self.execute_mode):
             button.setEnabled(not (busy or moving or running_any or plotting))
-        if not (self.execute_mode.isChecked() and connected and self.have_state and self._live_tab()):
-            self.live_mode.setEnabled(False)
-        if self.live_mode.isChecked() and not (self.execute_mode.isChecked() and connected and self.have_state):
-            self.live_mode.setChecked(False)  # Lost the robot, or Simulate: Jog off.
         previewing = self._preview_move is not None
         simulating = self.simulate_mode.isChecked()
         plotter = getattr(self, "plotter", None)
@@ -1127,7 +1062,6 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
                                "at the speed limit. Nothing is sent to the robot." if simulating else
                                self.collision_status.text() if collision_blocked else
                                "Move the robot to the target (turns motors ON if needed)" if enabled else
-                               "Jog mode: target changes move the robot straight away" if live else
                                "Requires fresh feedback and ready controller state")
         self.points_tab.update_buttons(self._can_run, running, moving, connected, self.sequence)
         plotting_now = hasattr(self, "plotter") and self.plotter.plotting
@@ -1151,16 +1085,19 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         buttons += [(b, {"radius": 3, "padding": "0px"}) for row in self.axis_rows for b in row.step_buttons]
         if hasattr(self, "plotter"):
             buttons.append((self.plotter.start_button, {"radius": 4}))
+            buttons += [(b, {"radius": 3, "padding": "0px"}) for b in self.plotter.pen_row.step_buttons]
         buttons += [(b, {"radius": 4}) for b in self.self_motion.move_buttons()]
         if hasattr(self, "test_tab"):
             buttons += [(b, {"radius": 4}) for b in self.test_tab.move_buttons()]
         return buttons
 
     def _paint_move_buttons(self):
-        """Green: the press only simulates; red: the real arm moves. Stop stays plain."""
+        """Green: the press only simulates; red: the real arm moves. Stop stays plain, except
+        on the Motion box button and the Self-motion button, which keep the mode colour."""
         kind = "execute" if self.execute_mode.isChecked() else "simulate"
+        coloured_stop = (self.execute, *self.self_motion.move_buttons())
         for button, options in self.move_buttons():
-            stop = button.text() == self.tr("Stop")
+            stop = button.text() == self.tr("Stop") and button not in coloured_stop
             key = "" if stop else f"{kind} {sorted(options.items())}"
             if button.property("move_style") != key:
                 button.setProperty("move_style", key)

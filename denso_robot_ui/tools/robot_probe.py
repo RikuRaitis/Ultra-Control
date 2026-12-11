@@ -1,4 +1,4 @@
-"""Robot tests the app's tabs cannot send (RobotTest.md T10, T11, T13), and fast feedback
+"""Robot tests the app's tabs cannot send (Project_status.md, Robot tests: T10, T11, T13), and fast feedback
 recording. Run it with the app disconnected from the controller (one b-CAP client).
 
 Every command that moves the arm or writes to RobSlave only prints what it would send,

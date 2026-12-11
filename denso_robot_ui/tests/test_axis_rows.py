@@ -206,48 +206,42 @@ class AnglesTabTests(unittest.TestCase):
             self.app.processEvents(); time.sleep(0.01)
         self.app.processEvents()
 
-    def test_live_mode_sends_target_changes_and_only_on_two_tabs(self):
+    def test_execute_moves_only_from_the_jog_step_buttons(self):
         window = self.window
+        self.assertFalse(hasattr(window, "live_mode"))  # The Jog checkbox is gone.
         moves = []
         window.move_requested.connect(lambda *args: moves.append(args))
-        self.assertFalse(window.live_mode.isEnabled())  # Not connected.
         self.connect()
-        self.assertFalse(window.live_mode.isEnabled())  # Jog needs Execute.
         window.execute_mode.setChecked(True)
-        window.tabs.setCurrentWidget(window.points_page)
-        self.assertFalse(window.live_mode.isEnabled())
         window.tabs.setCurrentWidget(window.joint_page)
-        self.assertTrue(window.live_mode.isEnabled())
-        window.live_mode.click()
-        self.assertEqual(moves, [])  # Entering Live starts from the actual pose.
-        np.testing.assert_allclose([s.value() for s in window.joint_spins], window.snapshot.joints[:6], atol=0.01)
-        self.assertFalse(window.execute.isEnabled())
+        # Target edits (joint fields, the plotter's paper height) are not sent.
         window.joint_spins[0].setValue(window.joint_spins[0].value() + 5)
+        window.plotter.place_spins["z"].setValue(window.plotter.place_spins["z"].value() - 20)
+        self.app.processEvents()
+        self.assertEqual(moves, [])
+        # A jog step button moves the robot straight away, from its actual pose.
+        actual = list(window.snapshot.joints[:6])
+        window.joint_rows[0].step_buttons[1].click()  # +1
         self.assertEqual(len(moves), 1)
-        self.assertAlmostEqual(moves[0][0][0], window.joint_spins[0].value(), places=2)
+        self.assertAlmostEqual(moves[0][0][0], actual[0] + 1, places=1)
+        self.assertAlmostEqual(moves[0][0][1], actual[1], places=1)  # The unsent edit is dropped.
         self.wait_idle()
-        # The plotter's paper Z moves the pen tip in Live mode.
-        window.tabs.setCurrentWidget(window.plotter)
-        self.assertTrue(window.live_mode.isChecked())
-        before = window.robot_view.model.tcp_pose(window.robot_view.target, window.robot_view.tool_offset)[:3, 3]
-        window.plotter.place_spins["z"].setValue(before[2] * 1000 - 20)
-        after = window.robot_view.model.tcp_pose(window.robot_view.target, window.robot_view.tool_offset)[:3, 3]
-        np.testing.assert_allclose(after * 1000, before * 1000 - [0, 0, 20], atol=0.05)
-        self.assertEqual(len(moves), 2)
-        window.tabs.setCurrentWidget(window.tool_page)
-        self.assertFalse(window.live_mode.isChecked())  # Leaving the two tabs ends Jog.
-        self.assertTrue(window.execute_mode.isChecked())
-        self.assertFalse(window.live_mode.isEnabled())
 
-    def test_plotter_paper_z_row_shows_the_pen_tip(self):
+    def test_plotter_pen_z_row_shows_and_moves_the_pen_tip(self):
         window, plotter = self.window, self.window.plotter
-        self.assertIsNone(plotter.z_row.actual_value)
+        # Paper height is given by hand: no actual box, no reset.
+        self.assertFalse(plotter.z_row.actual.isVisibleTo(plotter) or plotter.z_row.reset.isVisibleTo(plotter))
+        self.assertIsNone(plotter.pen_row.actual_value)
         self.connect()
         tip = window.robot_view.model.tcp_pose(window.robot_view.current, window.robot_view.tool_offset)[2, 3]
-        self.assertAlmostEqual(plotter.z_row.actual_value, tip * 1000, places=6)
-        plotter.z_row.reset.click()
-        self.assertAlmostEqual(plotter.place_spins["z"].value(), round(tip * 1000, 1), places=6)
-        self.assertEqual(plotter.z_row.slider.value(), round(plotter.place_spins["z"].value() * 10))
+        self.assertAlmostEqual(plotter.pen_row.actual_value, tip * 1000, places=6)
+        self.assertIsNone(plotter.z_row.actual_value)
+        before = plotter.pen_target_z()
+        plotter.pen_row.spin.setValue(before - 5.0)  # Lower the pen tip 5 mm (target only).
+        self.assertAlmostEqual(plotter.pen_target_z(), before - 5.0, delta=0.1)
+        self.assertAlmostEqual(plotter.pen_row.spin.value(), plotter.pen_target_z(), places=1)
+        window.xyz[2].setValue(window.xyz[2].value() + 3.0)  # A Cartesian Z edit shows in Pen Z.
+        self.assertAlmostEqual(plotter.pen_row.spin.value(), plotter.pen_target_z(), places=1)
 
     def test_tool_tip_ball_marks_the_cartesian_target_point(self):
         window, view = self.window, self.window.robot_view
@@ -471,17 +465,15 @@ class AnglesTabTests(unittest.TestCase):
         view.set_tool(view.tool_offset * 1000.0, False)
         self.assertTrue(view.plotter_items["sim_pen"].visible())
 
-    def test_jog_button_is_stop_while_moving(self):
+    def test_motion_button_is_stop_while_a_jog_step_moves(self):
         window = self.window
         self.connect()
         window.execute_mode.setChecked(True)
-        window.live_mode.click()
-        self.assertFalse(window.execute.isEnabled())  # Jog: moves go by themselves.
-        window.joint_spins[0].setValue(window.joint_spins[0].value() + 20)
+        window.joint_rows[0].step_buttons[0].click()  # +10
         self.assertEqual(window.execute.text(), "Stop")
         self.assertTrue(window.execute.isEnabled())
         self.wait_idle()
-        self.assertFalse(window.execute.isEnabled())
+        self.assertEqual(window.execute.text(), "Execute")
 
     def test_faint_robot_does_not_hide_the_other(self):
         view = self.window.robot_view

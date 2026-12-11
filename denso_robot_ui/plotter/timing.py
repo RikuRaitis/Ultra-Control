@@ -11,7 +11,7 @@ Calibrated on this RC7 / VP-6242 (2026-12-03): at 10% speed lines and curves cru
 about 80 mm/s and a queued free curve dips to about half speed at the join. Acceleration
 and the pause after a stop were fitted to the Suunto logo with arcs at 50% acceleration:
 measured 40.0 s at 10% and 22.0 s at 100%, model 39.9 s and 22.1 s. One drawing only, so
-other drawings and settings are estimates. See PenPlotterPlan.md.
+other drawings and settings are estimates. See Project_status.md.
 """
 from __future__ import annotations
 
@@ -25,6 +25,8 @@ ACCEL_MM_S2_PER_PERCENT = 50.0   # Tool acceleration per percent of the accelera
 STOP_PAUSE_S = 0.14              # Controller settle, MotionComp poll and next send after a stop.
 BLEND_SPEED_FACTOR = 0.5         # Speed kept through a blended join (measured on free curves).
 SPLINE_POINT_DEFINE_S = 0.0105   # RobSlave SetSplinePoint per point (measured 7.5–10.6 ms).
+SPLINE_SLOTS = 20                # Free curves 1-20; the first 20 are defined before the first move,
+                                 # each later one once the curve 20 before it has ended (run_engine).
 
 
 def speed_mm_s(percent):
@@ -55,6 +57,8 @@ class Timeline:
     total_s: float
     # Each timed move's speed profile: (first waypoint, last waypoint, Profile).
     profiles: list = field(default_factory=list)
+    # Each move's planned duration (s), by move number; None for moves that take no time.
+    durations: list = field(default_factory=list)
 
     def position(self, t):
         """Fractional waypoint index at time `t`."""
@@ -140,36 +144,33 @@ def plot_timeline(track, moves, draw_speed, travel_speed, acceleration):
     distance = np.concatenate([[0.0], np.cumsum(steps)])
     times, index, stops = [0.0], [float(moves[0].point_index)], []
     profiles = []
+    durations = [None] * len(moves)
     clock = 0.0
     v_join = 0.0  # Speed carried into the current move from a blended join.
-    prepared_at = {}  # Move number of a free curve -> time its points are defined.
-    defining_until = 0.0
-    # The next free curve after each move, found in one backward pass (was a forward scan
-    # per move: quadratic, 4.4 s for 8000 moves; code review 2026-12-10).
-    next_spline, upcoming = [None] * len(moves), None
-    for k in range(len(moves) - 1, -1, -1):
-        next_spline[k] = upcoming
-        if moves[k].path == "spline":
-            upcoming = k
+    # Free curves: the first SPLINE_SLOTS are defined before the first move (the arm stands
+    # still), each later one in the background once the curve SPLINE_SLOTS before it has ended
+    # (run_engine).
+    curves = [k for k, move in enumerate(moves) if move.path == "spline"]
+    curve_count = {move: count for count, move in enumerate(curves)}
+    ended_at = {}  # Move number -> time the move ended.
+    clock = defining_until = SPLINE_POINT_DEFINE_S * sum(len(moves[k].points) for k in curves[:SPLINE_SLOTS])
+    if clock:
+        times.append(clock)
+        index.append(float(moves[0].point_index))
     for number, move in enumerate(moves):
         if number == 0:
             continue
         previous = moves[number - 1]
         a, b = previous.point_index, move.point_index
-        # Free curves are defined one ahead: after the previous move was sent.
-        if move.path == "spline" and number not in prepared_at:
-            start = max(clock, defining_until)
-            defining_until = start + SPLINE_POINT_DEFINE_S * len(move.points)
-            prepared_at[number] = defining_until
-        following = next_spline[number]
-        if following is not None and following not in prepared_at:
-            start = max(clock, defining_until)
-            defining_until = start + SPLINE_POINT_DEFINE_S * len(moves[following].points)
-            prepared_at[following] = defining_until
-        if move.path == "spline" and prepared_at[number] > clock and v_join == 0.0:
-            clock = prepared_at[number]
-            times.append(clock)
-            index.append(float(a))
+        if move.path == "spline":
+            count = curve_count[number]
+            if count >= SPLINE_SLOTS:
+                freed = ended_at.get(curves[count - SPLINE_SLOTS], clock)
+                defining_until = max(defining_until, freed) + SPLINE_POINT_DEFINE_S * len(move.points)
+            if defining_until > clock and v_join == 0.0:
+                clock = defining_until
+                times.append(clock)
+                index.append(float(a))
         v_max = SPEED_MM_S_PER_PERCENT * (draw_speed if move.drawing else travel_speed)
         blended = bool(move.blend) and number + 1 < len(moves)
         if blended:
@@ -183,10 +184,12 @@ def plot_timeline(track, moves, draw_speed, travel_speed, acceleration):
             continue
         time_at, duration, profile = _profile(max(length, 1e-6), v_max, v_join, v_out, accel)
         profiles.append((lo, hi, profile))
+        durations[number] = duration
         for k in range(lo + 1, hi + 1):
             times.append(clock + time_at(float(distance[k] - distance[lo])))
             index.append(float(k))
         clock += duration
+        ended_at[number] = clock
         if blended:
             v_join = v_out
         else:
@@ -197,7 +200,7 @@ def plot_timeline(track, moves, draw_speed, travel_speed, acceleration):
             times.append(clock)
             index.append(float(b))
     times = np.maximum.accumulate(np.asarray(times))
-    return Timeline(times, np.asarray(index), stops, float(times[-1]), profiles)
+    return Timeline(times, np.asarray(index), stops, float(times[-1]), profiles, durations)
 
 
 CURVATURE_WINDOW_MM = 1.0  # Curvature from the path this far either side of each point.

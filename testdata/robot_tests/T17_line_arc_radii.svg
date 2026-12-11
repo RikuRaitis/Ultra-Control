@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="300mm" height="100mm" viewBox="0 0 300 100">
+<!-- T17_line_arc_radii: line → circular arc (Move C) → line, all tangent. Radius sweep, one stroke each (drawn in this order):
+     1: r 1000 mm, turn 1.7°; 2: r 300 mm, turn 5.7°; 3: r 100 mm, turn 17.2°; 4: r 30 mm, turn 57.3°; 5: r 10 mm, turn 90.0°; 6: r 3 mm, turn 90.0°; 7: r 1 mm, turn 90.0°.
+     Lines 20 mm; arc length 30 mm, turn at most 90°. Large radii may come out as one straight move
+     when the arc stays within the Tolerance (0.2 mm): check the dry run's join list. -->
+<g fill="none" stroke="black" stroke-width="0.3">
+<path d="M 10.0000 10.0000 L 30.0000 10.0000 A 1000 1000 0 0 1 59.9955 10.4500 L 79.9865 11.0499"/>
+<path d="M 82.0000 10.0000 L 102.0000 10.0000 A 300 300 0 0 1 131.9500 11.4988 L 151.8501 13.4954"/>
+<path d="M 154.0000 10.0000 L 174.0000 10.0000 A 100 100 0 0 1 203.5520 14.4664 L 222.6588 20.3768"/>
+<path d="M 226.0000 10.0000 L 246.0000 10.0000 A 30 30 0 0 1 271.2441 23.7909 L 282.0502 40.6204"/>
+<path d="M 10.0000 55.0000 L 30.0000 55.0000 A 10 10 0 0 1 40.0000 65.0000 L 40.0000 85.0000"/>
+<path d="M 82.0000 55.0000 L 102.0000 55.0000 A 3 3 0 0 1 105.0000 58.0000 L 105.0000 78.0000"/>
+<path d="M 154.0000 55.0000 L 174.0000 55.0000 A 1 1 0 0 1 175.0000 56.0000 L 175.0000 76.0000"/>
+</g>
+</svg>

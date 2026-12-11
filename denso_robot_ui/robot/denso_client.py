@@ -33,6 +33,7 @@ class DensoRobotClient:
         self._skips = 0
         self._last_skip = 0.0
         self._splines = {}  # Defined free curves: points key -> curve number.
+        self._partial = {}  # Free curves being defined in parts: key -> [curve, points done, seconds].
         self._spline_turn = 0
         # External acceleration/deceleration in % for moves; None = automatic
         # (speed² / 100, what the controller sets when only the speed is sent).
@@ -127,6 +128,7 @@ class DensoRobotClient:
             self._skips = 0
             self._run_speed = None
             self._splines.clear()
+            self._partial.clear()
             self._explicit_accel = True  # Unknown after reconnect: Auto resets it once.
             self._path_accuracy_sent = None  # Sent again on the next connection.
             LOG.info("Disconnected; socket closed")
@@ -338,13 +340,13 @@ class DensoRobotClient:
         if self._motion_active:
             if self._motion_uncertain:
                 return status(False, "Command outcome uncertain: stop and reconnect; use physical controls if needed", True)
-            # MotionComp race (Code_review.md 4, unverified on the robot): the controller might
+            # MotionComp race (Project_status.md, Code review, unverified on the robot): the controller might
             # briefly report 1 between a move that ended and a queued one that has not started.
             # That would clear _motion_active early, and the next send would then go without the
             # busy handling. No logged failure has been traced to it (the 346-move frog plot of
             # 2026-12-10 completed), and a busy reply to a send made this way is reported as
             # uncertain, never resent. Probe: poll MotionComp at 1 ms across a queued @0 move
-            # (PenPlotterPlan.md, "To check on the robot").
+            # (Project_status.md, Robot tests).
             complete = self._client.robot_execute(self._robot, "MotionComp")
             if complete not in (0, 1):
                 raise MotionUncertain(f"Unexpected MotionComp response: {complete!r}")
@@ -375,11 +377,18 @@ class DensoRobotClient:
     # 10008 [curve, pose type, variable] appends one point (copied when it runs), Move S 1003
     # [-, path, curve, ..., completion, speed]. At most 200 points per curve (point 201 raises
     # controller error 26714, which stops RobSlave). Points can be defined while another curve
-    # runs. Curves 1-3 rotate, so a curve is never redefined while it may still be moving.
+    # runs. Curves 1-20 exist, 200 points each (4000 in all accepted, 9.4 ms per point with
+    # RobSlave idle; robot_curve_check 2026-12-11). They rotate, so a curve is never redefined
+    # while it may still be moving.
     RBS_CLR_SPLINE, RBS_SET_SPLINE = 10007, 10008
     RBS_SPLINE_POINT = 4  # J4: RobSlave's reserved parameter variable, unused by arcs.
-    SPLINE_CURVES = (1, 2, 3)
+    SPLINE_CURVES = tuple(range(1, 21))
     MAX_SPLINE_POINTS = 200
+    # Feedback reads between free-curve points at most this often. A read after every point
+    # (finding 23) at 50 Hz feedback slowed definition from about 10 to 23 ms per point
+    # (app.log, 2026-12-10/11), and the arm waited 5-7 s per logo plot for its next curve.
+    # Stop is still checked after every point.
+    SPLINE_FEEDBACK_S = 0.25
     RBS_POSE_J = 2
     RBS_VIA, RBS_END = 2, 3  # J2 / J3: RobSlave's reserved parameter variables.
     RBS_PATH = {True: -1, False: 0}  # Blend: @P (pass motion); otherwise @0.
@@ -549,42 +558,65 @@ class DensoRobotClient:
         if self._rbs_result() == -1:
             raise MotionRejected(f"RobSlave refused free curve command {int(command[0])}")
 
-    def prepare_spline(self, points, cancelled=lambda: False):
+    def prepare_spline(self, points, cancelled=lambda: False, budget_s=None):
         """Define a free curve through joint `points` (the first is where it starts) and
         return its curve number. Already defined: returned at once. Safe while another
-        curve runs (the Plotter defines the next curve during the current one)."""
+        curve runs (the Plotter defines the next curves during the current one).
+
+        With `budget_s`, stop after about that long and return None if points are left;
+        the next call with the same points carries on (the worker sends queued moves in
+        between, so a long definition no longer holds them up). A call without a budget
+        finishes it."""
         points = [[float(v) for v in point[:6]] for point in points]
         key = self._spline_key(points)
         if key in self._splines:
             return self._splines[key]
         self._require_connection()
         if self._motion_uncertain or self._stop_requested:
+            self._partial.pop(key, None)
             raise MotionRejected("Stop requested or a move outcome is uncertain; free curve not defined")
         if not 2 <= len(points) <= self.MAX_SPLINE_POINTS:
             raise MotionRejected(f"A free curve needs 2–{self.MAX_SPLINE_POINTS} points, not {len(points)}")
-        curve = self.SPLINE_CURVES[self._spline_turn % len(self.SPLINE_CURVES)]
-        self._spline_turn += 1
-        self._splines = {k: c for k, c in self._splines.items() if c != curve}
         started = time.monotonic()
+        part = self._partial.get(key)
+        if part is None:
+            curve = self.SPLINE_CURVES[self._spline_turn % len(self.SPLINE_CURVES)]
+            self._spline_turn += 1
+            self._splines = {k: c for k, c in self._splines.items() if c != curve}
+            self._partial = {k: p for k, p in self._partial.items() if p[0] != curve}
+            part = self._partial[key] = [curve, 0, 0.0]
+        curve = part[0]
+        yielded = -float("inf")
         try:
-            self._rbs_run([self.RBS_CLR_SPLINE, curve] + [0] * 7 + [-1], cancelled)
-            for point in points:
+            if part[1] == 0:
+                self._rbs_run([self.RBS_CLR_SPLINE, curve] + [0] * 7 + [-1], cancelled)
+            for count, point in enumerate(points[part[1]:]):
+                if budget_s is not None and count and time.monotonic() - started >= budget_s:
+                    part[2] += time.monotonic() - started
+                    return None  # Carried on by the next call.
                 if cancelled() or self._stop_requested:  # Stop ends a long definition between points.
                     raise MotionRejected("Stopped while defining a free curve")
                 self._rbs_put(f"J{self.RBS_SPLINE_POINT}", point)
                 self._rbs_run([self.RBS_SET_SPLINE, curve, self.RBS_POSE_J, self.RBS_SPLINE_POINT]
                               + [0] * 5 + [-1], cancelled)
-                self._yield_to_feedback()  # T0 is free again: a feedback poll is safe here.
+                part[1] += 1
+                if time.monotonic() - yielded >= self.SPLINE_FEEDBACK_S:
+                    yielded = time.monotonic()
+                    self._yield_to_feedback()  # T0 is free again: a feedback poll is safe here.
         except MotionUncertain:
+            self._partial.pop(key, None)
             self._motion_uncertain = True
             raise
         except MotionRejected:
+            self._partial.pop(key, None)
             raise
         except Exception as exc:
+            self._partial.pop(key, None)
             self._motion_uncertain = True
             raise MotionUncertain("Defining a free curve failed; check the controller") from exc
+        del self._partial[key]
         self._splines[key] = curve
-        LOG.info("Free curve %d defined: %d points in %.2f s", curve, len(points), time.monotonic() - started)
+        LOG.info("Free curve %d defined: %d points in %.2f s", curve, len(points), part[2] + time.monotonic() - started)
         return curve
 
     def _check_spline(self, points, start, speed, targets):

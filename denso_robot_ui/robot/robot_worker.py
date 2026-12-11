@@ -1,5 +1,6 @@
 import logging
 import time
+from collections import deque
 from threading import Event, Lock
 from PySide6.QtCore import QObject, QThread, QTimer, Signal, Slot
 
@@ -10,6 +11,9 @@ LOG = logging.getLogger(__name__)
 # Highest feedback rate (2026-12-10: raised from 20 Hz; recordings showed about 14 Hz at 20, to be
 # measured on the robot).
 MAX_POLL_HZ = 50
+# Free curves are defined in parts of about this long, so queued moves go out in between
+# (a 93-point curve held the next moves back for 1.4 s, app.log 2026-12-11).
+SPLINE_PART_S = 0.03
 
 
 class RobotWorker(QObject):
@@ -40,6 +44,10 @@ class RobotWorker(QObject):
         self._recording = None
         self._recording_lock = Lock()
         self._last_poll = 0.0
+        self._curves = deque()  # Free curves (joint points) waiting to be defined, in order.
+        # Curves defined or dropped since the start; the window compares it with the curves it
+        # asked for (RunEngineMixin._definitions_pending). Grows only.
+        self.curves_handled = 0
         # Long client loops (free-curve definition, queued sends) call this between steps,
         # so feedback keeps flowing while they run on this thread.
         if hasattr(client, "between_steps"):
@@ -77,6 +85,7 @@ class RobotWorker(QObject):
         # Called directly from the GUI thread; Event is thread-safe and interrupts
         # geometric preflight even while the worker's Qt event queue is occupied.
         self._move_cancelled.set()
+        self._drop_curves()
         # Also ends the client's own loops at their next step; the MotionSkip follows in halt().
         request_stop = getattr(self.client, "request_stop", None)
         if request_stop is not None:
@@ -355,20 +364,55 @@ class RobotWorker(QObject):
             self.move_result.emit(accepted)
             self.request_finished.emit()
 
+    def _drop_curves(self):
+        dropped = len(self._curves)
+        self._curves.clear()
+        self.curves_handled += dropped
+
     @Slot(object)
     def prepare_spline(self, points):
-        """Define the next free curve while the arm runs the current move (Plotter). A
-        failure here is reported; the move itself then defines it or is rejected."""
-        if not self.client.is_connected():
-            return
-        try:
-            self.client.prepare_spline(points, cancelled=self._move_cancelled.is_set)
-        except (ValueError, MotionRejected) as exc:
-            self.message.emit(f"Free curve not prepared: {exc}")
-        except MotionUncertain as exc:
-            self.fail("Defining a free curve failed — check the controller and pendant", exc)
-        except Exception as exc:
-            self.fail("Defining a free curve failed", exc)
+        """Define a coming free curve while the arm runs (Plotter). Curves are defined in
+        order, in parts of SPLINE_PART_S, and other requests waiting for the worker (queued
+        moves, feedback) run between the parts. A failure here is reported; the move itself
+        then defines the curve or is rejected."""
+        self._curves.append(points)
+        if len(self._curves) == 1:
+            self._define_part()
+
+    def _define_part(self):
+        started = time.monotonic()
+        while self._curves and time.monotonic() - started < SPLINE_PART_S:
+            if not self.client.is_connected():
+                self._drop_curves()
+                return
+            try:
+                points = self._curves[0]  # Stop may clear the queue from the GUI thread.
+            except IndexError:
+                return
+            budget = SPLINE_PART_S - (time.monotonic() - started)
+            try:
+                if self.client.prepare_spline(points, cancelled=self._move_cancelled.is_set,
+                                              budget_s=budget) is None:
+                    break  # Part done; the rest after the waiting requests.
+            except (ValueError, MotionRejected) as exc:
+                self._drop_curves()
+                self.message.emit(f"Free curve not prepared: {exc}")
+                return
+            except MotionUncertain as exc:
+                self._drop_curves()
+                self.fail("Defining a free curve failed — check the controller and pendant", exc)
+                return
+            except Exception as exc:
+                self._drop_curves()
+                self.fail("Defining a free curve failed", exc)
+                return
+            try:
+                self._curves.popleft()
+            except IndexError:
+                return
+            self.curves_handled += 1
+        if self._curves:
+            QTimer.singleShot(0, self._define_part)
 
     @Slot(object)
     def set_high_path_accuracy(self, enabled):

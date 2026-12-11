@@ -1,5 +1,6 @@
 """Worker feedback during long client loops, Stop, and the shared collision check. Mock client only."""
 import os
+import time
 import unittest
 from unittest.mock import Mock
 
@@ -57,6 +58,29 @@ class WorkerFeedbackTests(unittest.TestCase):
         self.client.get_joint_positions = Mock(return_value=(5.0,) * 6)
         with self.assertRaisesRegex(MotionRejected, "moved during"):
             worker._validate_collision_path((0.0,) * 6, (1.0,) * 6, "joint")
+
+    def test_free_curves_are_defined_in_order_in_parts_with_other_requests_between(self):
+        calls = []
+        def prepare(points, cancelled=None, budget_s=None):
+            calls.append(points)
+            return None if calls.count(points) == 1 else 1  # Each curve takes two parts.
+        self.client.prepare_spline = prepare
+        self.worker.prepare_spline("A")
+        self.worker.prepare_spline("B")
+        self.assertEqual(calls, ["A"])  # One part, then back to the event loop.
+        deadline = time.monotonic() + 2
+        while len(calls) < 4 and time.monotonic() < deadline:
+            self.app.processEvents()
+        self.assertEqual(calls, ["A", "A", "B", "B"])
+        self.assertEqual(len(self.worker._curves), 0)
+        # Stop drops the curves still waiting.
+        calls.clear()
+        self.worker.prepare_spline("C")
+        self.worker.prepare_spline("D")
+        self.worker.cancel_pending_move()
+        for _ in range(20):
+            self.app.processEvents()
+        self.assertEqual(calls, ["C"])
 
 
 if __name__ == "__main__":

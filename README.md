@@ -7,7 +7,7 @@ polled robot pose and the translucent model is the unexecuted target pose.
 
 Hardware: controller RC7M-VPG5/6CA-BP, serial no. 06N094 (2011), software 3.300M;
 robot VP-6242G; mini pendant MP7/8E3P4 (part 410100-1633). Details in
-[PenPlotterPlan.md](PenPlotterPlan.md), "Hardware labels".
+[Project_status.md](Project_status.md), "Hardware".
 
 ## Clone
 
@@ -76,7 +76,7 @@ preferences and are not restored.
     types), line width, marker (dot, circle, square, diamond, triangle, cross, plus) and
     size, as far as they apply, and *Reset to default*. The TCP marker size is its
     radius in mm.
-  - The eye in front of a group hides everything in it; the next click brings back the
+  - The eye after a group's title hides everything in it; the next click brings back the
     items that were shown.
   - Drag the header to move the panel: it snaps to the nearest corner. Its width stays
     the same whatever is folded.
@@ -109,11 +109,10 @@ preferences and are not restored.
   straight down: X/Y/Z edits solve all joints, and J1–J3 edits turn the wrist (J4–J6)
   to keep it. Editing J4–J6 turns the restriction off, as does a J1–J3 edit the
   wrist cannot follow within its limits (shown in the status bar).
-- **Jog** (between Simulate and Execute; only on the Angles & target and Plotter
-  tabs, and only when connected): the target starts from the actual pose, and every
-  target change (joints, X/Y/Z, the plotter's Paper height) is sent to the robot as soon
-  as it is ready and still, with the Motion box's path type and speed. Leaving those
-  two tabs, or losing the connection, switches back to Simulate.
+- **Jogging** (Execute): the +10 / +1 / −1 / −10 jog step buttons on the joint and X/Y/Z
+  rows move the robot straight away, by the step from its actual pose. They are the only
+  controls that move the robot immediately: edited targets (joints, X/Y/Z, the plotter's
+  Paper height) are sent only with the Motion box's Execute button.
 - **Simulate / Execute / Stop** button (Motion box, fixed width): in Simulate it plays
   the move to the target on the target preview, from the robot's pose, at the speed
   setting (an estimated 180°/s joint speed at 100%); in Execute it moves the robot;
@@ -162,8 +161,7 @@ preferences and are not restored.
     target) and the pen axis to the tool axis that points into the paper. The pen tip is
     the TCP from Tool. *Paper height* is the paper height as a slider row (the
     same component as the Angles & target rows): its actual value is the pen tip's
-    height, ↺ sets it to that height, and in Jog mode the pen moves straight up or down
-    to it (X/Y and orientation kept), so the pen can be lowered onto the paper here.
+    height and ↺ sets it to that height.
   - **2D view:** the **3D / 2D** switch in the view's top-left corner sets the camera.
     *2D* looks straight down at the paper with a narrow lens and fits the drawing area,
     turned so the drawing reads as in the file (its X to the right, also when the paper
@@ -230,7 +228,7 @@ preferences and are not restored.
     draws) and the drawing are within 0.05 mm of each other both ways, checked per Move S
     (curves over 200 points are split). With Arcs off, circular arcs join the free curve.
     Without Free curves, the drawing is simplified within the Tolerance into lines (and
-    arcs when Arcs is on); Tolerance is greyed out with Free curves. See [Curves.md](Curves.md).
+    arcs when Arcs is on); Tolerance is greyed out with Free curves. See [Project_status.md](Project_status.md), "Curves".
   - Moves split where two drawing segments meet at more than the *Sharp corner* angle
     (40° by default, `PLOTTER_SHARP_CORNER_DEG`). *Stop at sharp corners* decides what the
     arm does there: off, it passes through (`@P`, the controller rounds the corner a little);
@@ -286,7 +284,7 @@ preferences and are not restored.
     summarises the newest one: time against the estimate, deviation from the plan and pen
     speed. `py -3 -m denso_robot_ui.tools.robot_probe` sends test moves and RobSlave
     commands the tabs can't (app disconnected; dry run unless `--go`). See
-    [RobotTest.md](RobotTest.md).
+    [Project_status.md](Project_status.md), "Robot tests".
   - Saved as `PLOTTER_FILE`, `PLOTTER_DRAWING`, `PLOTTER_PLACEMENT`, `PLOTTER_PEN_AXIS`,
     `PLOTTER_START_LIFT_MM`, `PLOTTER_TRAVEL_LIFT_MM`, `PLOTTER_DRAW_SPEED_MM_S`,
     `PLOTTER_TRAVEL_SPEED_MM_S`, `PLOTTER_ACCELERATION_MM_S2`, `PLOTTER_SPEED_UNITS`,
@@ -294,7 +292,7 @@ preferences and are not restored.
     `PLOTTER_SHARP_CORNER_DEG`, `PLOTTER_FREE_CURVES`, `PLOTTER_ARC_MOVES`,
     `PLOTTER_LINE_MOVES` and
     `PLOTTER_CONTINUOUS`. See
-    [PenPlotterPlan.md](PenPlotterPlan.md).
+    [Project_status.md](Project_status.md).
   - After updating, install the new libraries on the control PC with the `pip install -r`
     command above.
 - **Status bar and log file**: the latest message is shown in the status bar
@@ -337,7 +335,7 @@ preferences and are not restored.
   and verified before moving. Default 50%; **Auto** (0) sends the speed alone, and the
   RC7 then uses speed² / 100 (only 1% at 10% speed). Measured on a short plotter curve
   at 10% speed: 3.05 s on Auto, 0.78 s at 50%. Saved as `ACCELERATION_PERCENT`.
-  See [PenPlotterPlan.md](PenPlotterPlan.md) for the measurements.
+  See [Project_status.md](Project_status.md) for the measurements.
 - **Test** tab (experimental): tries DENSO free-curve motion (`Move S`) on the RC7 and
   compares it with the Plotter's chain of linear moves (`@P` pass motion) on a small
   S-curve from the current position (orientation kept). Steps: **Use current position

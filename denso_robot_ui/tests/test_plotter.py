@@ -5,6 +5,7 @@ import io
 import json
 import math
 from pathlib import Path
+import sys
 import tempfile
 import time
 import unittest
@@ -475,13 +476,20 @@ class PlotterTabTests(unittest.TestCase):
         self.assertTrue(self.window.robot_view.plotter_items["track_bad"].visible())
         self.assertFalse(plotter.can_simulate())
 
-    def test_zero_from_pen_and_settings(self):
-        plotter, view = self.plotter, self.window.robot_view
-        names = [f"joint{i}" for i in range(1, 7)]
-        joints = [s.value() for s in self.window.joint_spins]
-        plotter.set_zero_from_pen()
-        expected = view.model.tcp_pose(dict(zip(names, joints)), view.tool_offset)[2, 3] * 1000
-        self.assertAlmostEqual(plotter.place_spins["z"].value(), round(expected, 1), places=6)
+    def test_calibrate_sets_the_pen_length_and_settings(self):
+        plotter, view, window = self.plotter, self.window.robot_view, self.window
+        pen_down = [1.66, 64.83, 109.09, 13.55, -84.01, -1.43]  # Tool X points straight down.
+        for spin, value in zip(window.tool_offset, (50.0, 0.0, 10.0)):  # Pen along tool X.
+            spin.setValue(value)
+        window._copy_joint_targets(pen_down)
+        paper = plotter.pen_target_z() - 12.0  # The pen touches 12 mm lower than the model says.
+        plotter.place_spins["z"].setValue(paper)
+        plotter.calibrate_pen()
+        self.assertEqual(plotter.pen_axis.currentData(), 0)
+        self.assertAlmostEqual(window.tool_offset[0].value(), 62.0, delta=0.2)
+        self.assertAlmostEqual(plotter.pen_target_z(), plotter.place_spins["z"].value(), delta=0.06)
+        self.assertAlmostEqual(plotter.pen_row.spin.value(), plotter.pen_target_z(), places=1)
+        self.assertAlmostEqual(plotter.place_spins["z"].value(), round(paper, 1), places=6)  # Unchanged.
         plotter.load_file(str(self.svg))
         plotter.travel_lift.setValue(7)
         saved = plotter.settings()
@@ -489,15 +497,18 @@ class PlotterTabTests(unittest.TestCase):
         self.assertEqual(saved["PLOTTER_TRAVEL_LIFT_MM"], 7)
         self.assertEqual(saved["PLOTTER_PLACEMENT"]["x"], 300)
 
-    def test_zero_from_pen_selects_the_axis_pointing_into_the_paper(self):
+    def test_calibrate_selects_the_axis_pointing_into_the_paper(self):
         plotter, view = self.plotter, self.window.robot_view
         names = [f"joint{i}" for i in range(1, 7)]
-        view.set_tool([50.0, 0.0, 10.0], view.cartesian_at_tool)  # Pen along tool X.
+        for spin, value in zip(self.window.tool_offset, (50.0, 0.0, 10.0)):  # Pen along tool X.
+            spin.setValue(value)
         pen_down = [1.66, 64.83, 109.09, 13.55, -84.01, -1.43]  # Tool X points straight down.
         self.window._copy_joint_targets(pen_down)
+        plotter.place_spins["z"].setValue(plotter.pen_target_z())  # The pen touches where the model says.
         plotter.pen_axis.setCurrentIndex(plotter.pen_axis.findData(1))  # Wrong: Tool Y.
-        plotter.set_zero_from_pen()
+        plotter.calibrate_pen()
         self.assertEqual(plotter.pen_axis.currentData(), 0)
+        self.assertAlmostEqual(self.window.tool_offset[0].value(), 50.0, delta=0.1)
         plotter.load_file(str(self.svg))
         placement = plotter.placement()
         plotter.set_placement(Placement(**{**placement.as_dict(), "x": 365.0, "y": -8.0}))
@@ -637,6 +648,20 @@ class PlotterTabTests(unittest.TestCase):
         self.assertLess(np.abs(drawn[:, 2] - plotter.place_spins["z"].value()).min(), 0.5)
         view.set_view_mode("3d")
 
+    def test_progress_after_the_toolpath_was_dropped_is_ignored(self):
+        plotter = self.plotter
+        plotter.load_file(str(self.svg))
+        plotter.generate_track()
+        worker = plotter.worker
+        self.assertIsNotNone(worker)
+        plotter.invalidate_track("Settings changed")  # E.g. the placement edited while solving.
+        errors = []
+        with patch.object(sys, "excepthook", lambda *args: errors.append(args)):
+            worker.progress.emit(50)  # Queued updates still arrive from the old solve.
+            self.app.processEvents()
+        self.assertEqual(errors, [])
+        self.wait_for(lambda: plotter.worker is None)
+
     def test_go_to_start_in_simulate_mode_sets_the_target(self):
         window, plotter = self.window, self.plotter
         window.simulate_mode.setChecked(True)
@@ -651,9 +676,10 @@ class PlotterTabTests(unittest.TestCase):
         previous = [s.value() for s in window.joint_spins]
         plotter.start_button.click()
         start = plotter.robot_moves(plotter.solution)[0].joints
-        np.testing.assert_allclose([s.value() for s in window.joint_spins], start, atol=0.01)
-        # The target robot travels there (up, across, down), as the arm would; no jump.
-        self.assertIsNotNone(window._preview_move)
+        np.testing.assert_allclose(window._simulated_target, start, atol=0.01)  # The target is set...
+        # ...and the target robot travels there (up, across, down), as the arm would; no jump:
+        self.assertIsNotNone(window._preview_move)  # the first frame is the previous pose.
+        np.testing.assert_allclose([s.value() for s in window.joint_spins], previous, atol=0.01)
         names = [f"joint{i}" for i in range(1, 7)]
         np.testing.assert_allclose(window._preview_move["planned"][0][0][0], previous, atol=0.01)
         self.wait_for(lambda: window._preview_move is None, timeout=30)
@@ -911,7 +937,7 @@ class PlotterTabTests(unittest.TestCase):
         layout_box, speeds, advanced = plotter.setup_boxes
         self.assertEqual((layout_box.title(), advanced.title()), ("Layout", "Advanced settings"))
         for widget in (plotter.place_spins["x"], plotter.scale, plotter.tolerance, plotter.pen_axis,
-                       plotter.zero_button, plotter.z_row):
+                       plotter.calibrate_button, plotter.z_row, plotter.pen_row):
             self.assertTrue(layout_box.isAncestorOf(widget))
         toolpath = plotter.generate_button.parentWidget()
         self.assertEqual(toolpath.title(), "Toolpath")

@@ -31,6 +31,8 @@ class RecordingTests(unittest.TestCase):
             self.assertAlmostEqual(result["deviation_mm"]["max"], 0.2, places=3)
             self.assertAlmostEqual(result["drawing_speed_mm_s"]["median"], 50.0, places=1)
             self.assertAlmostEqual(result["measured_s"], 2.0, places=3)
+            self.assertEqual(result["measured_to"], "last motion")  # The lift was not recorded.
+            self.assertIsNone(result["return_s"])
             self.assertAlmostEqual(result["sample_interval_s"]["median"], 0.05, places=3)
             self.assertTrue((folder / "analysis.csv").exists())
             # The report finds the newest recording.
@@ -39,6 +41,32 @@ class RecordingTests(unittest.TestCase):
                 self.assertEqual(plot_report.main([str(folder)]), 0)
             self.assertEqual(json.loads(output.getvalue().split("\n", 1)[1])["samples"], 41)
             self.assertEqual(plot_report.newest(root), folder)
+
+    def test_return_to_start_is_timed_apart_from_the_plot(self):
+        """The estimate covers the plan's first point to its last (the lift); the way to the
+        start before it and a return after it are reported apart (to_start_s, return_s)."""
+        with tempfile.TemporaryDirectory() as root:
+            # Plan: start 5 mm above the line, the line, the lift (as a plot's plan).
+            plan = np.array([[0.0, 0.0, 5.0]] + [[x, 0.0, 0.0] for x in np.linspace(0, 100, 101)]
+                            + [[100.0, 0.0, 5.0]])
+            down = [False] + [True] * 101 + [False]
+            times = np.r_[0.0, 0.1 + np.linspace(0, 2, 101), 2.5]
+            # Way to the start 0–0.25 s, still there to 0.35 s; pen down and line 0.4–2.4 s, lift to
+            # 2.65 s, still to 2.9 s, return to X 0 at Z 5 by 3.9 s (samples every 0.05 s).
+            path = [np.array([0.0, 0.0, 30.0 - 5.0 * k]) for k in range(6)] + [np.array([0.0, 0.0, 5.0])] * 2
+            path += [np.array([k * 2.5, 0.0, 0.0]) for k in range(41)]
+            path += [np.array([100.0, 0.0, 5.0 * k / 5]) for k in range(1, 6)]
+            path += [np.array([100.0, 0.0, 5.0])] * 5
+            path += [np.array([100.0 - 5.0 * k, 0.0, 5.0]) for k in range(1, 21)]
+            samples = [(10.0 + k * 0.05, (float(k),) * 6, (0.0,) * 6) for k in range(len(path))]
+            folder = recording_folder(root, "return.svg")
+            save_recording(folder, samples, 10.0, lambda joints: path[int(joints[0])], plan, down, times,
+                           {"estimate_s": 2.5, "draw_speed_mm_s": 50.0})
+            result = analyse(folder)
+            self.assertEqual(result["measured_to"], "plan end")
+            self.assertAlmostEqual(result["to_start_s"], 0.35, places=3)  # Until the last sample at the start.
+            self.assertAlmostEqual(result["measured_s"], 2.65 - 0.35, places=3)
+            self.assertAlmostEqual(result["return_s"], 3.9 - 2.65, places=3)
 
 
 class ProbeTests(unittest.TestCase):

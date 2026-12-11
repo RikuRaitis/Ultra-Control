@@ -605,7 +605,9 @@ class VP6242Model:
             base_residual = batch[0]
             position_error = float(np.linalg.norm(base_residual[:3]))
             orientation_error = float(np.linalg.norm(base_residual[3:]) / orientation_weight) if orientation_axis is not None else 0.0
-            if position_error < 0.001 and (orientation_axis is None or orientation_error < math.sin(math.radians(1.0))):
+            # Iterate to 0.05 mm (stopping at 1 mm made a 1 mm jog step move 0 or 2 mm); still
+            # "converged" from 1 mm below.
+            if position_error < 0.00005 and (orientation_axis is None or orientation_error < math.sin(math.radians(1.0))):
                 converged = True
                 break
 

@@ -112,6 +112,35 @@ class TimelineTests(unittest.TestCase):
         middle = timeline.position(timeline.total_s / 2)
         self.assertTrue(0 < middle < len(track.points) - 1)
 
+    def test_free_curves_are_defined_before_the_first_move(self):
+        """The first SPLINE_SLOTS curves are defined before the first move, with the arm still;
+        a later one only once the curve SPLINE_SLOTS before it has ended, and the arm waits."""
+        from types import SimpleNamespace
+        track = SimpleNamespace(points=np.column_stack([np.arange(401.0), np.zeros(401), np.zeros(401)]))
+
+        def move(path, end, points=0):
+            return SimpleNamespace(path=path, point_index=end, points=[[0.0] * 6] * points, drawing=True,
+                                   blend=False, ahead=False)
+        # A long first curve (300 mm, 3 points), then 1 mm lines and curves of 50, 50 and 150 points.
+        moves = [move("joint", 0), move("spline", 300, 3), move("linear", 301), move("spline", 302, 50),
+                 move("linear", 303), move("spline", 304, 50), move("linear", 305), move("spline", 306, 150)]
+        original, slots = timing.SPLINE_POINT_DEFINE_S, timing.SPLINE_SLOTS
+        try:
+            timing.SPLINE_POINT_DEFINE_S = 0.0
+            free = plot_timeline(track, moves, 10, 10, 100).total_s
+            timing.SPLINE_POINT_DEFINE_S = 0.01
+            upfront = plot_timeline(track, moves, 10, 10, 100)
+            timing.SPLINE_SLOTS = 3
+            three = plot_timeline(track, moves, 10, 10, 100).total_s
+        finally:
+            timing.SPLINE_POINT_DEFINE_S, timing.SPLINE_SLOTS = original, slots
+        self.assertGreaterEqual(timing.SPLINE_SLOTS, 4)
+        # All four curves (253 points) before the first move, nothing later.
+        self.assertAlmostEqual(upfront.total_s - free, 2.53, places=6)
+        self.assertAlmostEqual(upfront.times[1], 2.53, places=6)
+        # With three numbers, curve 4 (1.5 s) is defined only once curve 1 has ended (about
+        # 3.8 s), so the arm, there about 1 s after that, waits for it.
+        self.assertGreater(three - free - 0.53, 0.2)
 
 if __name__ == "__main__":
     unittest.main()

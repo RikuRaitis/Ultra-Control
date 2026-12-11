@@ -255,6 +255,14 @@ class SelfMotionWindowTests(unittest.TestCase):
         self.assertFalse(tab.running)
         self.assertIn("Self-motion stopped: no valid target after 40 draws", window.status_message.text())
 
+    def test_does_not_start_at_the_wrist_singularity(self):
+        window, tab = self.window, self.tab
+        window._copy_joint_targets([0, -35, 130.6, 0, 0, 0])  # J5 = 0: no draw can succeed.
+        tab.start()
+        self.assertFalse(tab.running)
+        self.assertIsNone(window._preview_move)
+        self.assertIn("wrist singularity", window.status_message.text())
+
     def test_leaving_the_tab_stops_it(self):
         window, tab = self.window, self.tab
         window._copy_joint_targets([0, 30, 90, 0, 60, 0])

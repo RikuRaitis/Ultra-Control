@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QF
                                QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 from .. import config
-from .axis_row import AxisRow
+from .axis_row import JOG_STEPS, AxisRow
 from .plot_progress import PlotProgressOverlay
 from ..plotter.drawing import DrawingError, parse_drawing
 from ..robot.command_list import controller_commands
@@ -31,7 +31,8 @@ from ..plotter.track import (place_paths, MAX_BLEND_CORNER_DEG, SIMPLIFY_MM, Pla
 
 LOG = logging.getLogger(__name__)
 PEN_AXES = (("Tool Z", 2), ("Tool X", 0), ("Tool Y", 1))
-PEN_AXIS_MATCH_DEG = 30.0  # Set zero picks the tool axis within this of straight into the paper.
+PEN_AXIS_MATCH_DEG = 30.0  # Calibrate picks the tool axis within this of straight into the paper.
+PAPER_HEIGHT_MM = 0.0      # Default paper height (the pen tip's Z on the paper), given by hand.
 SIM_FRAME_MS = 30
 # A saved toolpath (PLOTTER_TOOLPATH) is reused only while these source files are unchanged:
 # a change to the solver, the robot model or the self-collision check means solving again.
@@ -247,17 +248,18 @@ class PlotterTab(QWidget):
         default = Placement()
         self.place_spins = {}
         for key in ("x", "y", "z", "rx", "ry", "rz"):
-            value = float(saved.get(key, getattr(default, key)))
+            value = float(saved.get(key, PAPER_HEIGHT_MM if key == "z" else getattr(default, key)))
             if key == "z":
-                # Paper height: the pen tip's Z on the paper. In Jog mode the robot follows it.
+                # Paper height: the pen tip's Z on the paper.
                 name = self.tr("Paper height")
                 self.z_row = AxisRow(name, -900, 900, decimals=1, suffix=" mm", scale=10, small_step=0.1,
                                      big_step=5.0, name_width=self.fontMetrics().horizontalAdvance(name) + 8,
                                      linked=True)
                 spin = self.z_row.spin
                 spin.setValue(value); self.z_row.sync_slider(); spin.setAccessibleName("Drawing Z")
-                spin.setToolTip(self.tr("Paper height: the pen tip's Z on the paper. In Jog mode the pen moves "
-                                        "to this height; ↺ sets it to the pen tip's actual height."))
+                spin.setToolTip(self.tr("Paper height: the pen tip's Z on the paper, given by hand. Calibrate "
+                                        "sets the pen length so that the pen tip is here when it touches the paper."))
+                self.z_row.actual.hide(); self.z_row.reset.hide()  # Given by hand, not from the robot.
             elif key in ("x", "y"):
                 spin = self._spin(-900, 900, value, " mm", name=f"Drawing {key.upper()}")
             else:
@@ -272,7 +274,7 @@ class PlotterTab(QWidget):
             self.pen_axis.addItem(label, value)
         self.pen_axis.setCurrentIndex(max(0, self.pen_axis.findData(int(getattr(config, "PLOTTER_PEN_AXIS", 2)))))
         self.pen_axis.setToolTip(self.tr("Tool axis that points into the paper. The pen tip is the TCP set on the "
-                                         "Tool tab. Touch off sets it."))
+                                         "Tool tab. Calibrate sets it."))
         self.tolerance = self._spin(0, 2, float(getattr(config, "PLOTTER_SIMPLIFY_MM", SIMPLIFY_MM)), " mm",
                                     decimals=2, step=0.05, name="Tolerance")
         self.tolerance.setToolTip(self.tr("How far the robot's lines and arcs may deviate from the drawing. Larger "
@@ -281,15 +283,26 @@ class PlotterTab(QWidget):
                         (self.tr("Rotation"), self.place_spins["rz"]), (self.tr("Scale"), self.scale),
                         (self.tr("Tolerance"), self.tolerance), (self.tr("Pen axis"), self.pen_axis)), start_row=1)
 
-        # Paper height, set by touching off (the Calibrate box until 2026-12-10).
+        # Paper height, given by hand (Touch off set it from the pen until 2026-12-11).
+        g.addWidget(self.z_row, 4, 0, 1, 4)
+        # Pen Z: the pen tip's Z target, as the Cartesian Z row on the Angles & target tab (with
+        # the jog steps); used to lower the pen onto the paper before Calibrate.
+        name = self.tr("Pen Z")
+        self.pen_row = AxisRow(name, -650, 900, decimals=1, suffix=" mm", scale=1, small_step=1.0,
+                               big_step=10.0, name_width=self.z_row.name_label.width(), linked=True,
+                               steps=JOG_STEPS)
+        self.pen_row.spin.setAccessibleName("Pen Z target")
+        self.pen_row.spin.setToolTip(self.tr("The pen tip's Z target (the Cartesian Z of the pen tip). "
+                                             "Lower the pen onto the paper with it, then Calibrate."))
+        self.calibrate_button = QPushButton(self.tr("Calibrate"))
+        self.calibrate_button.setToolTip(self.tr(
+            "Lower the pen onto the paper (Pen Z or its jog steps), then press: the tool offset along the pen "
+            "axis (Tool tab) is set so that the pen tip is at the paper height (actual robot when connected, "
+            "otherwise the target), and the pen axis to the tool axis that points into the paper."))
         c = QHBoxLayout()
-        self.zero_button = QPushButton(self.tr("Touch off"))
-        self.zero_button.setToolTip(self.tr(
-            "Lower the pen onto the paper (jog, or move to a target), then press: the paper height is "
-            "set to the pen tip's Z (actual robot when connected, otherwise the target), and the pen axis "
-            "to the tool axis that points into the paper."))
-        c.addWidget(self.z_row, 1); c.addWidget(self.zero_button)
-        g.addLayout(c, 4, 0, 1, 4)
+        c.addWidget(self.pen_row, 1); c.addWidget(self.calibrate_button)
+        g.addLayout(c, 5, 0, 1, 4)
+        self._syncing_pen = False
 
         self.travel_lift = self._spin(0, 100, float(getattr(config, "PLOTTER_TRAVEL_LIFT_MM", 5.0)), " mm",
                                       name="Pen-up height")
@@ -459,12 +472,12 @@ class PlotterTab(QWidget):
             box.toggled.connect(lambda *_: self._update_buttons())
         self.setup_boxes = (file_box, plot_box, self.advanced)  # Locked while plotting.
         layout.addStretch()
-        self.place_spins["z"].valueChanged.connect(self._paper_z_live)
-        self.z_row.reset_requested.connect(
-            lambda: self.z_row.actual_value is not None and self.place_spins["z"].setValue(self.z_row.actual_value))
+        self.pen_row.spin.valueChanged.connect(self._pen_z_changed)
+        self.pen_row.step_requested.connect(lambda step: self.window.jog_step(self.window.xyz_rows[2], step))
+        self.pen_row.reset_requested.connect(self.window.xyz_rows[2].reset_requested.emit)
 
         self.load_button.clicked.connect(lambda: self.load_file())
-        self.zero_button.clicked.connect(self.set_zero_from_pen)
+        self.calibrate_button.clicked.connect(self.calibrate_pen)
         for spin in (*self.place_spins.values(), self.scale):
             spin.valueChanged.connect(self._placement_changed)
         for widget in (self.start_lift, self.travel_lift, self.tolerance):
@@ -515,11 +528,6 @@ class PlotterTab(QWidget):
         # Moves still split at sharp corners (build_track); without corner stops they all blend.
         corner = self.sharp_corner.value() if self.corner_stops.isChecked() else 180.0
         return robot_moves(self.track, solution, continuous=self.continuous.isChecked(), max_corner_deg=corner)
-
-    def _paper_z_live(self, value):
-        """Live mode: the pen tip follows the paper height."""
-        if self.window.live_mode.isChecked():
-            self.window.live_tool_z(value)
 
     # ----- Drawing and placement -----
     def placement(self):
@@ -613,25 +621,60 @@ class PlotterTab(QWidget):
         names = (f"joint{i}" for i in range(1, 7))
         return self.view.model.tcp_pose(dict(zip(names, joints)), self.view.tool_offset)
 
-    def set_zero_from_pen(self):
+    def pen_target_z(self):
+        """The pen tip's Z target (mm): the target joints with the tool offset."""
+        return float(self.view.model.tcp_pose(self.view.target, self.view.tool_offset)[2, 3] * 1000.0)
+
+    def sync_pen_row(self):
+        """Show the pen tip's Z target in the Pen Z row (after any target change)."""
+        self._syncing_pen = True
+        try:
+            self.pen_row.spin.setValue(self.pen_target_z())
+        finally:
+            self._syncing_pen = False
+
+    def _pen_z_changed(self, value):
+        """Pen Z edited: move the Cartesian Z target by the difference (whichever the Cartesian
+        point is). The IK may turn the wrist a little (free orientation), so up to three passes."""
+        if self._syncing_pen:
+            return
+        cartesian_z = self.window.xyz[2]
+        for _ in range(3):
+            error = value - self.pen_target_z()
+            if abs(error) < 0.05:
+                break
+            before = cartesian_z.value()
+            cartesian_z.setValue(before + error)
+            if cartesian_z.value() == before:
+                break  # At the row's limit or below its 0.1 mm step.
+        self.sync_pen_row()
+
+    def calibrate_pen(self):
+        """The pen touches the paper: set the tool offset along the pen axis so that the pen tip
+        is at the paper height, and the pen axis to the tool axis that points into the paper."""
         source = "live robot" if self.window.snapshot else "target"
         pose = self._tool_pose()
-        z = float(pose[2, 3] * 1000.0)
-        self.place_spins["z"].setValue(z)
-        text = f"Plotter Z zero set to {z:.1f} mm from the {source} tool head"
+        placement = self.placement()
+        normal = placement.normal()
         # The pen is on the paper now, so the tool axis pointing into the paper is the pen
         # axis. A wrong pen axis turns the tool during the track and drives it into the paper.
-        into_paper = pose[:3, :3].T @ -self.placement().normal()
+        into_paper = pose[:3, :3].T @ -normal
         axis = int(np.argmax(into_paper))
-        if into_paper[axis] >= math.cos(math.radians(PEN_AXIS_MATCH_DEG)):
-            index = self.pen_axis.findData(axis)
-            if index != self.pen_axis.currentIndex():
-                self.pen_axis.setCurrentIndex(index)
-                text += f"; pen axis set to {self.pen_axis.currentText()}"
-        else:
-            text += "; no tool axis points into the paper, check the pen axis"
-            self.window.message(text, logging.WARNING)
+        if into_paper[axis] < math.cos(math.radians(PEN_AXIS_MATCH_DEG)):
+            self.window.message("Calibrate: no tool axis points into the paper; check the pen and the pen axis",
+                                logging.WARNING)
             return
+        paper = np.array([placement.x, placement.y, placement.z]) / 1000.0
+        above = float(normal @ (pose[:3, 3] - paper))  # Pen tip above the paper (m).
+        spin = self.window.tool_offset[axis]
+        old = spin.value()
+        spin.setValue(old + above / into_paper[axis] * 1000.0)  # Along the pen axis, into the paper.
+        text = (f"Pen calibrated from the {source} pen tip: tool {'XYZ'[axis]} {old:.1f} → {spin.value():.1f} mm "
+                f"(pen tip was {above * 1000:+.1f} mm from the paper height {placement.z:.1f} mm)")
+        index = self.pen_axis.findData(axis)
+        if index != self.pen_axis.currentIndex():
+            self.pen_axis.setCurrentIndex(index)
+            text += f"; pen axis set to {self.pen_axis.currentText()}"
         self.window.message(text)
 
     # ----- 3D view mouse (Shift held) -----
@@ -784,7 +827,8 @@ class PlotterTab(QWidget):
         self.worker.checking.connect(lambda: setattr(self, "_work", "Checking self-collision on"))
         self.worker.trying.connect(lambda angle: self.track_status.show_progress(
             f"Choosing the pen angle: trying {angle:.0f}° about the pen's axis…"))
-        self.worker.progress.connect(lambda percent: self.track_status.show_progress(
+        # Progress can still arrive after the toolpath was dropped (settings changed while solving).
+        self.worker.progress.connect(lambda percent: self.track is not None and self.track_status.show_progress(
             f"{self._work} {len(self.track.points)} waypoints… {percent}%"))
         self.worker.solved.connect(self._track_solved)
         self.worker.failed.connect(lambda text: self.window.message(f"Track generation failed: {text}"))
@@ -1188,6 +1232,7 @@ class PlotterTab(QWidget):
         planned = self.robot_moves(self.solution)
         start, rest = planned[0], planned[1:]
         lead = [start] if from_joints is None else self._start_legs(from_joints, start)
+        self._plan_lead = len(lead)  # Run move lead + k - 1 is the plot's move k (plot_durations).
         if start_only:
             moves = lead
             for move in moves:
@@ -1212,6 +1257,18 @@ class PlotterTab(QWidget):
             shares = [None if move.path == "joint" else round((draw if move.drawing else travel) / speed * 100, 3)
                       for move in moves]
         return moves, shares, speed
+
+    def plot_durations(self, moves):
+        """Planned duration (s) of each move of a run_plan() just made, from the plot's
+        timeline; None for the way to the start and back, and without a timeline."""
+        durations = [None] * len(moves)
+        if self.timeline is None or not self.timeline.durations:
+            return durations
+        lead = getattr(self, "_plan_lead", 1)
+        for number, duration in enumerate(self.timeline.durations[1:], 1):
+            if lead + number - 1 < len(moves):
+                durations[lead + number - 1] = duration
+        return durations
 
     def show_commands(self):
         """Command list: every controller request the plot will send, in order, as a table."""
@@ -1280,7 +1337,8 @@ class PlotterTab(QWidget):
                                 [m.path for m in moves], self.track_status, self._robot_move_sent,
                                 blends=[m.blend for m in moves], aheads=[m.ahead for m in moves], vias=[m.points if m.path == "spline" else m.via for m in moves],
                                 prechecked=self.solution.collision_checked, trust_motion_complete=True,
-                                speed=speed, acceleration=self.speed_percents()[2], shares=shares):
+                                speed=speed, acceleration=self.speed_percents()[2], shares=shares,
+                                durations=None if start_only else self.plot_durations(moves)):
             return  # Rejected (the window says why): no progress, no recording.
         self._plot_started = time.monotonic()
         self._start_progress(None if start_only else moves)

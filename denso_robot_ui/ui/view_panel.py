@@ -1,7 +1,7 @@
 """The View panel over the 3D view: every view item in collapsible groups, with its colour
 or icon. Left click shows or hides an item (a robot body: 0 % or its previous opacity); right
 click opens its style menu (opacity, colour, line width, marker type and size, as far as
-they apply). The eye in front of a group hides the whole group and brings back what was shown. The panel can be dragged
+they apply). The eye after a group's title hides the whole group and brings back what was shown. The panel can be dragged
 and snaps to the nearest corner. The styles are plain dicts, saved by the window
 (VIEW_ITEMS, VIEW_PANEL in settings.json); the view applies them (RobotView.apply_style).
 """
@@ -109,8 +109,8 @@ GROUPS = (
         _marker("pen_down", "Pen down", "#4dff66", 9.0, "Where the pen lands on the paper."),
         _marker("pen_up", "Pen up", "#ff7340", 9.0, "Where the pen leaves the paper."),
         _marker("stops", "Full stop", "#ffffff", 6.0, "Where the arm stops completely.", opacity=0.9),
-        _marker("joins", "Move change without stopping", "#a6a6b3", 5.0,
-                "Where one move flows into the next without stopping."),
+        _marker("joins", "Blend point", "#a6a6b3", 5.0,
+                "Where one move flows into the next without stopping (blending)."),
         _marker("unreachable", "Unreachable", "#ff4040", 7.0, "Toolpath waypoints the robot cannot reach."),
         _marker("pen_turns", "Pen angle changes", "#ffe14d", 7.0,
                 "Waypoints where the pen turns about its own axis (Let the pen angle change).", marker="diamond"),
@@ -540,7 +540,7 @@ class ViewPanel(QFrame):
             button.setText(title_text)
             button.setAccessibleName(f"{title_text} group")
             button.clicked.connect(lambda _=False, g=group: self.set_group_collapsed(g, g not in self.collapsed_groups()))
-            head_layout.addWidget(eye); head_layout.addWidget(button); head_layout.addStretch(1)
+            head_layout.addWidget(button); head_layout.addWidget(eye); head_layout.addStretch(1)
             body_layout.addWidget(head)
             self.group_eyes[group] = eye
             group_body = QWidget()

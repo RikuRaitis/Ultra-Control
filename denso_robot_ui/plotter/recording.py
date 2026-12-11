@@ -1,4 +1,4 @@
-"""Plot recordings for robot tests (RobotTest.md): the controller's feedback during a plot,
+"""Plot recordings for robot tests (Project_status.md, Robot tests): the controller's feedback during a plot,
 saved with the planned track, and a summary of how the pen followed it.
 
 A recording is a folder with
@@ -20,6 +20,7 @@ JOINTS = [f"j{i}" for i in range(1, 7)]
 POSE = ["x", "y", "z", "rx", "ry", "rz"]
 TIP = ["tip_x", "tip_y", "tip_z"]
 ON_PATH_MM = 1.0  # A sample this close to a pen-down stretch of the plan counts as drawing.
+PLAN_END_MM = 0.5  # The plot has ended when the pen tip is this close to the plan's last point.
 
 
 def recording_folder(root, name):
@@ -89,12 +90,31 @@ def analyse(folder, write_csv=True):
     gaps = np.diff(t)
     speed = np.r_[np.nan, steps / np.maximum(gaps, 1e-6)]
     moving = steps > 0.05  # Per step between neighbouring samples.
+    # The estimate runs from the plan's first point (above the first line) to its last point
+    # (the lift after the last line). The way to the start before it and a return to the start
+    # after it are not in the plan, so they are timed on their own (to_start_s, return_s).
+    measured, to_start, returned, measured_to = 0.0, None, None, "last motion"
+    if moving.any():
+        first, last = t[:-1][moving].min(), t[1:][moving].max()
+        before = np.nonzero(drawing)[0][0] if drawing.any() else len(t)
+        at_start = np.nonzero(np.linalg.norm(tip[:before] - points[0], axis=1) <= PLAN_END_MM)[0]
+        if len(at_start) and t[at_start[-1]] > first:
+            to_start, first = t[at_start[-1]] - first, t[at_start[-1]]
+        measured = last - first
+        after = np.nonzero(drawing)[0][-1] if drawing.any() else 0
+        reached = np.nonzero(np.linalg.norm(tip[after:] - points[-1], axis=1) <= PLAN_END_MM)[0]
+        if len(reached) and t[after + reached[0]] < last:
+            end = t[after + reached[0]]
+            measured, returned, measured_to = end - first, last - end, "plan end"
     result = {
         "samples": int(len(t)),
         "sample_interval_s": {"median": _round(np.median(gaps)) if len(gaps) else None,
                               "max": _round(gaps.max()) if len(gaps) else None},
         "estimate_s": info.get("estimate_s"),
-        "measured_s": _round(t[1:][moving].max() - t[:-1][moving].min()) if moving.any() else 0.0,
+        "measured_s": _round(measured),  # Comparable with estimate_s: the plan's start to its end.
+        "to_start_s": _round(to_start),  # Motion before the plan's start (the way to it), not in the estimate.
+        "measured_to": measured_to,  # "plan end", or "last motion" when the plan's end was not reached.
+        "return_s": _round(returned),  # Motion after the plan's end (return to start), not in the estimate.
         "drawing_samples": int(drawing.sum()),
         "deviation_mm": _stats(deviation[drawing]),
         "drawing_speed_mm_s": _stats(speed[drawing & np.isfinite(speed)]),
