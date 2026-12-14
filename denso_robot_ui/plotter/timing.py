@@ -21,9 +21,11 @@ import math
 import numpy as np
 
 SPEED_MM_S_PER_PERCENT = 8.0     # Tool speed per percent of external speed.
-ACCEL_MM_S2_PER_PERCENT = 50.0   # Tool acceleration per percent of the acceleration setting.
-STOP_PAUSE_S = 0.14              # Controller settle, MotionComp poll and next send after a stop.
-BLEND_SPEED_FACTOR = 0.5         # Speed kept through a blended join (measured on free curves).
+# Fitted to 12 robot runs on 2026-12-14 (logo, T15, T20, T22, T23 at 10-30%; Project_status 10.1):
+ACCEL_MM_S2_PER_PERCENT = 55.0   # Tool acceleration per percent of the acceleration setting.
+STOP_PAUSE_S = 0.0               # Extra time after a full stop (feedback read during waits and
+                                 # moves sent ahead leave none measurable).
+BLEND_SPEED_FACTOR = 0.7         # Speed kept through a blended join.
 SPLINE_POINT_DEFINE_S = 0.0105   # RobSlave SetSplinePoint per point (measured 7.5–10.6 ms).
 SPLINE_SLOTS = 20                # Free curves 1-20; the first 20 are defined before the first move,
                                  # each later one once the curve 20 before it has ended (run_engine).

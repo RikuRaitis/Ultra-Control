@@ -38,7 +38,10 @@ def _linear_frames(model, a, b, turn_step_deg=LINEAR_TURN_STEP_DEG):
 
 
 def plan(model, start, legs, joint_speed_deg_s, linear_speed_mm_s, turn_step_deg=LINEAR_TURN_STEP_DEG):
-    """[(frames K×6, duration s)] for `legs` [(joints, "joint" | "linear")] from `start`."""
+    """[(frames K×6, duration s)] for `legs` [(joints, "joint" | "linear")] from `start`.
+    `joint_speed_deg_s`: one speed for every joint, or six (J1-J6); a joint move takes as long
+    as its slowest joint needs."""
+    joint_speed = np.maximum(np.asarray(joint_speed_deg_s, float), 1e-6)
     planned, current = [], np.asarray(start[:6], float)
     for joints, path in legs:
         target = np.asarray(joints[:6], float)
@@ -47,7 +50,7 @@ def plan(model, start, legs, joint_speed_deg_s, linear_speed_mm_s, turn_step_deg
             duration = length / max(linear_speed_mm_s, 1e-6)
         else:
             frames = np.array([current, target])
-            duration = float(np.abs(target - current).max()) / max(joint_speed_deg_s, 1e-6)
+            duration = float((np.abs(target - current) / joint_speed).max())
         planned.append((frames, max(MIN_DURATION_S, duration)))
         current = target
     return planned

@@ -33,9 +33,9 @@ DEFINE_POLL_MS = 50
 # end, so the points go in while the arm moves. Too short loses that join's blend. 0.4 s held
 # almost nothing: most logo moves take 0.1-0.4 s at 10% (robot, 2026-12-11 13:16).
 QUEUE_HOLD_MARGIN_S = 0.15
-# Simulate preview of Move: joint speed at 100% (an estimate for the animation, not the
-# controller's documented joint speed).
-PREVIEW_JOINT_SPEED_DEG_S = 180.0
+# Simulate preview of Move: joint speeds J1-J6 at 100%. J6 measured on the robot (30 deg/s at
+# 10% on the way to the start, 2026-12-14); J1-J5 an estimate that matches short joint moves.
+PREVIEW_JOINT_SPEED_DEG_S = np.array([180.0, 180.0, 180.0, 180.0, 180.0, 300.0])
 
 
 class RunEngineMixin:

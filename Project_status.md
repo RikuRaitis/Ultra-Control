@@ -66,7 +66,7 @@ Safety stays as it is today: every path is checked before it is sent, Stop works
 - **Controller facts:** `@CURRENT_TOOL` and `@CURRENT_WORK` 0 (poses are flange poses in the base frame); about 40 PAC tasks. Name lists and help aren't available over b-CAP (`0x80004001`).
 - **One b-CAP client at a time:** a second connection, even read-only, times out at Service_Start, and the pendant then shows 601F (level 1). So feedback must stay on the moving connection, and the app must be closed while Claude's scripts run.
 - **Not available:** b-CAP slave mode (error 30718, option not enabled; ask DENSO before trying again); Move C / S through `Robot_Move` (`0x80070057`); a speed option inside a move (`0x80070057`); fractional numeric pass such as `@0.5` (`0x80070057`).
-- **Speed and acceleration:** the app always sends `ExtSpeed [speed, accel, accel]` (one value alone gives speed² / 100 acceleration). Speed: 8 mm/s per % (confirmed). Acceleration per %: being fitted (10.1 #4).
+- **Speed and acceleration:** the app always sends `ExtSpeed [speed, accel, accel]` (one value alone gives speed² / 100 acceleration). Speed: 8 mm/s per % (confirmed). Acceleration about 55 mm/s² per % (fitted, 10.1 #4).
 - **Feedback:** reads take about 1.4 ms; at the 50 Hz setting the app gets about 32 Hz. Feedback is also read while RobSlave waits, so gaps are now short (longest about 0.16 s). `MotionComp` reports complete about 70 ms before the final pose arrives.
 - **Connecting starts RobSlave;** motors are unchanged. Execute connects, starts RobSlave and turns the motors on; Simulate turns the motors off and stops RobSlave.
 
@@ -85,7 +85,7 @@ Safety stays as it is today: every path is checked before it is sent, Stop works
   - *Stop at sharp corners*: turns above Sharp corner stop exactly (sharp, no visible ink dot).
   - *Corner rounding* (Advanced, needs Blend moves): DENSO numeric pass `@n`; *Corner distance* in mm (0.354 mm per n, `@1`–`@100`, the `@n` shown beside it); *Apply at* Sharp corners or Every join. Confirmed on paper: `@3` ≈ 1.0 mm, `@10` ≈ 3.5 mm from a 90° corner, so `@1`–`@3` are sharper than plain blending without stopping. `@1` (0.35 mm) is the smallest. Works on Robot_Move J poses and RobSlave Move L/C/S.
   - Settings: `PLOTTER_CORNER_ROUNDING`, `PLOTTER_CORNER_PASS_N` (saved as n), `PLOTTER_CORNER_PASS_ALL`.
-- **Plot time estimate** (`plotter/timing.py`): trapezoidal speed per move, a pause after each full stop, reduced speed through blended joins, and waits for free curves not yet defined. Constants and their fit: 10.1 #4.
+- **Plot time estimate** (`plotter/timing.py`): trapezoidal speed per move, reduced speed through blended joins, and waits for free curves not yet defined. Constants fitted to robot runs (10.1 #4).
 - **Pauses:** with up to 20 free curves a plot has no definition pauses. With more, a pause is still possible where many short curves come in quick succession and a long one follows (not yet seen on the robot; T24, 11.2 #2).
 
 **Speed at move joins (what the controller does)**
@@ -253,7 +253,7 @@ Marked so far: Motion, Connection and status, Angles & target, View settings and
 | 1 | **MotionComp race (unverified):** MotionComp might briefly report complete between a move that ended and a queued one that hasn't started. Comment in `motion_status`. | ⏳ Robot (11.2 #5) |
 | 2 | **`plot_report` maximum speed:** absurd values when two samples have almost the same time stamp. Skip pairs closer than a few ms. | ⏳ Offline fix |
 | 3 | **Wrist flip on the way to the start:** a joint move to the start pose can flip the wrist and swing the tool low. The way to the start now checks the tool model's lowest point and raises the crossing (up to 250 mm). Still open: prefer a start pose with the current wrist configuration, and confirm the tool model against the real holder (11.2 #6). | ⏳ Robot check |
-| 4 | **Timing model fit (2026-12-14 runs).** Proposed, waiting for the user's yes: `ACCEL_MM_S2_PER_PERCENT` 50 → 55, `STOP_PAUSE_S` 0.14 → 0.0, `BLEND_SPEED_FACTOR` 0.5 → 0.7 (estimate error mean +9% → +1%, RMS 11.5% → 5.3%; worst: T23 at 30%/50%, −14%); `SPEED_MM_S_PER_PERCENT` stays 8.0. Simulate joint speed: J6 300 °/s at 100% (measured 30 °/s at 10%), J1–J5 stay 180 °/s; needs per-joint speeds in `motion_preview.plan`. Fit data below. | ⏳ User's yes |
+| 4 | **Timing model fit (2026-12-14 runs), applied:** `ACCEL_MM_S2_PER_PERCENT` 55, `STOP_PAUSE_S` 0.0, `BLEND_SPEED_FACTOR` 0.7, `SPEED_MM_S_PER_PERCENT` 8.0 (estimate error on the fit runs: mean +1%, RMS 5.3%; worst T23 at 30%/50%, −14%). Simulate joint speeds `PREVIEW_JOINT_SPEED_DEG_S` J1–J5 180, J6 300 °/s at 100% (per joint in `motion_preview.plan`). Still open: one blend factor for every join kind (L → S may need less, 11.2 #3); check on drawings outside the fit (11.2 #1). | ⏳ Robot check |
 | 5 | `test_points` `connect_with_motors` timed out twice in full runs (two different tests; both passed on rerun). Its wait is now 30 s. | Watch |
 | 6 | App exit: a rare freeze on close was fixed (2026-12-10); not proven with a native stack. | Watch |
 

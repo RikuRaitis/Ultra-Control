@@ -952,7 +952,7 @@ class PlotterTabTests(unittest.TestCase):
         plotter.continuous.setChecked(True)
         plotter.draw_speed.setValue(320)  # 40% of the controller's speed.
         plotter.travel_speed.setValue(640)  # 80%.
-        plotter.plot_acceleration.setValue(3000)  # 60%.
+        plotter.plot_acceleration.setValue(3300)  # 60% at 55 mm/s² per %.
         speeds, accelerations = [], []
         for name in ("move_joints", "queue_move"):
             original = getattr(client, name)
@@ -977,7 +977,7 @@ class PlotterTabTests(unittest.TestCase):
         self.wait_for(lambda: client.acceleration == 20.0, timeout=5)  # Restored after the run.
         saved = plotter.settings()
         self.assertEqual((saved["PLOTTER_DRAW_SPEED_MM_S"], saved["PLOTTER_TRAVEL_SPEED_MM_S"],
-                          saved["PLOTTER_ACCELERATION_MM_S2"]), (320.0, 640.0, 3000.0))
+                          saved["PLOTTER_ACCELERATION_MM_S2"]), (320.0, 640.0, 3300.0))
         self.assertNotIn("PLOTTER_SIM_SPEED_MM_S", saved)
 
     def test_command_list_shows_every_request(self):
@@ -1010,21 +1010,21 @@ class PlotterTabTests(unittest.TestCase):
             try:
                 tab = window.plotter
                 self.assertEqual((tab.draw_speed.value(), tab.travel_speed.value(), tab.plot_acceleration.value()),
-                                 (80.0, 400.0, 1000.0))
+                                 (80.0, 400.0, 1100.0))  # 20% at 55 mm/s² per %.
                 self.assertEqual(tab.speed_percents(), (10.0, 50.0, 20.0))
             finally:
                 window.close()
 
     def test_speed_units_and_same_speed(self):
         tab = self.plotter
-        tab.draw_speed.setValue(160); tab.travel_speed.setValue(400); tab.plot_acceleration.setValue(1000)
+        tab.draw_speed.setValue(160); tab.travel_speed.setValue(400); tab.plot_acceleration.setValue(1100)
         tab.speed_units.setCurrentIndex(tab.speed_units.findData("%"))
         self.assertEqual((tab.draw_speed.value(), tab.travel_speed.value(), tab.plot_acceleration.value()),
                          (20.0, 50.0, 20.0))
         self.assertEqual(tab.draw_speed.suffix(), " %")
         self.assertEqual(tab.speed_percents(), (20.0, 50.0, 20.0))
         tab.draw_speed.setValue(25)
-        self.assertEqual(tab.speeds_mm_s(), (200.0, 400.0, 1000.0))
+        self.assertEqual(tab.speeds_mm_s(), (200.0, 400.0, 1100.0))
         saved = tab.settings()
         self.assertEqual((saved["PLOTTER_DRAW_SPEED_MM_S"], saved["PLOTTER_SPEED_UNITS"]), (200.0, "%"))
         tab.plot_acceleration.setValue(0)  # Auto stays Auto in either units.

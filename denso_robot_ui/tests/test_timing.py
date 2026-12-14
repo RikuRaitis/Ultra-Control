@@ -1,6 +1,7 @@
 """Plot timeline: speeds, acceleration, stops and free-curve waits, as the simulation plays them."""
 import math
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -35,15 +36,16 @@ class AccelerationTests(unittest.TestCase):
         line = np.array([[0, 0, 0], [100, 0, 0]], float) + [300, 0, 50]
         track = build_track([line], [0, 0, 1], 30, 5)
         moves = robot_moves(track, solved(track))
-        timeline = plot_timeline(track, moves, 10, 10, 20)  # 80 mm/s, 1,000 mm/s².
+        timeline = plot_timeline(track, moves, 10, 10, 20)  # 80 mm/s, 20% acceleration.
+        accel = timing.accel_mm_s2(20)
         drawn = np.flatnonzero(track.down)
         index = np.linspace(drawn[0] - 1, drawn[-1], 2001)
         points = np.array([np.interp(index, np.arange(len(track.points)), track.points[:, k]) for k in range(3)]).T
         acceleration = path_acceleration(track, timeline, points, index)
         x = points[:, 0] - 300
-        self.assertAlmostEqual(acceleration[(x > 0.5) & (x < 3.0)].max(), 1000.0, delta=1.0)  # Speeding up.
+        self.assertAlmostEqual(acceleration[(x > 0.5) & (x < 3.0)].max(), accel, delta=1.0)  # Speeding up.
         self.assertLess(acceleration[(x > 10) & (x < 90)].max(), 1e-6)  # Cruising.
-        self.assertAlmostEqual(acceleration[(x > 97) & (x < 99.5)].max(), 1000.0, delta=1.0)  # Slowing down.
+        self.assertAlmostEqual(acceleration[(x > 97) & (x < 99.5)].max(), accel, delta=1.0)  # Slowing down.
 
     def test_circle_at_constant_speed_is_speed_squared_over_radius(self):
         from denso_robot_ui.plotter.track import display_path
@@ -96,13 +98,16 @@ class TimelineTests(unittest.TestCase):
         lift, travel = (m for m in moves if m.label.startswith("pen up"))
         self.assertNotIn(lift.point_index, timeline.stops)
         self.assertNotIn(travel.point_index, timeline.stops)
-        # Stops whose next move was sent ahead cost no app pause.
-        for move in moves:
-            move.ahead = False
-        waiting = plot_timeline(track, moves, 100, 100, 100)
+        # Stops whose next move was sent ahead cost no app pause (a pause of its own here: the
+        # fitted STOP_PAUSE_S is 0).
+        with patch.object(timing, "STOP_PAUSE_S", 0.14):
+            timeline = plot_timeline(track, moves, 100, 100, 100)
+            for move in moves:
+                move.ahead = False
+            waiting = plot_timeline(track, moves, 100, 100, 100)
         ahead = sum(1 for m in robot_moves(track, solved(track)) if m.ahead)
         self.assertEqual(ahead, 6)  # Approach, pen down and the end of the line, twice.
-        self.assertAlmostEqual(waiting.total_s - timeline.total_s, ahead * timing.STOP_PAUSE_S, places=6)
+        self.assertAlmostEqual(waiting.total_s - timeline.total_s, ahead * 0.14, places=6)
 
     def test_position_follows_the_times(self):
         track = build_track([SQUARE], [0, 0, 1], 30, 5)

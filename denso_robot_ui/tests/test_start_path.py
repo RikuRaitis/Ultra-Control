@@ -87,6 +87,20 @@ class StartPathTests(unittest.TestCase):
         self.assertGreater(len(frames), 5)
         np.testing.assert_allclose(motion_preview.pose_at(planned, 1e9), self.start, atol=1e-9)
 
+    def test_simulate_joint_move_takes_its_slowest_joint(self):
+        """Per-joint preview speeds (J6 faster, as measured on the robot): the slowest joint sets the time."""
+        from denso_robot_ui.ui import motion_preview
+        from denso_robot_ui.ui.run_engine import PREVIEW_JOINT_SPEED_DEG_S
+        speeds = PREVIEW_JOINT_SPEED_DEG_S * 0.1  # 10%.
+        turn_j6 = np.array(self.start) + [0, 0, 0, 0, 0, 90.0]
+        planned = motion_preview.plan(self.model, self.start, [(turn_j6, "joint")], speeds, 80.0)
+        self.assertAlmostEqual(motion_preview.total_s(planned), 90.0 / speeds[5])  # 3 s, as on the robot.
+        both = turn_j6 + [90.0, 0, 0, 0, 0, 0]
+        planned = motion_preview.plan(self.model, self.start, [(both, "joint")], speeds, 80.0)
+        self.assertAlmostEqual(motion_preview.total_s(planned), 90.0 / speeds[0])  # J1 is slower.
+        planned = motion_preview.plan(self.model, self.start, [(both, "joint")], 30.0, 80.0)
+        self.assertAlmostEqual(motion_preview.total_s(planned), 3.0)  # One speed for every joint.
+
 
 class ToolBoxStartPathTests(unittest.TestCase):
     """The near-crash of 2026-12-11 13:45 (T17, lift 5 mm): the crossing flipped the wrist and the
