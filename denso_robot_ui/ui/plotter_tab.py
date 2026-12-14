@@ -1531,7 +1531,7 @@ class PlotterTab(QWidget):
             "to the RC7 at {address}. Robot_Move moves the arm directly. Variable_PutValue writes poses into "
             "J2–J4 and a command into T0; the RobSlave program on the controller runs it as Move L, Move C or "
             "Move S. Not known in advance: moves to where the arm already is are skipped, a free curve "
-            "already defined is not defined again, and curve numbers 1–3 continue from the last run.").format(
+            "already defined is not defined again, and curve numbers 1–20 continue from the last run.").format(
                 count=len(rows), moves=len(moves), address=address))
         intro.setWordWrap(True)
         layout.addWidget(intro)

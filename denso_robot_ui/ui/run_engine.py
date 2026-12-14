@@ -7,7 +7,7 @@ import time
 import numpy as np
 from PySide6.QtCore import QTimer, Slot
 from . import motion_preview
-from ..plotter.timing import speed_mm_s
+from ..plotter.timing import SPLINE_SLOTS, speed_mm_s
 
 LOG = logging.getLogger(__name__)
 SEQUENCE_REACHED_DEG = 0.1  # Every joint within this of the point before moving on.
@@ -24,7 +24,7 @@ CONTINUOUS_LOOKAHEAD = 2  # Continuous motion: one move waiting at the RC7, the 
 # A plot defines the first SPLINE_SLOTS curves before its first move, with the arm still:
 # curve points need RobSlave's command slot T0, which a move queued ahead holds until the
 # running move ends, so points defined during the plot made the arm wait before curves.
-SPLINE_SLOTS = 20
+# SPLINE_SLOTS (20) comes from plotter/timing.py, so the estimate and the run agree.
 DEFINE_POLL_MS = 50
 # Each free-curve point is one command through RobSlave's single command slot T0, and a move
 # queued ahead sits in T0 until the running move ends (app.log 2026-12-11 13:04: 46 ms per
@@ -188,10 +188,8 @@ class RunEngineMixin:
 
     def _prepare_splines(self, seq):
         """Ask the worker to define coming free curves while the arm runs, as early as the
-        controller allows: the first three at the start of the run (after its first move
-        went out), then each one as soon as the curve three before it has finished. So a
-        curve is usually ready long before its move, also after short lines (the logo's
-        joins waited 0.5-2 s for curves defined one ahead, app.log 2026-12-11)."""
+        controller allows: the first SPLINE_SLOTS (20) before the first move, then each one as
+        soon as the curve SPLINE_SLOTS before it has finished (its number is free again)."""
         if seq.get("repeat"):
             return  # Point runs have no free curves.
         curves = seq.get("curves")

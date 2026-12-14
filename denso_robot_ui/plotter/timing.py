@@ -7,11 +7,9 @@ controller and the app before the next one, unless the next move was sent ahead)
 slow down at blended joins. A free
 curve that is not yet defined when the arm gets there waits for it.
 
-Calibrated on this RC7 / VP-6242 (2026-12-03): at 10% speed lines and curves cruise at
-about 80 mm/s and a queued free curve dips to about half speed at the join. Acceleration
-and the pause after a stop were fitted to the Suunto logo with arcs at 50% acceleration:
-measured 40.0 s at 10% and 22.0 s at 100%, model 39.9 s and 22.1 s. One drawing only, so
-other drawings and settings are estimates. See Project_status.md.
+Calibrated on this RC7 / VP-6242: cruise 8 mm/s per % of speed (measured); acceleration,
+the pause after a stop and the blend factor fitted to 12 robot runs (2026-12-14: logo, T15,
+T20, T22, T23 at 10-30%), RMS error 5%. See Project_status.md 10.1.
 """
 from __future__ import annotations
 

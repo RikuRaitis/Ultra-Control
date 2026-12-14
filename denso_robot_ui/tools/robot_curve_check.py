@@ -1,6 +1,6 @@
 """Robot test T19 (Project_status.md, Robot tests): how many free curves (Move S) the RC7 keeps.
 
-The app uses curve numbers 1-3 in turn (only those were tried on 2026-12-03). If the controller
+T19 (2026-12-11): the RC7 keeps curves 1-20; the app now uses 1-20 in turn. Originally the app used 1-3 (only those were tried on 2026-12-03). If the controller
 has more, every curve of a drawing can be defined before the plot starts, and no curve point has
 to wait for RobSlave's command slot while the arm moves (the pauses before free curves).
 
