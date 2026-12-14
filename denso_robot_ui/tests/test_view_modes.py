@@ -144,7 +144,8 @@ class ViewModeTests(unittest.TestCase):
         fitted = (self.gl.opts["azimuth"], self.gl.opts["distance"], *self.centre())
         self.drag(Qt.RightButton, (500, 200), (600, 200))
         self.gl.zoom_at(300, 300, 0.5)
-        self.drag(Qt.LeftButton, (30, 80), (30, 80))  # On the compass under the 3D / 2D switch.
+        centre = self.gl.compass_rect().center()  # Under the 3D / 2D switch, top right (since 2026-12-12).
+        self.drag(Qt.LeftButton, (centre.x(), centre.y()), (centre.x(), centre.y()))
         np.testing.assert_allclose((self.gl.opts["azimuth"], self.gl.opts["distance"], *self.centre()), fitted,
                                    atol=1e-9)
 

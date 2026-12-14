@@ -34,6 +34,7 @@ import numpy as np
 from .. import config
 from ..logging_setup import LOG_DIR, setup_logging
 from ..robot.denso_client import DensoRobotClient
+from ..robot.motion import MotionRejected, MotionUncertain
 
 MAX_SPEED_PERCENT = 25.0
 MAX_OFFSET_MM = 60.0
@@ -129,9 +130,13 @@ def chain(args):
               f"{'Auto' if args.accel is None else f'{args.accel:g}%'}")
         for text in texts:
             print(f"  Robot_Move comp {args.comp}: {text!r}, option {args.option!r}")
+        if args.motors:
+            print("--motors: motors on before the moves, off after them")
         if not args.go:
             print("Dry run: nothing sent. Add --go to move.")
             return
+        if args.motors:
+            print(client.set_motors(True))
         ready_or_exit(client)
         client.acceleration = args.accel
         client.test_prepare(args.speed)
@@ -145,6 +150,19 @@ def chain(args):
         except KeyboardInterrupt:
             client.halt()
             print("Stopped (MotionSkip).")
+        except (MotionRejected, MotionUncertain) as exc:
+            # A refused pass option (for example a fraction) ends the chain; moves already taken finish.
+            print(f"REFUSED: {type(exc).__name__}: {exc}")
+            if rows:
+                record(client, lambda: not client.motion_status().moving, rows, started)
+        finally:
+            if args.motors:
+                try:
+                    print(client.set_motors(False))
+                except Exception as exc:
+                    print(f"Motors off failed: {exc}; turn them off on the pendant")
+        if not rows:
+            return
         path = save(rows, "chain")
         print(f"Saved {path}")
         for line in summary(rows, targets[:-1]):
@@ -222,6 +240,7 @@ def main(argv=None):
     c.add_argument("--speed", type=float, default=10.0, help="external speed %% (max 25)")
     c.add_argument("--accel", type=float, default=None, help="external acceleration %% (default Auto)")
     c.add_argument("--go", action="store_true", help="really move")
+    c.add_argument("--motors", action="store_true", help="turn the motors on before the moves and off after")
     c.set_defaults(run=chain)
     r = commands.add_parser("rbs", help="write one RobSlave command to T0 (T13)")
     r.add_argument("--t0", required=True, help='command number and values, e.g. "10086,1"')

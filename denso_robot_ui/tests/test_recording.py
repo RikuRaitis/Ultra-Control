@@ -4,11 +4,12 @@ import io
 import json
 import tempfile
 import unittest
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 
 from denso_robot_ui.plotter.recording import analyse, recording_folder, save_recording
-from denso_robot_ui.tools import plot_report, robot_probe
+from denso_robot_ui.tools import plot_report, robot_feedback_check, robot_probe
 
 
 class RecordingTests(unittest.TestCase):
@@ -94,6 +95,59 @@ class ProbeTests(unittest.TestCase):
         lines = robot_probe.summary(rows, [np.array([10.0, 0.0, 0.0])])
         self.assertIn("corner 1: closest 0.566 mm", lines[1])
 
+
+
+class FeedbackCheckTests(unittest.TestCase):
+    def run_check(self, *argv):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = robot_feedback_check.main(list(argv))
+        return code, output.getvalue()
+
+    def test_plan_only_without_a_stage(self):
+        with patch.object(robot_feedback_check, "RC7Client") as client:
+            code, text = self.run_check()
+        self.assertEqual(code, 0)
+        self.assertIn("nothing connected", text)
+        client.assert_not_called()
+
+    def test_two_connections_only_read_and_close(self):
+        wires = []
+
+        def make(*_):
+            wire = MagicMock()
+            wire.variable_getvalue.return_value = [1.0] * 6 + [5.0]
+            wires.append(wire)
+            return wire
+
+        with patch.object(robot_feedback_check, "RC7Client", side_effect=make):
+            code, text = self.run_check("--two", "--seconds", "0.3", "--hz", "50")
+        self.assertEqual(code, 0, text)
+        self.assertEqual(len(wires), 2)
+        self.assertIn("connection 2:", text)
+        self.assertIn("differ by 0.0000", text)
+        for wire in wires:
+            wire.variable_putvalue.assert_not_called()  # Reads only.
+            wire.robot_execute.assert_not_called()
+            wire.service_stop.assert_called_once()
+            wire.close.assert_called_once()
+
+    def test_refused_second_connection_closes_the_first(self):
+        wires = []
+
+        def make(*_):
+            wire = MagicMock()
+            if wires:
+                wire.service_start.side_effect = ConnectionError("refused")
+            wires.append(wire)
+            return wire
+
+        with patch.object(robot_feedback_check, "RC7Client", side_effect=make):
+            code, text = self.run_check("--two", "--seconds", "0.1")
+        self.assertEqual(code, 1)
+        self.assertIn("REFUSED", text)
+        wires[0].service_stop.assert_called_once()
+        wires[0].close.assert_called_once()
 
 if __name__ == "__main__":
     unittest.main()

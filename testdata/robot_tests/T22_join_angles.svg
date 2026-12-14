@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="70mm" height="110mm" viewBox="0 0 70 110">
+<!-- T22_join_angles: line → line joins blended with pass motion @P (below Sharp corner 40°). One stroke each (drawn in this order):
+     turns of 5, 10, 20, 30 and 40 degrees; lines 25 mm. Measures how much the arm slows at a join
+     against the turn (plotter/timing.py BLEND_SPEED_FACTOR is 0.5 at every join today). -->
+<g fill="none" stroke="black" stroke-width="0.3">
+<path d="M 10.0000 10.0000 L 35.0000 10.0000 L 59.9049 12.1789"/>
+<path d="M 10.0000 30.0000 L 35.0000 30.0000 L 59.6202 34.3412"/>
+<path d="M 10.0000 50.0000 L 35.0000 50.0000 L 58.4923 58.5505"/>
+<path d="M 10.0000 70.0000 L 35.0000 70.0000 L 56.6506 82.5000"/>
+<path d="M 10.0000 90.0000 L 35.0000 90.0000 L 54.1511 106.0697"/>
+</g>
+</svg>

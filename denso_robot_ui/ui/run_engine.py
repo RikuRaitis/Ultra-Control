@@ -224,8 +224,11 @@ class RunEngineMixin:
 
     @staticmethod
     def _blends_after(seq, index):
+        """Move `index`'s pass into the next move: False, True (@P) or a numeric pass n (@n)."""
         blends = seq.get("blends")
-        return bool(blends and blends[index] and index + 1 < len(seq["joints"]))
+        if blends and blends[index] and index + 1 < len(seq["joints"]):
+            return blends[index]
+        return False
 
     @classmethod
     def _queues_after(cls, seq, index):
@@ -452,10 +455,11 @@ class RunEngineMixin:
             if move.get("on_done"):
                 move["on_done"]()
 
-    def _stop_preview(self):
+    def _stop_preview(self, keep=False):
+        """`keep`: Stop pressed, the target stays where the preview stopped (end_simulated_pose)."""
         self._preview_timer.stop()
         self._preview_move = None
-        self.end_simulated_pose()
+        self.end_simulated_pose(keep=keep)
         self._update_controls()
 
     def cycle_or_stop(self):

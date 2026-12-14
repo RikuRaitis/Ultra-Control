@@ -8,6 +8,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
+from denso_robot_ui.ui.button_styles import MOVE_COLORS, WARNING_COLOR, button_color
 from denso_robot_ui.robot.mock_client import MockRobotClient
 from denso_robot_ui.ui.ultra_window import UltraWindow
 
@@ -39,7 +40,7 @@ class ExecuteButtonTests(unittest.TestCase):
             wait_for(lambda: window._robot_step is None, timeout=15)
             self.assertTrue(client._connected and client._robs_slave_running and client._motors_on)
             self.assertEqual(window.execute_mode.text(), "Execute")  # Green.
-            self.assertNotIn("#e0a000", window.execute_mode.styleSheet())
+            self.assertNotEqual(button_color(window.execute_mode), WARNING_COLOR)
             # A move works straight away.
             window.joint_spins[5].setValue(window.joint_spins[5].value() + 5)
             window.execute.click()
@@ -49,7 +50,7 @@ class ExecuteButtonTests(unittest.TestCase):
             # Motors dropped (pendant, error): yellow with the reason; pressing recovers.
             client._motors_on = False
             wait_for(lambda: "Motors off" in window.execute_mode.text())
-            self.assertIn("#e0a000", window.execute_mode.styleSheet())
+            self.assertEqual(button_color(window.execute_mode), WARNING_COLOR)
             window.execute_mode.click()
             wait_for(lambda: client._motors_on and window.execute_mode.text() == "Execute")
             # Simulate: motors off, then RobSlave stopped; the connection stays.
@@ -68,6 +69,47 @@ class ExecuteButtonTests(unittest.TestCase):
             window.close()
             wait_for(lambda: not window.thread.isRunning())
             app.processEvents()
+
+
+
+class MotorAndRobSlaveButtonTests(unittest.TestCase):
+    """Settings tab: Motors and RobSlave by hand (back on 2026-12-14)."""
+
+    def test_buttons_follow_the_controller(self):
+        app = QApplication.instance() or QApplication([])
+        client = MockRobotClient()
+        window = UltraWindow(client, mock=True)
+
+        def wait_for(condition, timeout=10):
+            deadline = time.monotonic() + timeout
+            while not condition() and time.monotonic() < deadline:
+                QTest.qWait(10)
+            self.assertTrue(condition())
+
+        try:
+            self.assertFalse(window.motor_button.isEnabled() or window.slave_button.isEnabled())  # Not connected.
+            window.connection_button.click()  # Connecting starts RobSlave; motors stay off.
+            wait_for(lambda: window.have_state and client._robs_slave_running)
+            wait_for(lambda: window.motor_button.isEnabled())
+            self.assertEqual(window.motor_button.text(), "Motors OFF")
+            self.assertEqual(window.slave_button.text(), "RobSlave running")
+            self.assertEqual(button_color(window.slave_button), MOVE_COLORS["simulate"])  # Running: green.
+            self.assertEqual(button_color(window.motor_button), "")  # Off: plain.
+            window.motor_button.click()
+            wait_for(lambda: client._motors_on and window.motor_button.text() == "Motors ON")
+            self.assertEqual(button_color(window.motor_button), MOVE_COLORS["execute"])  # On: red.
+            self.assertFalse(window.slave_button.isEnabled())  # RobSlave stops only with the motors off.
+            window.motor_button.click()
+            wait_for(lambda: not client._motors_on and window.slave_button.isEnabled())
+            window.slave_button.click()
+            wait_for(lambda: not client._robs_slave_running and window.slave_button.text() == "RobSlave stopped")
+            self.assertEqual(button_color(window.slave_button), "")
+            self.assertFalse(window.motor_button.isEnabled())  # Motors on needs RobSlave.
+            window.slave_button.click()
+            wait_for(lambda: client._robs_slave_running and window.motor_button.isEnabled())
+        finally:
+            window.close()
+            wait_for(lambda: not window.thread.isRunning())
 
 
 if __name__ == "__main__":

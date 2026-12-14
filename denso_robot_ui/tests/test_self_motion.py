@@ -10,6 +10,7 @@ import numpy as np
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
+from denso_robot_ui.ui.button_styles import button_color
 from denso_robot_ui import config
 from denso_robot_ui.robot.collision import SelfCollisionChecker
 from denso_robot_ui.robot.mock_client import MockRobotClient
@@ -181,7 +182,7 @@ class SelfMotionWindowTests(unittest.TestCase):
                          ["Free", "Tool Z down", "Tool X down", "Tool Y down"])
         self.assertEqual((tab.orientation.currentText(), tab.tilt.value()), ("Tool Z down", 30))
         self.assertEqual((tab.tilt.minimum(), tab.tilt.maximum()), (0, 90))
-        self.assertIn((tab.start_button, {"radius": 4}), window.move_buttons())
+        self.assertIn(tab.start_button, window.move_buttons())
 
     def test_orientation_defaults_to_the_jog_tab_unless_it_is_free(self):
         window = self.window
@@ -287,8 +288,8 @@ class SelfMotionWindowTests(unittest.TestCase):
         start = tip(window.robot_view.model, window.snapshot.joints[:6])
         self.wait_for(lambda: window.execute.isEnabled())
         self.assertEqual(window.execute.text(), "Execute")
-        self.assertIn("#b3261e", window.execute.styleSheet())  # Red: the real arm moves.
-        self.assertIn("#b3261e", tab.start_button.styleSheet())
+        self.assertEqual(button_color(window.execute), "#b3261e")  # Red: the real arm moves.
+        self.assertEqual(button_color(tab.start_button), "#b3261e")
         window.execute.click()
         self.assertTrue(tab.running, " | ".join(window.recent_messages))
         self.wait_for(lambda: len(sent) >= 8 and tab.steps >= 2, timeout=60)

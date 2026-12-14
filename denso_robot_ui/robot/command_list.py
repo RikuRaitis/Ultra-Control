@@ -21,7 +21,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from .denso_client import DensoRobotClient as Client
+from .denso_client import DensoRobotClient as Client, pass_code, pass_n, pass_text
 
 
 @dataclass
@@ -63,11 +63,12 @@ def controller_commands(names, joints, paths, blends=None, vias=None, shares=Non
     curve_turn = 0
     for index, (target, path) in enumerate(zip(joints, paths)):
         number, label = index + 1, names[index]
-        blend = bool(blends[index]) and index + 1 < count
-        code = Client.RBS_PATH[blend]
+        blend = blends[index] if blends[index] and index + 1 < count else False
+        code = pass_code(blend)
         share = shares[index]
         speed_value = Client._check_share(share)
-        motion = "pass motion into the next move" if blend else "stops on the target"
+        motion = (f"numeric pass {pass_text(blend)} into the next move" if pass_n(blend) else
+                  "pass motion into the next move" if blend else "stops on the target")
         if path in ("joint", "linear") and share is None:
             comp = Client.PATH_COMP[path]
             rows.append(Command(number, label, "Robot_Move", f"comp {comp}", f'"{Client._pose_text(target, blend)}", "NEXT"',

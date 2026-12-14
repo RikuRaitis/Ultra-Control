@@ -27,6 +27,9 @@ mock client.
 
 Joins of the radius sweeps (Project_status.md 11.4): --drawing testdata/robot_tests/T17_line_arc_radii.svg
 and T18_line_curve_radii.svg.
+
+Corner rounding (numeric pass @n, Project_status.md 11.4 T20): --corner-rounding N sends @N at the
+sharp corners (--corner-scope all: at every join on the paper). 0 (default) leaves it off.
 """
 import argparse
 import json
@@ -86,9 +89,30 @@ def blended_joins(track, moves):
     joins = []
     for move, following in zip(moves, moves[1:]):
         if move.blend and track.down[move.point_index] and track.down[following.point_index]:
+            i = move.point_index
+            turn = None
+            if 0 < i < len(track.points) - 1:  # Turn between the track segments either side of the join.
+                a = np.subtract(track.points[i][:3], track.points[i - 1][:3])
+                b = np.subtract(track.points[i + 1][:3], track.points[i][:3])
+                if np.linalg.norm(a) * np.linalg.norm(b) > 0:
+                    cos = float(a @ b / (np.linalg.norm(a) * np.linalg.norm(b)))
+                    turn = round(float(np.degrees(np.arccos(min(max(cos, -1.0), 1.0)))), 1)
             joins.append({"kind": f"{KINDS.get(move.path, move.path)}→{KINDS.get(following.path, following.path)}",
-                          "line": move.label, "point": [float(v) for v in track.points[move.point_index][:3]]})
+                          "line": move.label, "point": [float(v) for v in track.points[i][:3]], "turn_deg": turn})
     return joins
+
+
+def simulated_s(window, start, moves, percent):
+    """How long Simulate plays `moves` from `start` (ui/motion_preview.py, as Go to start and the
+    return to start in Simulate), to compare with the robot's to_start_s / return_s."""
+    from denso_robot_ui.plotter.timing import speed_mm_s
+    from denso_robot_ui.ui import motion_preview
+    from denso_robot_ui.ui.run_engine import PREVIEW_JOINT_SPEED_DEG_S
+    if not moves:
+        return 0.0
+    planned = motion_preview.plan(window.robot_view.model, list(start), [(m.joints, m.path) for m in moves],
+                                  PREVIEW_JOINT_SPEED_DEG_S * percent / 100.0, speed_mm_s(percent))
+    return motion_preview.total_s(planned)
 
 
 def _along(points):
@@ -145,6 +169,12 @@ def parse_args():
     parser.add_argument("--lift", type=float, default=5.0, help="Pen lifted this far above the paper, mm")
     parser.add_argument("--go", action="store_true", help="Move the real robot")
     parser.add_argument("--mock", action="store_true", help="Mock client (checks the script only)")
+    parser.add_argument("--lines-only", action="store_true",
+                        help="Move types: lines (L) only, no free curves or arcs (T22 join angles)")
+    parser.add_argument("--corner-rounding", type=int, default=0, metavar="N",
+                        help="Corner rounding: numeric pass @N (1-100) at sharp corners; 0 = off")
+    parser.add_argument("--corner-scope", choices=("sharp", "all"), default="sharp",
+                        help="Corner rounding at sharp corners only or at every join on the paper")
     return parser.parse_args()
 
 
@@ -184,8 +214,11 @@ def main():
     from PySide6.QtWidgets import QApplication
     from denso_robot_ui.logging_setup import setup_logging
     from denso_robot_ui.plotter.recording import analyse
+    from denso_robot_ui.robot.denso_client import CORNER_PASS_MM_PER_N, MAX_PASS_N, pass_n
     from denso_robot_ui.ui.ultra_window import UltraWindow
 
+    if not 0 <= args.corner_rounding <= MAX_PASS_N:
+        raise SystemExit(f"--corner-rounding must be 0-{MAX_PASS_N}")
     runs = [tuple(float(v) for v in run.split("/")) for run in args.runs.split(",") if run.strip()]
     log_path = None
     if not args.mock:
@@ -260,6 +293,13 @@ def main():
                        (plotter.return_to_start, True)):
         box.setChecked(value)
     plotter.sharp_corner.setValue(40)
+    if args.lines_only:
+        plotter.free_curves.setChecked(False)
+        plotter.arc_moves.setChecked(False)
+    plotter.corner_rounding.setChecked(args.corner_rounding > 0)
+    if args.corner_rounding > 0:
+        plotter.corner_pass.setValue(args.corner_rounding * CORNER_PASS_MM_PER_N)
+        plotter.corner_pass_scope.setCurrentIndex(1 if args.corner_scope == "all" else 0)
     plotter.speed_units.setCurrentIndex(plotter.speed_units.findData("%"))
     paper = plotter.place_spins["z"].value()
     plotter.load_file(str(Path(args.drawing)), quiet=True)
@@ -277,7 +317,9 @@ def main():
         f"(pen lifted); guard {'on' if window.self_collision_guard.isChecked() else 'OFF'}; high path accuracy "
         f"{'on' if window.high_path_accuracy.isChecked() else 'off'}; {len(moves)} moves, {len(curves)} free "
         f"curves, {sum(len(m.points) for m in curves)} points; {len(joins)} blended joins on the paper "
-        f"({', '.join(sorted({j['kind'] for j in joins})) or 'none'})")
+        f"({', '.join(sorted({j['kind'] for j in joins})) or 'none'}); corner rounding "
+        + (f"@{args.corner_rounding} ({args.corner_scope}) at {sum(1 for m in moves if pass_n(m.blend))} joins"
+           if args.corner_rounding > 0 else "off"))
     if args.go:
         window.execute_mode.click()
         wait(lambda: window._can_run, 40, "Execute (RobSlave and motors)")
@@ -296,6 +338,10 @@ def main():
         except Exception as exc:  # NoSafeStart
             abort(f"no safe way to the start: {exc}")
         say(f"way to the start and plot: {len(plan)} moves")
+        lead, rest = plotter._plan_lead, len(plotter.robot_moves(plotter.solution)) - 1
+        sim_to_start = simulated_s(window, window.snapshot.joints[:6], plan[:lead], speed)
+        back = plan[lead + rest:]
+        sim_return = simulated_s(window, plan[lead + rest - 1].joints, back, speed) if back else None
         low = lowest_points(window, plan, list(window.snapshot.joints[:6]))
         say(f"lowest along every move (joint moves sampled; above the paper height {paper:.1f} mm): "
             f"pen tip {low['tip'] - paper:.1f} mm, flange {low['flange'] - paper:.1f} mm, "
@@ -325,11 +371,16 @@ def main():
         result = {"run": number, "speed_percent": speed, "accel_percent": accel, "estimate_s": round(estimate, 2),
                   "measured_s": summary["measured_s"], "measured_to": summary.get("measured_to"),
                   "to_start_s": summary.get("to_start_s"), "return_s": summary.get("return_s"),
+                  "simulated_to_start_s": round(sim_to_start, 2),
+                  "simulated_return_s": None if sim_return is None else round(sim_return, 2),
                   **report, "recording": new[-1].name}
         results.append(result)
         say(f"run {number}: measured {summary['measured_s']} s against {estimate:.2f} s; definition "
             f"{report.get('ms_per_point')} ms per point; {len(report.get('pauses', []))} pauses, "
             f"{report.get('paused_s')} s in all ({new[-1].name})")
+        say(f"    way to the start: measured {summary.get('to_start_s')} s, Simulate {sim_to_start:.2f} s; return: "
+            f"measured {summary.get('return_s')} s, Simulate "
+            f"{'-' if sim_return is None else f'{sim_return:.2f}'} s")
         for pause in report.get("pauses", []):
             say(f"    pause {pause['s']:.2f} s at {pause['at']} before {pause['next']}")
         if joins:
@@ -337,7 +388,7 @@ def main():
             say(f"    joins (feedback, unreliable at speed): kind, line, lowest / cruise mm/s, "
                 f"±{JOIN_WINDOW_MM:g} mm measured / plan s")
             for j in result["joins"]:
-                say(f"    {j['kind']:4} {j['line']:<14} {j['lowest_mm_s']} / {j['cruise_mm_s']} mm/s "
+                say(f"    {j['kind']:4} {j['line']:<14} turn {j['turn_deg']}°: {j['lowest_mm_s']} / {j['cruise_mm_s']} mm/s "
                     f"({j['lowest_share']}); {j['window_s']} / {j['window_plan_s']} s (+{j['extra_s']}); "
                     f"closest sample {j['closest_mm']} mm")
 

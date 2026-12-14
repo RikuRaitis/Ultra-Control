@@ -4,7 +4,6 @@ its state (_robot_step, start_pending, motor_pending) stays on the window."""
 from __future__ import annotations
 import logging
 import time
-from .button_styles import EXECUTE_STYLE, EXECUTE_WARNING_STYLE
 
 LOG = logging.getLogger(__name__)
 
@@ -132,7 +131,8 @@ class ExecuteStateMixin:
         if (text, yellow) != getattr(self, "_execute_look", None):
             self._execute_look = (text, yellow)
             button.setText(text)
-            button.setStyleSheet(EXECUTE_STYLE + (EXECUTE_WARNING_STYLE if yellow else ""))
+            button.warning = yellow
+            button.paint()
         tip = ("Commands are sent to the robot: Move, Run, Plot and the Test tab. Pressing Execute connects, "
                "starts RobSlave and turns the motors on.")
         if problems:

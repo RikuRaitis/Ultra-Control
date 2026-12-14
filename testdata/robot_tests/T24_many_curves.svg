@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="120mm" height="65mm" viewBox="0 0 120 65">
+<!-- T24_many_curves: 24 short S-curves (8 mm), then one long wave (100 mm, 10 bends): 25 free
+     curves, more than the 20 the RC7 keeps. Curves 21-25 are defined during the plot; the long
+     wave (curve 25) comes right after many short curves, the case where a definition pause is
+     still possible (Project_status 7.3, 11.2). -->
+<g fill="none" stroke="black" stroke-width="0.3">
+<path d="M 10 14 C 14 14 14 10 18 10"/>
+<path d="M 22 14 C 26 14 26 10 30 10"/>
+<path d="M 34 14 C 38 14 38 10 42 10"/>
+<path d="M 46 14 C 50 14 50 10 54 10"/>
+<path d="M 58 14 C 62 14 62 10 66 10"/>
+<path d="M 70 14 C 74 14 74 10 78 10"/>
+<path d="M 82 14 C 86 14 86 10 90 10"/>
+<path d="M 94 14 C 98 14 98 10 102 10"/>
+<path d="M 10 26 C 14 26 14 22 18 22"/>
+<path d="M 22 26 C 26 26 26 22 30 22"/>
+<path d="M 34 26 C 38 26 38 22 42 22"/>
+<path d="M 46 26 C 50 26 50 22 54 22"/>
+<path d="M 58 26 C 62 26 62 22 66 22"/>
+<path d="M 70 26 C 74 26 74 22 78 22"/>
+<path d="M 82 26 C 86 26 86 22 90 22"/>
+<path d="M 94 26 C 98 26 98 22 102 22"/>
+<path d="M 10 38 C 14 38 14 34 18 34"/>
+<path d="M 22 38 C 26 38 26 34 30 34"/>
+<path d="M 34 38 C 38 38 38 34 42 34"/>
+<path d="M 46 38 C 50 38 50 34 54 34"/>
+<path d="M 58 38 C 62 38 62 34 66 34"/>
+<path d="M 70 38 C 74 38 74 34 78 34"/>
+<path d="M 82 38 C 86 38 86 34 90 34"/>
+<path d="M 94 38 C 98 38 98 34 102 34"/>
+<path d="M 10 52 C 13.3 46 16.7 46 20 52 C 23.3 58 26.7 58 30 52 C 33.3 46 36.7 46 40 52 C 43.3 58 46.7 58 50 52 C 53.3 46 56.7 46 60 52 C 63.3 58 66.7 58 70 52 C 73.3 46 76.7 46 80 52 C 83.3 58 86.7 58 90 52 C 93.3 46 96.7 46 100 52 C 103.3 58 106.7 58 110 52"/>
+</g>
+</svg>

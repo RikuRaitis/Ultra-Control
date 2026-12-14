@@ -235,6 +235,28 @@ class ArcClientTests(unittest.TestCase):
         self.assertTrue(self.client._motion_active)
         self.assertFalse(self.client._motion_uncertain)
 
+    def test_feedback_is_read_while_robslave_holds_a_queued_move(self):
+        # 2026-12-14 (Project_status 10.1 #2): the wait behind the running move can last a whole
+        # move; feedback (reads only) continues meanwhile instead of leaving a gap.
+        self.client.move_joints(self.end, 10., path="arc", via=self.via, blend=True)
+        self.comp = 0  # The first move is running.
+        self.robslave.hold = True
+        reads = []
+
+        def feedback():
+            reads.append(self.values["T0"][0])
+            if len(reads) == 3:  # The running move starts its blend: RobSlave takes the command.
+                self.values["T0"] = [0.0] * 9 + [-1.0]
+                self.values["I0"] = 2
+
+        self.client.between_steps = feedback
+        following = list(self.end); following[0] += 1.0
+        middle = list(self.end); middle[0] += 0.5; middle[1] += 0.2
+        self.client.queue_move(following, self.end, 10., path="arc", via=middle, blend=True,
+                               cancelled=lambda: False)
+        self.assertEqual(reads, [self.client.RBS_MOVE_C] * 3)  # Read while the command waited in T0.
+        self.assertFalse(self.client._motion_uncertain)
+
     def test_robslave_error_is_uncertain(self):
         def refuse(handle, value):
             FakeRobSlave.put(self.robslave, handle, value)

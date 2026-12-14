@@ -274,9 +274,9 @@ class RobotWorker(QObject):
         finally:
             self.motor_finished.emit()
 
-    @Slot(object, object, float, str, bool)
-    @Slot(object, object, float, str, bool, object)
-    @Slot(object, object, float, str, bool, object, object)
+    @Slot(object, object, float, str, object)
+    @Slot(object, object, float, str, object, object)
+    @Slot(object, object, float, str, object, object, object)
     def queue_move(self, targets, start, speed, path, blend, via=None, share=None):
         """Continuous motion: send the next move while the previous one runs.
 
@@ -310,9 +310,9 @@ class RobotWorker(QObject):
 
     @Slot(object, float)
     @Slot(object, float, str)
-    @Slot(object, float, str, bool)
-    @Slot(object, float, str, bool, object)
-    @Slot(object, float, str, bool, object, object)
+    @Slot(object, float, str, object)
+    @Slot(object, float, str, object, object)
+    @Slot(object, float, str, object, object, object)
     def move(self, targets, speed, path="joint", blend=False, via=None, share=None):
         if not self.client.is_connected():
             self.message.emit("Move rejected: robot disconnected")
@@ -346,7 +346,7 @@ class RobotWorker(QObject):
             self._check_move_cancelled()
             options = {"path": path} if path != "joint" else {}
             if blend:
-                options["blend"] = True
+                options["blend"] = blend  # True (@P) or a numeric pass n (@n).
             if path in ("arc", "spline"):
                 options["via"] = via
             if share is not None:

@@ -56,8 +56,8 @@ def _robot_group(suffix, title, robot_opacity, overlay_opacity, who):
              "Ball at the Cartesian point (TCP or flange, Angles & target tab); size is its radius in mm."),
         Item(f"tool_box{suffix}", "Tool", "line",
              {"visible": True, "opacity": overlay_opacity, "color": "#4fb8ff", "width": 2.0},
-             f"The tool on the flange of the {who} robot (Tool tab): its 3D parts in their own colours, "
-             "or the tool box (this colour, width and opacity) for a tool without parts. Red on the "
+             f"The tool on the flange of the {who} robot (Tool tab): its 3D parts in their own colours "
+             "(set each in this item's menu: Parts), or the tool box (this colour, width and opacity) for a tool without parts. Red on the "
              "target when the self-collision guard finds it touching the arm."),
         Item(f"joint_centers{suffix}", "Joint centres", "marker",
              {"visible": True, "opacity": overlay_opacity, "color": "#ffcc26", "marker": "dot", "size": 9.0},
@@ -315,6 +315,7 @@ class Swatch(QWidget):
     def __init__(self, item, style, parent=None):
         super().__init__(parent)
         self.item, self.style = item, style
+        self.part_colors = []  # The Tool item with 3D parts: their colours (the first three are shown).
         self.setFixedSize(self.W, self.H)
 
     def paintEvent(self, _event):
@@ -338,6 +339,9 @@ class Swatch(QWidget):
             base = rgba(s["color"])
             for index, rgb in enumerate((base[:3], light_shade(base))):
                 p.fillRect(QRectF(1 + index * 13, 2, 12, 12), QColor.fromRgbF(*rgb))
+        elif self.part_colors:
+            for index, color in enumerate(self.part_colors[:3]):
+                p.fillRect(QRectF(1 + index * 9, 2, 8, 12), QColor(color))
         elif kind in ("line",):
             p.fillRect(QRectF(1, mid - 2, self.W - 2, 4), QColor(s["color"]))
         elif kind == "gradient":
@@ -477,6 +481,21 @@ class StyleEditor(QWidget):
             grid.addWidget(spin, row, 1, 1, 2)
             self.controls["size"] = spin
             row += 1
+        # The Tool item: the colour of each 3D part (tool data, saved in the tool's tool.json).
+        self.part_buttons = []
+        parts = panel.tool_part_colors() if key.startswith("tool_box") and panel.tool_part_colors else []
+        if parts:
+            grid.addWidget(QLabel("<b>Parts</b>"), row, 0, 1, 3)
+            row += 1
+        for index, (name, color) in enumerate(parts):
+            button = QPushButton()
+            button.setFixedWidth(60)
+            button.setAccessibleName(f"Colour of {name}")
+            self._paint_color_button(button, color)
+            button.clicked.connect(lambda _=False, b=button, i=index: self._pick_part_color(b, i))
+            grid.addWidget(QLabel(name), row, 0); grid.addWidget(button, row, 1, 1, 2, Qt.AlignLeft)
+            self.part_buttons.append(button)
+            row += 1
         reset = QPushButton("Reset to default")
         reset.clicked.connect(self._reset)
         grid.addWidget(reset, row, 0, 1, 3)
@@ -493,6 +512,12 @@ class StyleEditor(QWidget):
             self._paint_color_button(button, color.name())
             self.panel.set_style(self.key, color=color.name())
 
+    def _pick_part_color(self, button, index):
+        color = QColorDialog.getColor(QColor(button.toolTip()), self.panel, "Colour")
+        if color.isValid():
+            self._paint_color_button(button, color.name())
+            self.panel.set_tool_part_color(index, color.name())
+
     def _reset(self):
         defaults = ITEMS[self.key].defaults
         self.panel.set_style(self.key, **copy.deepcopy(defaults))
@@ -508,6 +533,10 @@ class ViewPanel(QFrame):
 
     def __init__(self, parent, top_right_offset=0):
         super().__init__(parent)
+        # The Tool item's part colours: () -> [(file name, colour)] and (index, colour) -> None,
+        # set by the window (Tool tab); None without a tool.
+        self.tool_part_colors = None
+        self.set_tool_part_color = None
         self.setObjectName("viewPanel")
         self.styles = default_styles()
         self.state = load_panel(None)
@@ -627,6 +656,14 @@ class ViewPanel(QFrame):
                 self.rows[key].refresh()
         for group in self.group_eyes:
             self._refresh_eye(group)
+
+    def set_tool_part_colors(self, colors):
+        """The Tool items' swatches: one box per 3D part (at most three), or the item's own colour
+        for a tool without parts (colors empty)."""
+        for key, row in self.rows.items():
+            if key.startswith("tool_box") and row.swatch.part_colors != list(colors):
+                row.swatch.part_colors = list(colors)
+                row.swatch.update()
 
     def set_style(self, key, **changes):
         style = self.styles[key]

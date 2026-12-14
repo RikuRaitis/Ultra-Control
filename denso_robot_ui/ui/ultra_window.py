@@ -15,14 +15,14 @@ from .. import config
 from ..logging_setup import LOG_FILE
 from ..robot.robot_worker import MAX_POLL_HZ, RobotWorker
 from .axis_row import JOG_STEPS, AxisHeader, AxisRow
-from .flow_layout import FlowLayout, labelled
+from .form_grid import align_columns, pairs
 from .scroll_tabs import ScrollTabs
 from .robot_view import RobotView
 from .view_panel import load_panel, load_styles
 from .plotter_tab import PlotterTab
 from .test_tab import TestTab
 from . import wheel_guard
-from .button_styles import mode_button_style, move_button_style
+from .button_styles import MOVE_COLORS, paint_button, paint_mode_button
 from .execute_state import ExecuteStateMixin
 from .points_tab import PointsTab
 from .run_engine import RunEngineMixin
@@ -84,7 +84,12 @@ class ModeButton(QPushButton):
     def __init__(self, label, kind):
         super().__init__(label)
         self.setCheckable(True)
-        self.setStyleSheet(mode_button_style(kind))
+        self.kind, self.warning = kind, False
+        self.toggled.connect(lambda _checked: self.paint())
+        self.paint()
+
+    def paint(self):
+        paint_mode_button(self, self.kind, self.warning)
 
 
 PRESET_POSE_COUNT = 4
@@ -99,9 +104,10 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
     robs_slave_requested = Signal(bool)
     motor_requested = Signal(bool)
     # Continuous motion: first move of a chain; also every arc move (last value: via joints or None).
-    blend_move_requested = Signal(object, float, str, bool, object, object)  # ..., via, speed share
+    # The blend value is False, True (@P) or a numeric pass n (@n), so it travels as object.
+    blend_move_requested = Signal(object, float, str, object, object, object)  # ..., via, speed share
     # Continuous motion: following moves (target, previous target, speed, path, blend, via).
-    queue_move_requested = Signal(object, object, float, str, bool, object, object)
+    queue_move_requested = Signal(object, object, float, str, object, object, object)
     move_requested = Signal(object, float, str)
     halt_requested = Signal()
     shutdown_requested = Signal()
@@ -134,7 +140,7 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         self.test_tab = TestTab(self)
         self.tabs.addTab(self.test_tab, "Test")
         for index, page in enumerate((self.joint_page, self.plotter, self.tool_page, self.points_page,
-                                      self.poses_page, self.self_motion, self.settings_page, self.test_tab)):
+                                      self.self_motion, self.settings_page, self.test_tab)):
             self.tabs.tabBar().moveTab(self.tabs.indexOf(page), index)
         self.tabs.setCurrentWidget(self.joint_page)
         self.tabs.currentChanged.connect(self._tab_changed)
@@ -223,8 +229,8 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         bar.addPermanentWidget(self.open_log)
 
     def _connection_box(self):
-        """Row 1: Simulate / Execute. Row 2: controller address and Connect. Row 3: preset
-        pose buttons (_poses_box). Row 4: the self-collision guard (_motion_box).
+        """Row 1: Simulate / Execute and Connect. Row 2: preset pose buttons (_poses_box). The
+        controller address and feedback rate are on the Settings tab (since 2026-12-14).
         Execute connects, starts RobSlave and turns the motors on; it turns yellow, with the
         reason, when any of them drops or the safety inputs block (2026-12-10)."""
         box = QGroupBox(self.tr("Connection and status")); g = QGridLayout(box)
@@ -244,19 +250,24 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         self.ip = QLineEdit(config.CONTROLLER_IP); self.port = QSpinBox(); self.port.setRange(1,65535); self.port.setValue(config.CONTROLLER_PORT)
         self.port.setToolTip("Controller b-CAP port"); self.port.setAccessibleName("Port")
         self.port.setButtonSymbols(QSpinBox.NoButtons); self.ip.setMinimumWidth(90)
-        self.connection_button = QPushButton("Connect")
-        self.connection_button.setToolTip(self.tr("Connect for feedback only (the actual pose); Execute also "
-                                                  "connects."))
         self.rate=QSpinBox(); self.rate.setRange(1,MAX_POLL_HZ); self.rate.setValue(config.POLL_HZ); self.rate.setSuffix(" Hz")
         self.rate.setToolTip(self.tr("Feedback rate: how often the controller state is read"))
         self.rate.setAccessibleName(self.tr("Feedback rate"))
         self.rate.setButtonSymbols(QSpinBox.NoButtons)
-        ip_label = QLabel("IP"); ip_label.setToolTip("Controller IP address or host name")
-        g.addWidget(ip_label,1,0); g.addWidget(self.ip,1,1); g.addWidget(self.port,1,2)
-        g.addWidget(self.rate,1,3); g.addWidget(self.connection_button,1,4)
-        # Execute: only the jog step buttons move the robot straight away; target changes wait for a move.
-        self._options_row = QHBoxLayout()
-        g.addLayout(self._options_row,3,0,1,5)  # The self-collision guard joins it (_motion_box).
+        self.ip.setToolTip("Controller IP address or host name"); self.ip.setAccessibleName("IP")
+        # Connect, IP, port and rate: Settings tab, Connection box (_settings_tab, 2026-12-14). Execute also connects.
+        self.connection_button = QPushButton("Connect")
+        self.connection_button.setToolTip(self.tr("Connect for feedback only (the actual pose); Execute also "
+                                                  "connects."))
+        self.connection_button.clicked.connect(self.toggle_connection)
+        # Motors and RobSlave by hand (Settings tab, back on 2026-12-14; Execute and Simulate also
+        # switch them). The worker and client check the controller's state before each request.
+        # Each shows the state (Motors ON in red, RobSlave running in green) and a click switches it
+        # (2026-12-14).
+        self.motor_button = QPushButton(self.tr("Motors OFF"))
+        self.motor_button.clicked.connect(lambda: self.request_motor(not self._motors_on()))
+        self.slave_button = QPushButton(self.tr("RobSlave stopped"))
+        self.slave_button.clicked.connect(lambda: self.request_slave(not self._robs_slave_running()))
         self._connection_grid = g  # The preset pose buttons join it (_poses_box).
         self._robot_step = None  # Execute / Simulate: ("on" | "off", step requested, time) while switching.
         self.mode_group.buttonToggled.connect(self._mode_changed)
@@ -264,7 +275,7 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         self.simulate_mode.clicked.connect(self.disable_robot)
         self.rate.valueChanged.connect(self.rate_requested.emit)
         # Always visible above the scrolling panel.
-        self.side_layout.insertWidget(0, box); self.connection_button.clicked.connect(self.toggle_connection)
+        self.side_layout.insertWidget(0, box)
 
     def _tool_box(self):
         # Shown on the Angles & target tab (_cartesian_controls).
@@ -282,14 +293,32 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         self.tool_offset = self.tool_tab.tcp  # TCP spins (mm, flange frame).
         self.tool_box = self.tool_tab.box     # Tool box spins, by TOOL_BOX_MM key.
         self.tabs.addTab(self.tool_tab, self.tr("Tool"))
+        self.robot_view.panel.tool_part_colors = self.tool_tab.part_colors
+        self.robot_view.panel.set_tool_part_color = self.tool_tab.set_part_color
         self.robot_view.set_tool(self.tool_offset_mm(), self.cartesian_at_tool())
         self.cartesian_reference.currentIndexChanged.connect(self._tool_changed)
         for spin in self.tool_offset:
             spin.valueChanged.connect(self._tool_changed)
 
     def _settings_tab(self):
-        """App settings that belong to no other tab."""
-        page = QWidget(); g = QGridLayout(page)
+        """App settings that belong to no other tab, in boxes: connection, motion, the
+        self-collision guard, the 3D view and the preset poses (_poses_box; the Poses tab until
+        2026-12-14). Labels and fields line up across the boxes (form_grid.py)."""
+        page = QWidget(); v = QVBoxLayout(page)
+        grids = []
+
+        def box(title):
+            group = QGroupBox(title); grid = QGridLayout(group)
+            v.addWidget(group); grids.append(grid)
+            return grid
+
+        g = box(self.tr("Connection"))
+        ip_label = QLabel(self.tr("IP")); ip_label.setToolTip("Controller IP address or host name")
+        pairs(g, ((ip_label, self.ip), (self.tr("Port"), self.port), (self.tr("Feedback rate"), self.rate),
+                  (None, self.connection_button), (None, self.motor_button), (None, self.slave_button)))
+        g = box(self.tr("Motion"))
+        pairs(g, ((self.tr("Interpolation"), self.path_type), (self.tr("Speed"), self.speed),
+                  (self.tr("Acceleration"), self.acceleration), (None, self.high_path_accuracy)))
         self.full_detail_robot = QCheckBox(self.tr("Full-detail robot model in the 3D view"))
         self.full_detail_robot.setToolTip(self.tr(
             "Draw the robot with its full meshes (about 55,000 triangles) instead of the simplified ones "
@@ -299,7 +328,6 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         if self.full_detail_robot.isChecked():
             self.robot_view.set_full_detail(True)
         self.full_detail_robot.toggled.connect(self.robot_view.set_full_detail)
-        g.addWidget(self.full_detail_robot, 0, 0)
         self.tool_wrist_check = QCheckBox(self.tr("Check the tool against the wrist (link 5)"))
         self.tool_wrist_check.setToolTip(self.tr(
             "The self-collision guard also checks the tool against link 5, the wrist housing behind the "
@@ -308,8 +336,13 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
             "links 1–4. A tool that lies wholly in front of the flange face can never reach the wrist."))
         self.tool_wrist_check.setChecked(bool(getattr(config, "COLLISION_TOOL_WRIST_CHECK", False)))
         self.tool_wrist_check.toggled.connect(self._tool_wrist_check_changed)
-        g.addWidget(self.tool_wrist_check, 1, 0)
-        g.setRowStretch(2, 1)
+        g = box(self.tr("Self-collision"))
+        g.addWidget(self.self_collision_guard, 0, 0, 1, 4); g.addWidget(self.tool_wrist_check, 1, 0, 1, 4)
+        g = box(self.tr("3D view"))
+        g.addWidget(self.full_detail_robot, 0, 0, 1, 4)
+        v.addWidget(self.poses_box); grids += self._pose_grids
+        v.addStretch(1)
+        align_columns(grids)
         self.settings_page = page
         self.tabs.addTab(page, self.tr("Settings"))
 
@@ -385,8 +418,10 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         self._schedule_collision_preview()  # After the window is shown: builds the checker on first use.
 
     def _motion_box(self):
-        """Motion settings shared by the Angles & target and Points tabs."""
-        self.motion_box=QGroupBox(self.tr("Motion")); g=QGridLayout(self.motion_box); g.setColumnStretch(1, 1)
+        """The move button (Simulate / Execute / Stop) under the tabs, and the motion settings
+        shared by every tab (shown on the Settings tab, _settings_tab, since 2026-12-14)."""
+        self.motion_box = QWidget(); g = QHBoxLayout(self.motion_box); g.setContentsMargins(0, 0, 0, 0)
+        g.addStretch(1)
         self.path_type=QComboBox()
         for label, value in PATH_TYPES: self.path_type.addItem(self.tr(label), value)
         index=self.path_type.findData(getattr(config, "PATH_TYPE", "joint"))
@@ -396,16 +431,14 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
             "Linear: the controller moves its active tool point in a straight line "
             "(J6 flange with controller Tool0, not this app's tool offset). "
             "Can be rejected near singularities or joint limits.")
-        g.addWidget(QLabel(self.tr("Interpolation")),0,0); g.addWidget(self.path_type,0,1)
         self.path_type.setMinimumContentsLength(6)
         self.path_type.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.speed=QDoubleSpinBox(); self.speed.setRange(.1,config.MAX_MOTION_SPEED_PERCENT); self.speed.setValue(config.DEFAULT_SPEED_PERCENT); self.speed.setSuffix(" %")
-        motion_row = FlowLayout()
         self.execute=QPushButton("Simulate")
         # Simulate / Execute / Stop: the same width whatever the text.
         self.execute.setFixedWidth(max(self.execute.fontMetrics().horizontalAdvance(text)
                                        for text in ("Simulate", "Execute", "Stop")) + 36)
-        g.addWidget(self.execute,0,2)
+        g.addWidget(self.execute)
         self._preview_move = None  # Simulate: the target preview playing the move.
         self._preview_timer = QTimer(self); self._preview_timer.setInterval(30)
         self._preview_timer.timeout.connect(self._preview_step)
@@ -426,8 +459,6 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
             "Adjacent links, tooling and surroundings are excluded; controller motion may differ. "
             "This is an additional, approximate model check, not a safety guarantee.")
         self.self_collision_guard.toggled.connect(self._collision_guard_changed)
-        motion_row.addWidget(labelled(self.tr("Speed"), self.speed))
-        motion_row.addWidget(labelled(self.tr("Acceleration"), self.acceleration))
         self.high_path_accuracy = QCheckBox(self.tr("High path accuracy"))
         self.high_path_accuracy.setChecked(bool(getattr(config, "HIGH_PATH_ACCURACY", False)))
         self.high_path_accuracy.setToolTip(
@@ -436,9 +467,6 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
             "still. Measured at 25%: a 90° blended corner passed 5.3 mm from the corner instead of "
             "5.8 mm.\nThe effect on curves and on plot time is not measured yet; the plot time estimate "
             "does not include it.")
-        motion_row.addWidget(self.high_path_accuracy)
-        self._options_row.addWidget(self.self_collision_guard); self._options_row.addStretch()  # Every tab.
-        g.addLayout(motion_row,1,0,1,3)
         self.collision_status = QLabel(self)  # Status bar, shown when the guard blocks the target.
         self.execute.clicked.connect(self.move_or_stop)
 
@@ -457,9 +485,10 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         self.tabs.addTab(tab, self.tr("Points"))
 
     def _poses_box(self):
-        """Poses tab: four named joint poses, each set from the target or the actual pose.
-        Their buttons sit under Simulate / Execute, so they work from every tab."""
-        page = QWidget(); v = QVBoxLayout(page)
+        """Poses box (Settings tab): four named joint poses, each set from the target or the actual
+        pose. Their buttons sit under Simulate / Execute, so they work from every tab."""
+        page = QGroupBox(self.tr("Poses")); v = QVBoxLayout(page)
+        self._pose_grids = []
         note = QLabel(self.tr("Preset poses (joint angles). The pose buttons under Simulate / Execute go to "
                               "them: green in Simulate (moves the target), red in Execute (moves the robot)."))
         note.setWordWrap(True); note.setStyleSheet("color:#777"); v.addWidget(note)
@@ -475,7 +504,9 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
                 joints = [float(v) for v in joints][:6] if joints is not None else None
             except (TypeError, ValueError):
                 joints = None
-            box = QGroupBox(self.tr("Pose {n}").format(n=index + 1)); g = QGridLayout(box)
+            title = QLabel(self.tr("Pose {n}").format(n=index + 1)); title.setStyleSheet("font-weight: 600;")
+            v.addWidget(title)
+            g = QGridLayout(); g.setContentsMargins(0, 0, 0, 6); self._pose_grids.append(g)
             name = QLineEdit(str(entry.get("name") or self.tr("Pose {n}").format(n=index + 1)))
             name.setAccessibleName(f"Pose {index + 1} name"); name.setMaxLength(24)
             from_target = QPushButton(self.tr("From target"))
@@ -484,16 +515,16 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
             from_actual.setToolTip(self.tr("Set this pose to the robot's actual joint angles."))
             self._pose_actual_buttons.append(from_actual)
             g.addWidget(QLabel(self.tr("Name")), 0, 0); g.addWidget(name, 0, 1, 1, 3)
-            g.addWidget(from_target, 0, 4); g.addWidget(from_actual, 0, 5)
+            g.addWidget(from_target, 1, 0, 1, 2); g.addWidget(from_actual, 1, 2, 1, 2)
             spins = []
             for j, (low, high) in enumerate(config.JOINT_LIMITS.values()):
                 spin = QDoubleSpinBox(); spin.setRange(low, high); spin.setDecimals(2); spin.setSuffix(" °")
                 spin.setButtonSymbols(QDoubleSpinBox.NoButtons); spin.setAccessibleName(f"Pose {index + 1} J{j + 1}")
                 spin.setValue(joints[j] if joints else 0.0)
-                g.addWidget(QLabel(f"J{j + 1}"), 1 + j // 3, (j % 3) * 2)
-                g.addWidget(spin, 1 + j // 3, (j % 3) * 2 + 1)
+                g.addWidget(QLabel(f"J{j + 1}"), 2 + j // 2, (j % 2) * 2)
+                g.addWidget(spin, 2 + j // 2, (j % 2) * 2 + 1)
                 spins.append(spin)
-            v.addWidget(box)
+            v.addLayout(g)
             button = QPushButton()  # Coloured by _paint_move_buttons.
             button.setMinimumWidth(40)
             button.setProperty("defined", joints is not None)
@@ -507,10 +538,8 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
                                         self.set_pose(i, self.snapshot.joints[:6]))
             button.clicked.connect(lambda _=False, i=index: self.go_to_pose(i))
             self._refresh_pose_button(index)
-        v.addStretch()
-        self._connection_grid.addLayout(buttons, 2, 0, 1, 5)  # Under Simulate / Execute and the IP.
-        self.poses_page = page
-        self.tabs.addTab(page, self.tr("Poses"))
+        self._connection_grid.addLayout(buttons, 1, 0, 1, 5)  # Under Simulate / Execute.
+        self.poses_box = self.poses_page = page  # Shown on the Settings tab (_settings_tab).
 
     def _pose_edited(self, index):
         self.pose_buttons[index].setProperty("defined", True)
@@ -525,7 +554,7 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
                                       "Execute moves the robot. Always a PTP (joint) move at the Motion box Speed.").format(name=button.text(),
                                                                                               angles=angles))
         else:
-            button.setToolTip(self.tr("Not set yet: set it on the Poses tab."))
+            button.setToolTip(self.tr("Not set yet: set it on the Settings tab (Poses)."))
         if hasattr(self, "test_tab"):  # Built: refresh the enabled state.
             self._update_controls()
 
@@ -586,7 +615,7 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
     def show_simulated_pose(self, joints):
         """A simulation's pose (Simulate moves, Points, Self-motion, plotter Simulate) in the
         Angles & target joint and X/Y/Z values while it plays. Display only: nothing is sent,
-        Jog does not follow, and end_simulated_pose() puts the target back."""
+        Jog does not follow, and end_simulated_pose() puts the target back (or keeps this pose)."""
         if self._simulated_target is None:
             self._simulated_target = [s.value() for s in self.joint_spins]
         self.robot_view.set_target(list(joints))  # Unrounded: the 3D view follows the exact pose.
@@ -596,9 +625,14 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
             self._sync_slider(slider, spin.value())
         self._sync_xyz_from_target()
 
-    def end_simulated_pose(self):
-        """A simulation ended: Angles & target and the target robot show the target again."""
+    def end_simulated_pose(self, keep=False):
+        """A simulation ended: Angles & target and the target robot show the target again.
+        `keep` (Stop pressed, 2026-12-14): the target stays where the simulation stopped, as
+        the real arm does."""
         saved, self._simulated_target = self._simulated_target, None
+        if keep and saved is not None:
+            self._show_joint_target([s.value() for s in self.joint_spins])  # The simulated pose.
+            return
         if saved is not None:
             for spin, slider, value in zip(self.joint_spins, self.joint_sliders, saved):
                 with QSignalBlocker(spin):
@@ -862,6 +896,23 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
             self.connect_robot()
     def connect_robot(self): self.clear_state();self.set_status("Connecting");self.connect_requested.emit(self.ip.text().strip(),self.port.value(),self.rate.value())
     def disconnect_robot(self): self.set_status("Disconnecting");self.disconnect_requested.emit()
+    @staticmethod
+    def _show_switch(button, on, pending, color, texts, tips):
+        """A Settings switch button: its text and colour show the state (on: `color`; off or not
+        known: plain); "…" while a request is under way. A click switches it."""
+        state = 2 if on is None else 0 if on else 1
+        button.setText(texts[state] + ("…" if pending else ""))
+        button.setToolTip(tips[state])
+        paint_button(button, color if on else None, keep_when_disabled=True)
+
+    def _motors_on(self):
+        m = self.snapshot.motion if self.have_state and self.snapshot else None
+        return None if m is None else m.motors_on
+
+    def _robs_slave_running(self):
+        m = self.snapshot.motion if self.have_state and self.snapshot else None
+        return None if m is None else m.robs_slave_running
+
     def request_slave(self, enabled):
         self.start_pending=True;self._update_controls();self.robs_slave_requested.emit(enabled)
     def request_motor(self,on):
@@ -880,7 +931,7 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
                 # (it used to start a plot instead; code review 2026-12-10).
                 self.stop()
             elif self._preview_move is not None:
-                self._stop_preview()  # Go to start playing in Simulate.
+                self._stop_preview(keep=True)  # Go to start playing in Simulate.
             elif plotter.sim is not None or self.simulate_mode.isChecked():
                 plotter.simulate_or_stop()
             else:
@@ -888,7 +939,7 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
             self._update_controls()
             return
         if self._preview_move is not None:
-            self._stop_preview()
+            self._stop_preview(keep=True)  # Stop: the target stays where it stopped.
         elif self.sequence is not None or self.move_pending or (
                 self.snapshot and self.snapshot.motion and self.snapshot.motion.moving):
             self.stop()
@@ -1063,11 +1114,28 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         motion_tab = self.tabs.currentWidget() in (self.joint_page, getattr(self, "points_page", None))
         self.path_type.setEnabled(motion_tab and not busy and not moving and not running_any)
         on_self_motion = self.tabs.currentWidget() is self.self_motion
-        self.speed.setEnabled(motion_tab or on_self_motion)  # Self-motion uses them, always Linear.
-        self.acceleration.setEnabled(motion_tab or on_self_motion)
+        # Speed and acceleration: always editable (2026-12-14); used by jogging targets, Points, poses and
+        # Self-motion; the Plotter has its own.
         executing = self.execute_mode.isChecked()
         self._show_execute_state(moving)
         self.copy_actual.setEnabled(self.have_state and not busy)
+        motors, slave = self._motors_on(), self._robs_slave_running()
+        switching = self._robot_step is not None  # Execute / Simulate is switching them already.
+        self._show_switch(self.motor_button, motors, self.motor_pending, MOVE_COLORS["execute"],
+                          (self.tr("Motors ON"), self.tr("Motors OFF"), self.tr("Motors —")),
+                          (self.tr("The motors are on. Click to turn them off (the arm must be still)."),
+                           self.tr("The motors are off. Click to turn them on (needs RobSlave running and the "
+                                   "arm still)."),
+                           self.tr("Motors: state not known yet (connect first).")))
+        self._show_switch(self.slave_button, slave, self.start_pending, MOVE_COLORS["simulate"],
+                          (self.tr("RobSlave running"), self.tr("RobSlave stopped"), self.tr("RobSlave —")),
+                          (self.tr("RobSlave is running on the controller. Click to stop it (the motors must be "
+                                   "off and the arm still)."),
+                           self.tr("RobSlave is stopped. Click to start it on the controller."),
+                           self.tr("RobSlave: state not known yet (connect first).")))
+        free = connected and self.have_state and not busy and not switching
+        self.motor_button.setEnabled(free and motors is not None and slave is True and (motors or not moving))
+        self.slave_button.setEnabled(free and slave is not None and not moving and (not slave or motors is False))
         stopping = connected and (self.move_pending or moving or running_any)
         collision_blocked = self.self_collision_guard.isChecked() and bool(
             self._collision_pairs or self._collision_check_error)
@@ -1120,16 +1188,15 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
             self._paint_move_buttons()
 
     def move_buttons(self):
-        """Every button that moves the arm (simulated or real), with its style arguments."""
-        buttons = [(self.execute, {}), *((b, {}) for b in self.pose_buttons),
-                   *((b, {"radius": 4}) for b in (self.go_point, self.run_points, self.cycle_points))]
-        buttons += [(b, {"radius": 3, "padding": "0px"}) for row in self.axis_rows for b in row.step_buttons]
+        """Every button that moves the arm (simulated or real)."""
+        buttons = [self.execute, *self.pose_buttons, self.go_point, self.run_points, self.cycle_points]
+        buttons += [b for row in self.axis_rows for b in row.step_buttons]
         if hasattr(self, "plotter"):
-            buttons.append((self.plotter.start_button, {"radius": 4}))
-            buttons += [(b, {"radius": 3, "padding": "0px"}) for b in self.plotter.pen_row.step_buttons]
-        buttons += [(b, {"radius": 4}) for b in self.self_motion.move_buttons()]
+            buttons.append(self.plotter.start_button)
+            buttons += self.plotter.pen_row.step_buttons
+        buttons += self.self_motion.move_buttons()
         if hasattr(self, "test_tab"):
-            buttons += [(b, {"radius": 4}) for b in self.test_tab.move_buttons()]
+            buttons += self.test_tab.move_buttons()
         return buttons
 
     def _paint_move_buttons(self):
@@ -1137,12 +1204,9 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         on the Motion box button and the Self-motion button, which keep the mode colour."""
         kind = "execute" if self.execute_mode.isChecked() else "simulate"
         coloured_stop = (self.execute, *self.self_motion.move_buttons())
-        for button, options in self.move_buttons():
+        for button in self.move_buttons():
             stop = button.text() == self.tr("Stop") and button not in coloured_stop
-            key = "" if stop else f"{kind} {sorted(options.items())}"
-            if button.property("move_style") != key:
-                button.setProperty("move_style", key)
-                button.setStyleSheet("" if stop else move_button_style(kind, **options))
+            paint_button(button, None if stop else MOVE_COLORS[kind])
 
     def closeEvent(self,event):
         self.plotter.stop_simulation()

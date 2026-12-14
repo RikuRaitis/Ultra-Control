@@ -1,6 +1,7 @@
 import os
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+import dataclasses
 import io
 import json
 import math
@@ -227,26 +228,32 @@ class PlotterTabTests(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.svg = Path(self.directory.name) / "square.svg"
         self.svg.write_bytes(SQUARE_SVG)
-        with patch.object(config, "PLOTTER_FILE", "", create=True), \
-                patch.object(config, "VIEW_ITEMS", default_styles(), create=True), \
-                patch.object(config, "PLOTTER_DRAWING", None, create=True), \
-                patch.object(config, "PLOTTER_CONTINUOUS", False, create=True), \
-                patch.object(config, "PLOTTER_RETURN_TO_START", True, create=True), \
-                patch.object(config, "PLOTTER_SHOW_SEARCH", False, create=True), \
-                patch.object(config, "PLOTTER_SIMPLIFY_MM", 0.2, create=True), \
-                patch.object(config, "PLOTTER_STOP_AT_CORNERS", False, create=True), \
-                patch.object(config, "PLOTTER_SHARP_CORNER_DEG", 40.0, create=True), \
-                patch.object(config, "PLOTTER_DRAW_SPEED_MM_S", 800.0, create=True), \
-                patch.object(config, "PLOTTER_SAME_SPEED", False, create=True), \
-                patch.object(config, "PLOTTER_SPEED_UNITS", "mm/s", create=True), \
-                patch.object(config, "PLOTTER_FREE_CURVES", True, create=True), \
-                patch.object(config, "PLOTTER_ARC_MOVES", True, create=True), \
-                patch.object(config, "PLOTTER_LINE_MOVES", True, create=True), \
-                patch.object(config, "PLOTTER_TURN_PEN", False, create=True), \
-                patch.object(config, "PLOTTER_SKIP_UNREACHABLE", False, create=True), \
-                patch.object(config, "PLOTTER_TRAVEL_SPEED_MM_S", 800.0, create=True), \
-                patch.object(config, "PLOTTER_ACCELERATION_MM_S2", 2500.0, create=True), \
-                patch.object(config, "PLOTTER_PLACEMENT", {"x": 300, "y": 0, "z": 50}, create=True):
+        settings = {  # Fixed values, so the user's settings.json does not leak into the tests.
+            "PLOTTER_FILE": "",
+            "VIEW_ITEMS": default_styles(),
+            "PLOTTER_DRAWING": None,
+            "PLOTTER_CONTINUOUS": False,
+            "PLOTTER_RETURN_TO_START": True,
+            "PLOTTER_SHOW_SEARCH": False,
+            "PLOTTER_SIMPLIFY_MM": 0.2,
+            "PLOTTER_STOP_AT_CORNERS": False,
+            "PLOTTER_CORNER_ROUNDING": False,
+            "PLOTTER_CORNER_PASS_N": 3,
+            "PLOTTER_CORNER_PASS_ALL": False,
+            "PLOTTER_SHARP_CORNER_DEG": 40.0,
+            "PLOTTER_DRAW_SPEED_MM_S": 800.0,
+            "PLOTTER_SAME_SPEED": False,
+            "PLOTTER_SPEED_UNITS": "mm/s",
+            "PLOTTER_FREE_CURVES": True,
+            "PLOTTER_ARC_MOVES": True,
+            "PLOTTER_LINE_MOVES": True,
+            "PLOTTER_TURN_PEN": False,
+            "PLOTTER_SKIP_UNREACHABLE": False,
+            "PLOTTER_TRAVEL_SPEED_MM_S": 800.0,
+            "PLOTTER_ACCELERATION_MM_S2": 2500.0,
+            "PLOTTER_PLACEMENT": {"x": 300, "y": 0, "z": 50},
+        }
+        with patch.multiple(config, create=True, **settings):
             self.window = UltraWindow(MockRobotClient(), mock=True)
             self.window.execute_mode.setChecked(True)  # Tests drive the mock robot.
         self.window.resize(1200, 800)
@@ -334,6 +341,10 @@ class PlotterTabTests(unittest.TestCase):
         self.assertFalse(plotter.generate_button.isEnabled())
         plotter.load_file(str(self.svg))
         self.assertIn("1 lines, 20.0 × 10.0 mm", plotter.file_label.text())
+        self.assertEqual(plotter.file_edit.text(), str(self.svg))  # The path, with Browse beside it.
+        plotter.file_edit.setText(str(self.svg) + ".missing")
+        plotter.file_edit.returnPressed.emit()  # A path that does not exist: not loaded, the field shows the file.
+        self.assertEqual(plotter.file_edit.text(), str(self.svg))
         self.assertTrue(view.plotter_items["drawing"].visible())
         np.testing.assert_allclose(view.plotter_items["outline"].pos[0] * 1000, [290, -5, 50], atol=1e-3)
         self.assertFalse(plotter.can_simulate())
@@ -376,13 +387,45 @@ class PlotterTabTests(unittest.TestCase):
         np.testing.assert_allclose(shown, [view.target[n] for n in names], atol=0.006)
         self.assertGreater(np.abs(np.array(shown) - target).max(), 0.1)
         np.testing.assert_allclose([s.value() for s in self.window.xyz], view.target_tcp_mm(), atol=0.06)
+        self.window.preview_rate = 20.0
         self.wait_for(lambda: plotter.sim is None, timeout=20)
-        np.testing.assert_allclose([s.value() for s in self.window.joint_spins], target, atol=1e-9)
         self.assertTrue(plotter.progress.isHidden())
         self.assertEqual(plotter.track_status.text(),
                          f"Simulation complete in {plotter.timeline.total_s:.1f} s (estimated plot time).")
         self.assertTrue(view.plotter_items["sim_trail"].visible())
-        np.testing.assert_allclose([view.target[n] for n in names], target, atol=1e-9)
+        # The target stays at the plot's end; the square ends above its start, so (as on the robot)
+        # there is no return to play (2026-12-14).
+        self.assertIsNone(self.window._preview_move)
+        end = plotter.solution.joints[-1]
+        np.testing.assert_allclose([s.value() for s in self.window.joint_spins], end, atol=0.006)  # Field precision.
+        # A plot that ends elsewhere: Return to start plays the way back at Travel speed, not a jump.
+        solution = plotter.solution
+        joints = np.array(solution.joints, dtype=float); joints[-1][0] += 10.0
+        plotter.solution = dataclasses.replace(solution, joints=joints)
+        try:
+            plotter._simulate_return()
+            self.assertIsNotNone(self.window._preview_move)
+            np.testing.assert_allclose(self.window._preview_move["planned"][0][0][0], joints[-1], atol=0.01)
+            self.wait_for(lambda: self.window._preview_move is None, timeout=30)
+        finally:
+            plotter.solution = solution
+        start = plotter.robot_moves(plotter.solution)[0].joints
+        np.testing.assert_allclose([s.value() for s in self.window.joint_spins], start, atol=0.006)
+        np.testing.assert_allclose([view.target[n] for n in names], start, atol=0.006)
+        target = list(start)
+        # Stop: the target stays where the simulation stopped, as the real arm does (2026-12-14).
+        plotter.sim_rate = 1
+        self.window.execute.click()
+        self.assertIsNotNone(plotter.sim)
+        plotter.sim["t"] = plotter.timeline.total_s / 2
+        plotter._sim_step()
+        stopped = [s.value() for s in self.window.joint_spins]
+        self.window.execute.click()  # Stop.
+        self.assertIsNone(plotter.sim)
+        self.assertEqual(plotter.track_status.text(), "Simulation stopped.")
+        np.testing.assert_allclose([s.value() for s in self.window.joint_spins], stopped, atol=1e-9)
+        np.testing.assert_allclose([view.target[n] for n in names], stopped, atol=1e-6)
+        self.assertGreater(np.abs(np.array(stopped) - target).max(), 0.1)
         # Changing the placement drops the track.
         plotter.place_spins["x"].setValue(310)
         self.assertIsNone(plotter.solution)
@@ -595,6 +638,61 @@ class PlotterTabTests(unittest.TestCase):
         saved = plotter.settings()
         self.assertEqual((saved["PLOTTER_SIMPLIFY_MM"], saved["PLOTTER_STOP_AT_CORNERS"],
                           saved["PLOTTER_SHARP_CORNER_DEG"]), (0.3, True, 95))
+
+    def test_corner_rounding_settings(self):
+        plotter = self.plotter
+        self.assertFalse(plotter.corner_rounding.isChecked())  # Off by default.
+        self.assertFalse(plotter.corner_rounding.isEnabled())  # Needs Blend moves.
+        self.assertFalse(plotter.corner_pass.isEnabled())
+        plotter.continuous.setChecked(True)
+        set_curve_mode(plotter, "line")
+        plotter.load_file(str(self.svg))
+        plotter.generate_track()
+        self.wait_for(lambda: plotter.worker is None)
+        on_paper = lambda: [m.blend for m in plotter.robot_moves(plotter.solution)  # noqa: E731
+                            if m.drawing and plotter.track.down[m.point_index]][:-1]
+        plotter.corner_stops.setChecked(True)
+        plotter.corner_rounding.setChecked(True)
+        self.assertFalse(plotter.corner_stops.isEnabled())  # Corner rounding replaces the stops.
+        self.assertTrue(plotter.corner_pass.isEnabled() and plotter.sharp_corner.isEnabled())
+        plotter.corner_pass.setValue(2.0)  # mm: the nearest step is @6 (2.12 mm).
+        self.assertEqual(plotter.corner_pass_n.text(), "@6")
+        plotter._snap_corner_pass()
+        self.assertAlmostEqual(plotter.corner_pass.value(), 2.12)
+        self.assertEqual(set(on_paper()), {6})  # The square's 90° corners: @6.
+        plotter.sharp_corner.setValue(95)  # No longer sharp: pass motion @P.
+        self.assertEqual(set(on_paper()), {True})
+        plotter.corner_pass_scope.setCurrentIndex(1)  # Every join.
+        self.assertFalse(plotter.sharp_corner.isEnabled())
+        self.assertEqual(set(on_paper()), {6})
+        saved = plotter.settings()
+        self.assertEqual((saved["PLOTTER_CORNER_ROUNDING"], saved["PLOTTER_CORNER_PASS_N"],
+                          saved["PLOTTER_CORNER_PASS_ALL"]), (True, 6, True))
+        plotter.continuous.setChecked(False)  # Without blending every move stops.
+        self.assertFalse(any(on_paper()))
+        self.assertFalse(plotter.corner_pass.isEnabled())
+
+    def test_corner_rounding_reaches_the_mock_robot(self):
+        # The numeric pass travels through the run engine, the signals and the worker to the client.
+        window, plotter = self.window, self.plotter
+        window.self_collision_guard.setChecked(False)
+        window.speed.setValue(100)
+        plotter.continuous.setChecked(True)
+        plotter.corner_rounding.setChecked(True)
+        plotter.corner_pass.setValue(5 * 0.354)
+        set_curve_mode(plotter, "line")
+        plotter.load_file(str(self.svg))
+        window.connection_button.click()
+        self.wait_for(lambda: window.have_state, timeout=10)
+        plotter.generate_track()
+        self.wait_for(lambda: plotter.worker is None)
+        plotter.start_button.click()
+        self.wait_for(lambda: window.sequence is None, timeout=60)
+        window.client.passes.clear()
+        plotter.plot_or_stop()
+        self.wait_for(lambda: window.sequence is None, timeout=120)
+        self.assertRegex(plotter.track_status.text(), r"^Plot complete in")
+        self.assertEqual(window.client.passes.count(5), 3)  # The square's three corners before its end.
 
     def test_drawing_is_stored_in_settings_and_restored_without_the_file(self):
         self.plotter.load_file(str(self.svg))

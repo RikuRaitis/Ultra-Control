@@ -275,7 +275,7 @@ class SelfMotionTab(QWidget):
         window = self.window
         self.running = False
         if window._preview_move is not None:
-            window._stop_preview()
+            window._stop_preview(keep=True)  # The target stays where it stopped, as the real arm does.
         if window.sequence is not None and window.sequence["kind"] == KIND:
             window.stop()  # Execute: halts the arm; the engine reports the end.
         else:

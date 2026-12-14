@@ -12,9 +12,11 @@ from pathlib import Path
 import numpy as np
 from PySide6.QtCore import QThread, QTimer, Qt, Signal, QSignalBlocker
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QGridLayout,
-                               QGroupBox, QHBoxLayout, QLabel, QMessageBox, QPushButton,
+                               QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton, QSpinBox,
                                QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
+from ..robot.denso_client import CORNER_PASS_MM_PER_N, MAX_PASS_N, pass_text
+from .form_grid import align_columns
 from .. import config
 from .axis_row import JOG_STEPS, AxisRow
 from .plot_progress import PlotProgressOverlay
@@ -251,8 +253,11 @@ class PlotterTab(QWidget):
 
     def _pairs(self, grid, pairs, start_row=0):
         """Two label + widget pairs per row (a compact settings grid)."""
-        for index, (label, widget) in enumerate(pairs):
+        for index, item in enumerate(pairs):
             row, column = start_row + index // 2, (index % 2) * 2
+            if item is None:
+                continue  # An empty place.
+            label, widget = item
             if label is None:
                 grid.addWidget(widget, row, column, 1, 2)
             else:
@@ -266,9 +271,20 @@ class PlotterTab(QWidget):
         file_box.setToolTip(self.tr(
             "Drawing center in robot coordinates, its rotation about Z and its scale. In the 3D view: "
             "Shift + drag moves the drawing, Shift + right-drag rotates it, Shift + wheel scales it."))
-        self.load_button = QPushButton(self.tr("Load SVG / DXF…"))
+        # Drawing file: its path (Enter loads a typed or pasted path) and Browse; the drawing's size
+        # on the next row (2026-12-14, replaced the Load SVG / DXF button).
+        self.file_edit = QLineEdit()
+        self.file_edit.setPlaceholderText(self.tr("SVG or DXF file"))
+        self.file_edit.setAccessibleName("Drawing file")
+        self.file_edit.setToolTip(self.tr("The drawing's file. Type or paste a path and press Enter to load it."))
+        self.file_edit.setMinimumWidth(60)
+        self.load_button = QPushButton(self.tr("Browse…"))
+        self.load_button.setToolTip(self.tr("Choose an SVG or DXF drawing"))
+        file_row = QHBoxLayout(); file_row.setContentsMargins(0, 0, 0, 0)
+        file_row.addWidget(self.file_edit, 1); file_row.addWidget(self.load_button)
         self.file_label = QLabel(self.tr("No drawing loaded")); self.file_label.setWordWrap(True)
-        g.addWidget(self.load_button, 0, 0, 1, 2); g.addWidget(self.file_label, 0, 2, 1, 2)
+        g.addWidget(QLabel(self.tr("Drawing")), 0, 0); g.addLayout(file_row, 0, 1, 1, 3)
+        g.addWidget(self.file_label, 1, 0, 1, 4)
         layout.addWidget(file_box)
 
         saved = getattr(config, "PLOTTER_PLACEMENT", {}) or {}
@@ -308,10 +324,10 @@ class PlotterTab(QWidget):
                                           "values give fewer, longer moves and a steadier pen; 0 keeps every point."))
         self._pairs(g, (("X", self.place_spins["x"]), ("Y", self.place_spins["y"]),
                         (self.tr("Rotation"), self.place_spins["rz"]), (self.tr("Scale"), self.scale),
-                        (self.tr("Tolerance"), self.tolerance), (self.tr("Pen axis"), self.pen_axis)), start_row=1)
+                        (self.tr("Tolerance"), self.tolerance), (self.tr("Pen axis"), self.pen_axis)), start_row=2)
 
         # Paper height, given by hand (Touch off set it from the pen until 2026-12-11).
-        g.addWidget(self.z_row, 4, 0, 1, 4)
+        g.addWidget(self.z_row, 5, 0, 1, 4)
         # Pen Z: the pen tip's Z target, as the Cartesian Z row on the Angles & target tab (with
         # the jog steps); used to lower the pen onto the paper before Calibrate.
         name = self.tr("Pen Z")
@@ -326,9 +342,15 @@ class PlotterTab(QWidget):
             "Lower the pen onto the paper (Pen Z or its jog steps), then press: the tool offset along the pen "
             "axis (Tool tab) is set so that the pen tip is at the paper height (actual robot when connected, "
             "otherwise the target), and the pen axis to the tool axis that points into the paper."))
+        # Two rows, to keep the panel narrow (2026-12-14): "Pen Z" and Calibrate, then the row's
+        # slider, value and jog steps.
+        label = self.pen_row.name_label
+        self.pen_row.layout().removeWidget(label)
+        label.setMinimumWidth(0); label.setMaximumWidth(16777215)
         c = QHBoxLayout()
-        c.addWidget(self.pen_row, 1); c.addWidget(self.calibrate_button)
-        g.addLayout(c, 5, 0, 1, 4)
+        c.addWidget(label); c.addStretch(1); c.addWidget(self.calibrate_button)
+        g.addLayout(c, 6, 0, 1, 4)
+        g.addWidget(self.pen_row, 7, 0, 1, 4)
         self._syncing_pen = False
 
         self.travel_lift = self._spin(0, 100, float(getattr(config, "PLOTTER_TRAVEL_LIFT_MM", 5.0)), " mm",
@@ -416,8 +438,9 @@ class PlotterTab(QWidget):
             "solved waypoints are drawn in turquoise and the first unreachable one in red. First every angle "
             "gets a quick check of the move targets; the one with the least wrist travel is then solved at "
             "every waypoint. Much slower than normal."))
-        t.addWidget(self.generate_button, 0, 0); t.addWidget(self.start_button, 0, 1)
-        t.addWidget(plot_box, 1, 0, 1, 2)
+        # Speeds first, the buttons at the bottom of the box (2026-12-14).
+        t.addWidget(plot_box, 0, 0, 1, 2)
+        t.addWidget(self.generate_button, 1, 0); t.addWidget(self.start_button, 1, 1)
         # Toolpath messages (status, pen-angle search, plot time estimate) go to the status bar
         # and the log file; the latest stays readable in these (hidden) lines.
         self.track_status = StatusLine(self.window.message, self.tr("Load a drawing to start."))
@@ -439,6 +462,41 @@ class PlotterTab(QWidget):
             "Off (normal): the pen keeps moving through every join on the paper; the controller rounds "
             "sharp corners a little (more at higher speed). On: the arm stops at corners sharper than the "
             "Sharp corner angle, exact but slower. Pen down and pen up always stop. Used with Blend moves."))
+        # Corner rounding (2026-12-14, for testing on the robot): DENSO numeric pass @n at sharp
+        # corners instead of a stop or @P: the arm blends from n mm before the corner and passes
+        # about 0.354 × n mm from a 90° corner (T10, 2026-12-08, linear moves at 10%).
+        self.corner_rounding = QCheckBox(self.tr("Corner rounding"))
+        self.corner_rounding.setChecked(bool(getattr(config, "PLOTTER_CORNER_ROUNDING", False)))
+        self.corner_rounding.setToolTip(self.tr(
+            "Off (normal): sharp corners blend with pass motion @P (or stop, with Stop at sharp corners). On: "
+            "they are sent with DENSO numeric pass @n: the arm starts the blend n mm before the corner and "
+            "keeps closer to it, without stopping (no ink dot). Works on lines, arcs and free curves (T20, "
+            "2026-12-14)."))
+        # Pass in mm (2026-12-14): how far the pen passes from a 90° corner, in steps of one n
+        # (0.354 mm, T10; on paper 1.0 mm at @3 and 3.5 mm at @10). Saved as n.
+        n = min(max(int(getattr(config, "PLOTTER_CORNER_PASS_N", 3)), 1), MAX_PASS_N)
+        self.corner_pass = self._spin(CORNER_PASS_MM_PER_N, CORNER_PASS_MM_PER_N * MAX_PASS_N,
+                                      n * CORNER_PASS_MM_PER_N, " mm", decimals=2, step=CORNER_PASS_MM_PER_N,
+                                      name="Corner rounding")
+        self.corner_pass.setToolTip(self.tr(
+            "How far the pen passes from a 90° corner, in steps of 0.35 mm (DENSO numeric pass @n, n = 1–100; "
+            "measured on paper at 10%: 1.0 mm at @3, 3.5 mm at @10). 0.35 mm (@1) is the smallest the "
+            "controller takes. Plain blending (Corner rounding off) passed 1.4 mm from the corner at 10%."))
+        self.corner_pass.editingFinished.connect(self._snap_corner_pass)
+        self.corner_pass_n = QLabel()
+        self.corner_pass_n.setToolTip(self.tr("The numeric pass sent to the controller"))
+        self.corner_pass_box = QWidget(); box_row = QHBoxLayout(self.corner_pass_box)
+        box_row.setContentsMargins(0, 0, 0, 0)
+        box_row.addWidget(self.corner_pass, 1); box_row.addWidget(self.corner_pass_n)
+        self.corner_pass_scope = QComboBox()
+        self.corner_pass_scope.addItem(self.tr("Sharp corners"), False)
+        self.corner_pass_scope.addItem(self.tr("Every join"), True)
+        self.corner_pass_scope.setCurrentIndex(1 if getattr(config, "PLOTTER_CORNER_PASS_ALL", False) else 0)
+        self.corner_pass_scope.setAccessibleName("Corner rounding at")
+        self.corner_pass_scope.setToolTip(self.tr(
+            "Sharp corners: @n only where the drawing turns more than Sharp corner; gentler joins keep @P. "
+            "Every join: @n at every join on the paper (also between the parts of a free curve)."))
+        self._show_corner_pass()
         # Move types: one checkbox per robot move. Settings from before the checkboxes kept one
         # PLOTTER_CURVES mode ("spline", "arc" or "line"); it is read when the new ones are missing.
         old_mode = getattr(config, "PLOTTER_CURVES", "spline")
@@ -485,14 +543,17 @@ class PlotterTab(QWidget):
         self.return_to_start.setChecked(bool(getattr(config, "PLOTTER_RETURN_TO_START", True)))
         self.return_to_start.setToolTip(self.tr(
             "On (normal): after the last line the arm makes a joint move back to the start position, at the "
-            "safe height above the first line. Not in the estimated plot time or the simulation."))
+            "safe height above the first line. Not in the estimated plot time; Simulate plays it after the plot at "
+            "Travel speed."))
         self._pairs(a, ((self.tr("Pen-up height"), self.travel_lift), (self.tr("Safe height"), self.start_lift),
                         (self.tr("Tilt X"), self.place_spins["rx"]), (self.tr("Tilt Y"), self.place_spins["ry"]),
                         (self.tr("Sharp corner"), self.sharp_corner), (None, self.corner_stops),
+                        (None, self.corner_rounding), (self.tr("Corner distance"), self.corner_pass_box),
+                        (self.tr("Apply at"), self.corner_pass_scope), None,
                         (None, self.continuous), (None, self.return_to_start),
                         (None, self.show_search), (None, self.turn_pen), (None, self.skip_unreachable),
                         (None, self.commands_button)))
-        a.addWidget(QLabel(self.tr("Move types")), 6, 0); a.addWidget(self.curves, 6, 1, 1, 3)
+        a.addWidget(QLabel(self.tr("Move types")), 8, 0); a.addWidget(self.curves, 8, 1, 1, 3)
         layout.addWidget(self.advanced)
         self.continuous.toggled.connect(lambda *_: self._update_buttons())
         for widget in (self.draw_speed, self.travel_speed, self.plot_acceleration):
@@ -502,16 +563,23 @@ class PlotterTab(QWidget):
         self.sharp_corner.valueChanged.connect(
             lambda *_: self.invalidate_track() if self.curve_mode() == "spline"
             else self.show_moves() if self.solution is not None else None)
-        for box in (self.continuous, self.corner_stops):
+        for box in (self.continuous, self.corner_stops, self.corner_rounding):
             box.toggled.connect(lambda *_: self.show_moves() if self.solution is not None else None)
             box.toggled.connect(lambda *_: self._update_buttons())
+        self.corner_pass.valueChanged.connect(lambda *_: self._show_corner_pass())
+        for signal in (self.corner_pass.valueChanged, self.corner_pass_scope.currentIndexChanged):
+            signal.connect(lambda *_: self.show_moves() if self.solution is not None else None)
+        self.corner_pass_scope.currentIndexChanged.connect(lambda *_: self._update_buttons())
         self.setup_boxes = (file_box, plot_box, self.advanced)  # Locked while plotting.
+        # Labels and fields start at the same place in every box.
+        align_columns([g, q, a])
         layout.addStretch()
         self.pen_row.spin.valueChanged.connect(self._pen_z_changed)
         self.pen_row.step_requested.connect(lambda step: self.window.jog_step(self.window.xyz_rows[2], step))
         self.pen_row.reset_requested.connect(self.window.xyz_rows[2].reset_requested.emit)
 
         self.load_button.clicked.connect(lambda: self.load_file())
+        self.file_edit.returnPressed.connect(self._file_typed)
         self.calibrate_button.clicked.connect(self.calibrate_pen)
         for spin in (*self.place_spins.values(), self.scale):
             spin.valueChanged.connect(self._placement_changed)
@@ -560,10 +628,33 @@ class PlotterTab(QWidget):
             "How far the robot's lines and arcs may deviate from the drawing. Larger values give fewer, "
             "longer moves and a steadier pen; 0 keeps every point.")
 
+    def corner_pass_value(self):
+        """(n, at every join) for Corner rounding, or (None, False) when it is off."""
+        if not (self.continuous.isChecked() and self.corner_rounding.isChecked()):
+            return None, False
+        return self.corner_pass_n_value(), bool(self.corner_pass_scope.currentData())
+
+    def corner_pass_n_value(self):
+        """The numeric pass n for the Pass field's mm (nearest step, 1–MAX_PASS_N)."""
+        return min(max(round(self.corner_pass.value() / CORNER_PASS_MM_PER_N), 1), MAX_PASS_N)
+
+    def _snap_corner_pass(self):
+        """A typed value goes to the nearest step the controller can do."""
+        snapped = round(self.corner_pass_n_value() * CORNER_PASS_MM_PER_N, 2)
+        if abs(self.corner_pass.value() - snapped) > 1e-6:
+            self.corner_pass.setValue(snapped)
+
+    def _show_corner_pass(self):
+        self.corner_pass_n.setText(f"@{self.corner_pass_n_value()}")
+
     def robot_moves(self, solution):
         # Moves still split at sharp corners (build_track); without corner stops they all blend.
-        corner = self.sharp_corner.value() if self.corner_stops.isChecked() else 180.0
-        return robot_moves(self.track, solution, continuous=self.continuous.isChecked(), max_corner_deg=corner)
+        # Corner rounding sends @n at sharp corners (or every join) instead.
+        n, every_join = self.corner_pass_value()
+        sharp = not every_join if n is not None else self.corner_stops.isChecked()  # Rounding replaces stops.
+        corner = self.sharp_corner.value() if sharp else 180.0
+        return robot_moves(self.track, solution, continuous=self.continuous.isChecked(), max_corner_deg=corner,
+                           corner_pass=n, pass_all=every_join)
 
     # ----- Drawing and placement -----
     def placement(self):
@@ -596,9 +687,29 @@ class PlotterTab(QWidget):
             return
         if self._set_drawing(Path(path).name, data, quiet):
             self.file_path = str(path)
+            self._show_file()
             if len(data) > MAX_STORED_BYTES:
                 self.window.message(f"Drawing is larger than {MAX_STORED_BYTES // 1_000_000} MB; "
                                     "only its file path is saved in settings")
+
+    def _file_typed(self):
+        """Enter in the file field: load that path (a changed one), or show the current file again."""
+        text = self.file_edit.text().strip().strip('"')
+        if text and text != self.file_path:
+            if Path(text).is_file():
+                self.load_file(text)
+            else:
+                self.window.message(f"Drawing file not found: {text}")
+        self._show_file()
+
+    def _show_file(self):
+        """The file field shows the drawing's path (only its name when restored from settings without it)."""
+        name = self.drawing.name if self.drawing is not None else ""
+        shown = self.file_path if self.file_path and Path(self.file_path).name == name else name
+        self.file_edit.setText(shown)
+        self.file_edit.setCursorPosition(len(shown))  # The file name end stays in view.
+        self.file_edit.setToolTip(shown or self.tr("The drawing's file. Type or paste a path and press Enter "
+                                                   "to load it."))
 
     def _restore_drawing(self):
         """Load the drawing saved in settings; older settings only have the file path."""
@@ -611,6 +722,7 @@ class PlotterTab(QWidget):
                 self.window.message(f"Saved drawing could not be restored: {exc}")
             else:
                 self._set_drawing(stored["name"], data, quiet=True)
+                self._show_file()
                 return
         if self.file_path and Path(self.file_path).is_file():
             self.load_file(self.file_path, quiet=True)
@@ -687,7 +799,12 @@ class PlotterTab(QWidget):
 
     def calibrate_pen(self):
         """The pen touches the paper: set the tool offset along the pen axis so that the pen tip
-        is at the paper height, and the pen axis to the tool axis that points into the paper."""
+        is at the paper height, and the pen axis to the tool axis that points into the paper. The
+        tool's part marked Moved by Calibrate (Tool tab) moves with the TCP."""
+        blocked = self.window.tool_tab.calibrate_blocked()
+        if blocked:
+            self.window.message("Calibrate: " + blocked, logging.WARNING)
+            return
         source = "live robot" if self.window.snapshot else "target"
         pose = self._tool_pose()
         placement = self.placement()
@@ -707,6 +824,9 @@ class PlotterTab(QWidget):
         spin.setValue(old + above / into_paper[axis] * 1000.0)  # Along the pen axis, into the paper.
         text = (f"Pen calibrated from the {source} pen tip: tool {'XYZ'[axis]} {old:.1f} → {spin.value():.1f} mm "
                 f"(pen tip was {above * 1000:+.1f} mm from the paper height {placement.z:.1f} mm)")
+        moved = self.window.tool_tab.calibration_moved(axis, spin.value() - old)
+        if moved:
+            text += f"; {moved} moved {spin.value() - old:+.1f} mm"
         index = self.pen_axis.findData(axis)
         if index != self.pen_axis.currentIndex():
             self.pen_axis.setCurrentIndex(index)
@@ -1096,7 +1216,7 @@ class PlotterTab(QWidget):
     # ----- Simulation (3D preview only) -----
     def simulate_or_stop(self):
         if self.sim is not None:
-            self.stop_simulation("Simulation stopped.")
+            self.stop_simulation("Simulation stopped.", keep=True)
         else:
             self.start_simulation()
 
@@ -1193,17 +1313,40 @@ class PlotterTab(QWidget):
         self.progress.set_progress(self.tr("Simulation"), elapsed / max(timeline.total_s, 1e-9),
                                    (timeline.total_s - elapsed) / max(self.sim_rate, 1e-9))
         if sim["t"] >= timeline.total_s:
-            self.stop_simulation(f"Simulation complete in {timeline.total_s:.1f} s (estimated plot time).")
+            # The target stays at the plot's end, as the arm does, then returns to the start (2026-12-14).
+            self.stop_simulation(f"Simulation complete in {timeline.total_s:.1f} s (estimated plot time).",
+                                 keep=True)
+            self._simulate_return()
 
-    def stop_simulation(self, text=None):
+    def _simulate_return(self):
+        """Simulate, after the plot: with Return to start, the target travels back to the start
+        on the same moves as on the robot (up, across, down) at Travel speed; nothing is sent."""
+        if not self.return_to_start.isChecked() or self.solution is None:
+            return
+        end = [float(v) for v in self.solution.joints[-1]]
+        start = self.robot_moves(self.solution)[0]
+        if np.abs(np.subtract(start.joints, end)).max() < MIN_MOVE_DEG:
+            return
+        try:
+            legs = self._start_legs(end, start, "return to start")
+        except NoSafeStart as exc:
+            self.window.message(f"No safe way back to the start position: {exc}")
+            return
+        self.window._copy_joint_targets(start.joints)
+        self.window._start_preview([(m.joints, m.path) for m in legs], end, speed=self.speed_percents()[1],
+                                   what="the return to start")
+
+    def stop_simulation(self, text=None, keep=False):
+        """`keep`: Stop pressed, the target stays where the simulation stopped, as the real arm does."""
         if self.sim is None:
             return
         self.sim = None
         self.sim_timer.stop()
         self.progress.hide()
         self.view.clear_plotter_layers("sim_pen")
-        # Angles & target and the target preview show the target the user set again.
-        self.window.end_simulated_pose()
+        # Angles & target and the target preview show the target the user set again (or, on Stop,
+        # where the simulation stopped).
+        self.window.end_simulated_pose(keep=keep)
         if text:
             self.track_status.setText(text)
         self._update_buttons()
@@ -1508,10 +1651,12 @@ class PlotterTab(QWidget):
                 "free_curves": self.free_curves.isChecked(), "arc_moves": self.arc_moves.isChecked(),
                 "line_moves": self.line_moves.isChecked(), "blend_moves": self.continuous.isChecked(),
                 "stop_at_sharp_corners": self.corner_stops.isChecked(),
+                "corner_rounding_n": self.corner_pass_value()[0],
+                "corner_rounding_every_join": self.corner_pass_value()[1],
                 "sharp_corner_deg": self.sharp_corner.value(),
                 "placement": self.placement().as_dict(),
                 "pen_angle_deg": getattr(self.solution, "pen_angle_deg", None),
-                "moves": [{"label": m.label, "path": m.path, "blend": bool(m.blend),
+                "moves": [{"label": m.label, "path": m.path, "blend": bool(m.blend), "pass": pass_text(m.blend),
                            "share": None if shares is None else shares[i]} for i, m in enumerate(moves)],
             }
             folder = save_recording(recording_folder(LOG_DIR / "plots", self.file_path), samples, started,
@@ -1586,10 +1731,15 @@ class PlotterTab(QWidget):
         self.start_button.setEnabled(self.can_simulate() and self.sim is None if simulating else self.can_plot())
         for box in self.setup_boxes:
             box.setEnabled(not plotting)
-        self.corner_stops.setEnabled(not plotting and self.continuous.isChecked())  # Without blending all stop.
-        # Used by free curves (where they end) and, with corner stops, by blending.
+        blending = not plotting and self.continuous.isChecked()  # Without blending all stop.
+        rounding = blending and self.corner_rounding.isChecked()
+        self.corner_rounding.setEnabled(blending)
+        self.corner_stops.setEnabled(blending and not rounding)  # Corner rounding replaces the stops.
+        self.corner_pass.setEnabled(rounding); self.corner_pass_scope.setEnabled(rounding)
+        # Used by free curves (where they end) and, with corner stops or rounding, by blending.
+        sharp_rounding = rounding and not self.corner_pass_scope.currentData()
         self.sharp_corner.setEnabled(not plotting and (self.curve_mode() == "spline" or (
-            self.continuous.isChecked() and self.corner_stops.isChecked())))
+            self.continuous.isChecked() and (sharp_rounding or not rounding and self.corner_stops.isChecked()))))
         self.generate_button.setEnabled(self.drawing is not None and not plotting)
         self.commands_button.setEnabled(self.solution is not None and self.solution.reachable and not busy)
 
@@ -1638,6 +1788,9 @@ class PlotterTab(QWidget):
                 "PLOTTER_ARC_MOVES": self.arc_moves.isChecked(),
                 "PLOTTER_LINE_MOVES": self.line_moves.isChecked(),
                 "PLOTTER_STOP_AT_CORNERS": self.corner_stops.isChecked(),
+                "PLOTTER_CORNER_ROUNDING": self.corner_rounding.isChecked(),
+                "PLOTTER_CORNER_PASS_N": self.corner_pass_n_value(),
+                "PLOTTER_CORNER_PASS_ALL": bool(self.corner_pass_scope.currentData()),
                 "PLOTTER_SHARP_CORNER_DEG": self.sharp_corner.value(),
                 "PLOTTER_TURN_PEN": self.turn_pen.isChecked(),
                 "PLOTTER_SKIP_UNREACHABLE": self.skip_unreachable.isChecked(),

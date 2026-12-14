@@ -100,6 +100,20 @@ class QuickControlTests(unittest.TestCase):
         self.wait_for(lambda: window._preview_move is None)
         self.assertEqual([round(s.value(), 6) for s in window.joint_spins], [0, 0, 90, 0, 90, 0])
         self.assertAlmostEqual(window.robot_view.target["joint3"], 90, places=2)
+        # Stop half way: the target stays where the move stopped, as the real arm does (2026-12-14).
+        window.joint_spins[0].setValue(40)
+        window.joint_spins[1].setValue(-30)
+        window.preview_rate = 1.0
+        window.move_or_stop()  # Simulate: plays the move to the target.
+        self.assertIsNotNone(window._preview_move)
+        window._preview_move["t0"] = time.monotonic() - window._preview_move["duration"] / 2
+        window._preview_step()
+        stopped = [s.value() for s in window.joint_spins]
+        window.move_or_stop()  # Stop.
+        self.assertIsNone(window._preview_move)
+        np.testing.assert_allclose([s.value() for s in window.joint_spins], stopped, atol=1e-9)
+        np.testing.assert_allclose([window.robot_view.target[f"joint{i}"] for i in range(1, 7)], stopped, atol=1e-6)
+        self.assertGreater(abs(stopped[0] - 40), 1.0)
         window.joint_spins[0].setValue(30)
         window.pose_names[1].setText("Pen change")
         window.set_pose(1, [s.value() for s in window.joint_spins])

@@ -47,7 +47,9 @@ class PointsTests(unittest.TestCase):
     def connect_with_motors(self):
         window = self.window
         window.execute_mode.click()  # Connects, starts RobSlave, motors on.
-        self.wait_for(lambda: window.have_state and window._robot_step is None and window.client._motors_on)
+        # 30 s: under a full run the mock connect has twice taken over 10 s (Project_status 10.1 #5).
+        self.wait_for(lambda: window.have_state and window._robot_step is None and window.client._motors_on,
+                      timeout=30)
 
     def add_points(self):
         window = self.window
@@ -261,7 +263,7 @@ class PointsTests(unittest.TestCase):
         self.assertFalse(window.go_point.isEnabled())
         self.assertTrue(window.update_point.isEnabled())
         self.assertEqual([window.tabs.tabText(i) for i in range(window.tabs.count())],
-                         ["Angles && target", "Plotter", "Tool", "Points", "Poses", "Self-motion", "Settings",
+                         ["Angles && target", "Plotter", "Tool", "Points", "Self-motion", "Settings",
                           "Test"])
         self.assertIs(window.tabs.currentWidget(), window.joint_page)
 

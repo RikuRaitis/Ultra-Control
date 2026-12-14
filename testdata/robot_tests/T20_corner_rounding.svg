@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="100mm" height="110mm" viewBox="0 0 100 110">
+<!-- T20_corner_rounding: sharp corners for Corner rounding (DENSO numeric pass @n). One stroke each (drawn in this order):
+     1: line → line 90° → line 135° (Move L → L → L; 30 mm lines);
+     2: circular arc r 10 mm → line, turn 90° (Move C → L);
+     3: Bézier curve → line, turn 90° (Move S → L; a free curve when Free curves is on).
+     Compare the corners with Corner rounding off (@P / stop) and @n: T10 measured about 0.354 × n mm
+     from a 90° corner on linear moves; arcs and free curves are untested. -->
+<g fill="none" stroke="black" stroke-width="0.3">
+<path d="M 5 55 L 35 55 L 35 25 L 13.7868 46.2132"/>
+<path d="M 45 55 A 10 10 0 0 1 65 55 L 95 55"/>
+<path d="M 5 90 C 15 70 25 110 35 90 L 55 100"/>
+</g>
+</svg>

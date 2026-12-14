@@ -11,6 +11,35 @@ from .motion import MotionRejected, MotionUncertain, MotionStatus, validate_move
 LOG = logging.getLogger(__name__)
 
 
+
+MAX_PASS_N = 100  # Numeric pass @n allowed by the app (n mm before the target).
+# T10 (2026-12-08): with @n the arm passed about 0.354 × n mm from a 90° corner (linear moves, 10%).
+CORNER_PASS_MM_PER_N = 0.354
+
+
+def pass_n(blend):
+    """The numeric pass n of a move's blend value, or None: blend is False (stop, @0),
+    True (pass motion, @P) or an int n >= 1 (numeric pass, @n: the blend starts n mm before
+    the target; T10, 2026-12-08: the arm passes about 0.354 × n mm from a 90° corner)."""
+    if isinstance(blend, bool) or blend is None:
+        return None
+    n = int(blend)
+    if not 1 <= n <= MAX_PASS_N:
+        raise ValueError(f"numeric pass @{n} is outside 1–{MAX_PASS_N}")
+    return n
+
+
+def pass_code(blend):
+    """RobSlave T0 path value: 0 (@0), −1 (@P) or n (@n)."""
+    n = pass_n(blend)
+    return n if n is not None else DensoRobotClient.RBS_PATH[bool(blend)]
+
+
+def pass_text(blend):
+    """Robot_Move pass option: "@0", "@P" or "@n"."""
+    n = pass_n(blend)
+    return f"@{n}" if n is not None else ("@P" if blend else "@0")
+
 class DensoRobotClient:
     def __init__(self):
         self._client = None
@@ -391,7 +420,7 @@ class DensoRobotClient:
     SPLINE_FEEDBACK_S = 0.25
     RBS_POSE_J = 2
     RBS_VIA, RBS_END = 2, 3  # J2 / J3: RobSlave's reserved parameter variables.
-    RBS_PATH = {True: -1, False: 0}  # Blend: @P (pass motion); otherwise @0.
+    RBS_PATH = {True: -1, False: 0}  # Blend: @P (pass motion); otherwise @0. Numeric @n: pass_code.
     SKIP_REPEAT_S = 0.1  # Each poll (20 Hz during runs) may repeat it.
     MAX_SKIPS = 15
     # Observed on the RC7 (2026-12-02, not in the guide): while one move waits behind
@@ -436,8 +465,8 @@ class DensoRobotClient:
     @staticmethod
     def _pose_text(targets, blend):
         # "@P" is DENSO pass motion: the robot blends into the next move instead of
-        # stopping. "@0" ends the move at the target.
-        return ("@P" if blend else "@0") + " J(" + ",".join(format(v, ".8f") for v in targets) + ")"
+        # stopping. "@0" ends the move at the target. "@n" blends from n mm before it.
+        return pass_text(blend) + " J(" + ",".join(format(v, ".8f") for v in targets) + ")"
 
     def _still_moving(self, state):
         """While a queued command waits: True if the running move is still going (MotionComp 0),
@@ -547,6 +576,7 @@ class DensoRobotClient:
                 deadline = time.monotonic() + self.QUEUE_WAIT_S  # Busy with a long move, not stuck.
             elif time.monotonic() >= deadline:
                 raise MotionUncertain("RobSlave stayed busy; free curve not defined. Check the controller")
+            self._yield_to_feedback()  # Reads only (2026-12-14, 10.1 #2): the wait can last a whole move.
             time.sleep(self.BUSY_RETRY_S)
         self._rbs_put("T0", command)
         deadline = time.monotonic() + self.QUEUE_WAIT_S
@@ -675,13 +705,14 @@ class DensoRobotClient:
                 elif time.monotonic() >= deadline:
                     raise MotionRejected(f"Controller stayed busy for {self.QUEUE_WAIT_S:g} s after the arm "
                                          "stopped; continuous move not sent")
+                self._yield_to_feedback()  # Reads only (2026-12-14, 10.1 #2).
                 time.sleep(self.BUSY_RETRY_S)
         except (MotionRejected, MotionUncertain):
             raise
         except Exception as exc:
             raise MotionUncertain("Reading RobSlave's command variable failed; use Stop/physical controls") from exc
         self._motion_active = True  # Set before writing: a failed write is ambiguous.
-        path = self.RBS_PATH[bool(blend)]
+        path = pass_code(blend)
         end = ",".join(f"{v:.4f}" for v in targets)
         try:
             if curve is not None:
@@ -722,6 +753,10 @@ class DensoRobotClient:
                         self._motion_uncertain = True
                         raise MotionUncertain("RobSlave neither took nor released the move; "
                                               "use Stop/physical controls")
+                elif not stop:
+                    # Reads only (2026-12-14, 10.1 #2): RobSlave takes the command when the running
+                    # move starts its blend, so this wait can last a whole move.
+                    self._yield_to_feedback()
                 time.sleep(self.BUSY_RETRY_S)
             state = self._rbs_result()
         except MotionRejected:

@@ -138,9 +138,10 @@ class AnglesTabTests(unittest.TestCase):
         self.assertAlmostEqual(window.robot_view.target["joint1"], window.joint_spins[0].value())
         self.assertEqual(window.execute.text(), "Simulate")
         execute_width = window.execute.width()
-        # Path type, speed and acceleration only count on Angles & target and Points.
+        # Path type only counts on Angles & target and Points; speed and acceleration are always editable.
         window.tabs.setCurrentWidget(window.plotter)
-        self.assertFalse(window.speed.isEnabled() or window.acceleration.isEnabled() or window.path_type.isEnabled())
+        self.assertFalse(window.path_type.isEnabled())
+        self.assertTrue(window.speed.isEnabled() and window.acceleration.isEnabled())
         window.tabs.setCurrentWidget(window.points_page)
         self.assertTrue(window.speed.isEnabled())
         window.tabs.setCurrentWidget(window.joint_page)
@@ -153,7 +154,7 @@ class AnglesTabTests(unittest.TestCase):
         self.assertEqual(window.execute_mode.text(), "Execute")  # Green: ready.
         self.assertTrue(window.execute.isEnabled())
         self.assertEqual((window.execute.text(), window.execute.width()), ("Execute", execute_width))
-        self.assertIs(window.self_collision_guard.parentWidget(), window.simulate_mode.parentWidget())
+        self.assertTrue(window.settings_page.isAncestorOf(window.self_collision_guard))  # Since 2026-12-14.
 
     def test_restriction_kept_by_the_wrist_for_j1_to_j3(self):
         window, view = self.window, self.window.robot_view

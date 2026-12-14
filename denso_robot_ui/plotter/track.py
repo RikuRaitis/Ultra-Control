@@ -1253,7 +1253,10 @@ def _spline_moves(solution, start, end, label):
             for a, b in zip(bounds, bounds[1:])]
 
 
-def _mark_blends(track, moves, max_corner_deg):
+def _mark_blends(track, moves, max_corner_deg, corner_pass=None, pass_all=False):
+    """Joins on the paper: gentle ones blend (@P), sharp ones (over max_corner_deg) stop (@0),
+    or with corner_pass n use numeric pass @n (Corner rounding): at sharp corners only, or at
+    every join with pass_all."""
     for previous, move, following in zip(moves, moves[1:], moves[2:]):
         b, c = move.point_index, following.point_index
         if not (track.down[b] and track.down[c] and track.stroke[b] == track.stroke[c]):
@@ -1262,16 +1265,23 @@ def _mark_blends(track, moves, max_corner_deg):
         outgoing = _directions(track, b, following)[0]
         if np.linalg.norm(incoming) * np.linalg.norm(outgoing) <= 0:
             continue
-        move.blend = _corner_deg(incoming, outgoing) <= max_corner_deg
+        sharp = _corner_deg(incoming, outgoing) > max_corner_deg
+        if corner_pass is None:
+            move.blend = not sharp
+        else:
+            move.blend = int(corner_pass) if sharp or pass_all else True
 
 
-def robot_moves(track, solution, continuous=False, max_corner_deg=MAX_BLEND_CORNER_DEG):
+def robot_moves(track, solution, continuous=False, max_corner_deg=MAX_BLEND_CORNER_DEG, corner_pass=None,
+                pass_all=False):
     """Robot moves for a solved track: a joint move to the start position above the
     first line, then linear moves between key waypoints (pen down, along the lines,
     pen up, travel and the final lift), arc moves (Move C) where the track has arcs and
     free curves (Move S) where it has curves (see build_track). With `continuous`, moves
     along a line are marked to blend into the next one at gentle direction changes (the
-    tangents' angle counts); split free curves always flow into each other."""
+    tangents' angle counts); split free curves always flow into each other. corner_pass n
+    (Corner rounding) sends numeric pass @n at sharp corners instead of a stop, or at every
+    join on the paper with pass_all (move.blend is then the int n)."""
     keys = np.flatnonzero(track.key)
     moves = [RobotMove(solution.joints[keys[0]].tolist(), "joint", "start position", int(keys[0]))]
     last = len(track.points) - 1
@@ -1305,7 +1315,7 @@ def robot_moves(track, solution, continuous=False, max_corner_deg=MAX_BLEND_CORN
         else:
             moves.append(RobotMove(joints.tolist(), "linear", label, int(index), drawing=drawing))
     if continuous:
-        _mark_blends(track, moves, max_corner_deg)
+        _mark_blends(track, moves, max_corner_deg, corner_pass, pass_all)
     _mark_pen_changes(track, moves)
     return moves
 

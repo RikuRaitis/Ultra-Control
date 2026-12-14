@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="115mm" height="30mm" viewBox="0 0 115 30">
+<!-- T23_dashes: 20 dashes of 5 mm, 5 mm apart, two rows. Most of the time is pen down, lift, travel
+     and pen up: measures the lift and short-move time that plotter/timing.py models too slow
+     (Project_status 10.1 #4). -->
+<g fill="none" stroke="black" stroke-width="0.3">
+<path d="M 10 10 L 15 10"/>
+<path d="M 20 10 L 25 10"/>
+<path d="M 30 10 L 35 10"/>
+<path d="M 40 10 L 45 10"/>
+<path d="M 50 10 L 55 10"/>
+<path d="M 60 10 L 65 10"/>
+<path d="M 70 10 L 75 10"/>
+<path d="M 80 10 L 85 10"/>
+<path d="M 90 10 L 95 10"/>
+<path d="M 100 10 L 105 10"/>
+<path d="M 10 20 L 15 20"/>
+<path d="M 20 20 L 25 20"/>
+<path d="M 30 20 L 35 20"/>
+<path d="M 40 20 L 45 20"/>
+<path d="M 50 20 L 55 20"/>
+<path d="M 60 20 L 65 20"/>
+<path d="M 70 20 L 75 20"/>
+<path d="M 80 20 L 85 20"/>
+<path d="M 90 20 L 95 20"/>
+<path d="M 100 20 L 105 20"/>
+</g>
+</svg>
