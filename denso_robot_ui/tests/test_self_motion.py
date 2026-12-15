@@ -23,6 +23,7 @@ from denso_robot_ui.ui.view_panel import default_styles
 OFFSET = np.array([0.05, 0.0, 0.01])
 LIMITS = list(config.JOINT_LIMITS.values())
 TOLERANCE_MM = 0.01
+SIMULATE_TOLERANCE_MM = 0.1
 
 
 def tip(model, joints, offset=OFFSET):
@@ -46,22 +47,22 @@ class PlanningTests(unittest.TestCase):
         tcp = tip(self.model, seed)
         points, planned = sm.plan_step(self.model, self.checker, seed, tcp, OFFSET, axis, tilt, rng, LIMITS)
         self.assertTrue(np.allclose(points[0], seed))
-        # The pen tip stays put at every waypoint and every frame of the Simulate path.
-        frames = np.vstack([frames for frames, _ in planned])
-        for joints in (*points, *frames):
+        # The pen tip stays put at every point of the free curve (solved exactly) ...
+        for joints in points:
             self.assertLess(np.linalg.norm(tip(self.model, joints) - tcp) * 1000, TOLERANCE_MM)
-        # ... and at the poses between frames that Simulate shows (one eased move over all legs).
-        move = sm.one_move(planned, 180.0)
-        for elapsed in np.linspace(0, motion_preview.total_s(move), 120):
-            self.assertLess(np.linalg.norm(tip(self.model, motion_preview.pose_at(move, elapsed)) - tcp) * 1000,
-                            TOLERANCE_MM)
+        # ... and close to it at the poses Simulate shows between them (joint space, points 3° apart).
+        self.assertEqual(len(planned), 1)  # One move, eased in and out once.
+        self.assertLessEqual(len(points), sm.MAX_CURVE_POINTS)
+        for elapsed in np.linspace(0, motion_preview.total_s(planned), 120):
+            self.assertLess(np.linalg.norm(tip(self.model, motion_preview.pose_at(planned, elapsed)) - tcp) * 1000,
+                            SIMULATE_TOLERANCE_MM)
         # The tool axis ends inside the cone; the joints keep clear of their limits and of J5 = 0.
         self.assertLessEqual(tool_axis_error(self.model, points[-1], axis), tilt + 0.01)
         for joints in points[1:]:
             for value, (low, high) in zip(joints, LIMITS):
                 self.assertTrue(low + sm.LIMIT_MARGIN_DEG <= value <= high - sm.LIMIT_MARGIN_DEG)
             self.assertGreaterEqual(abs(joints[4]), sm.J5_MIN_DEG)
-        self.assertTrue(sm.is_lively(np.abs(points[-1] - np.asarray(seed))))
+        self.assertTrue(sm.is_lively(np.abs(np.asarray(points) - np.asarray(seed)).max(axis=0)))
         return points
 
     def test_tip_fixed_and_tool_axis_in_cone_for_every_orientation_and_limit(self):
@@ -115,7 +116,7 @@ class PlanningTests(unittest.TestCase):
             points, _ = sm.plan_step(self.model, self.checker, seed, tcp, OFFSET, None, 0.0, rng, LIMITS)
             for joints in points:
                 self.assertLess(np.linalg.norm(tip(self.model, joints) - tcp) * 1000, 0.01)
-            self.assertTrue(sm.is_lively(np.abs(points[-1] - np.asarray(seed))))
+            self.assertTrue(sm.is_lively(np.abs(np.asarray(points) - np.asarray(seed)).max(axis=0)))
             seed = points[-1]
 
     def test_random_turn_stays_within_its_limit(self):
@@ -126,6 +127,31 @@ class PlanningTests(unittest.TestCase):
             turned = sm.random_turn(rng, current)
             angle = np.degrees(Rotation.from_matrix(current.T @ turned).magnitude())
             self.assertLessEqual(angle, sm.FREE_TURN_DEG + 1e-9)
+
+    def test_a_step_turns_smoothly_through_several_orientations(self):
+        """2026-12-15: one free curve per step, through STEP_KEYS orientations, points evenly spaced."""
+        seed = self.seed(2)
+        tcp = tip(self.model, seed)
+        rng = np.random.default_rng(3)
+        for _ in range(50):  # Draws as plan_step makes them; some turn too far or leave the reach.
+            current, keys = self.model.tcp_pose(dict(zip(sm.NAMES, seed)))[:3, :3], []
+            for _ in range(3):
+                current = sm.random_orientation(rng, 2, 30.0, current)
+                keys.append(current)
+            try:
+                points, turn = sm.smooth_waypoints(self.model, seed, tcp, OFFSET, keys)
+                break
+            except sm.SelfMotionError:
+                continue
+        else:
+            self.fail("no draw gave a smooth path")
+        from scipy.spatial.transform import Rotation
+        rotations = Rotation.from_matrix([self.model.tcp_pose(dict(zip(sm.NAMES, q)))[:3, :3] for q in points])
+        steps = np.degrees((rotations[:-1].inv() * rotations[1:]).magnitude())
+        self.assertLessEqual(steps.max(), sm.CURVE_STEP_DEG + 0.05)
+        self.assertLess(steps.max() - steps.min(), 0.2)  # Even: a steady turn rate on the robot.
+        self.assertAlmostEqual(float(steps.sum()), turn, delta=0.5)
+        np.testing.assert_allclose(rotations[-1].as_matrix(), keys[-1], atol=1e-6)
 
     def test_legs_are_short_enough_for_the_tolerance(self):
         for turn in (1.0, 20.0, 60.0):
@@ -274,7 +300,7 @@ class SelfMotionWindowTests(unittest.TestCase):
         self.assertFalse(tab.running)
         self.assertIsNone(window._preview_move)
 
-    def test_execute_sends_linear_moves_with_the_tip_fixed_until_stop(self):
+    def test_execute_sends_one_free_curve_per_step_with_the_tip_fixed_until_stop(self):
         window, tab, client = self.window, self.tab, self.client
         self.connect_with_motors()
         sent = []
@@ -292,16 +318,15 @@ class SelfMotionWindowTests(unittest.TestCase):
         self.assertEqual(button_color(tab.start_button), "#b3261e")
         window.execute.click()
         self.assertTrue(tab.running, " | ".join(window.recent_messages))
-        self.wait_for(lambda: len(sent) >= 8 and tab.steps >= 2, timeout=60)
+        self.wait_for(lambda: len(sent) >= 2 and tab.steps >= 3, timeout=60)
         self.assertEqual(window.execute.text(), "Stop")
         window.execute.click()  # Stop.
         self.assertFalse(tab.running)
         self.wait_for(lambda: window.sequence is None and not window.move_pending)
-        self.assertEqual({path for _, path in sent}, {"linear"})
+        self.assertEqual({path for _, path in sent}, {"spline"})
         for joints, _ in sent:
             self.assertLess(np.linalg.norm(self.tip(joints) - start) * 1000, TOLERANCE_MM)
             self.assertLessEqual(tool_axis_error(window.robot_view.model, joints, 2), 30.0 + 0.5)
-        self.assertTrue(any(p for p in client.passes))  # Continuous: legs pass into each other.
         count = len(sent)
         QTest.qWait(300)
         self.assertEqual(len(sent), count)  # Nothing is sent after Stop.

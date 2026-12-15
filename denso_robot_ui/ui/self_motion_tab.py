@@ -1,10 +1,12 @@
 """The Self-motion tab: the pen tip (TCP) stays where it is while the joints move at random
-until Stop. Each step turns the tool to a random orientation inside a cone around "down" (or,
-with Orientation Free, by a random turn about any axis), as
-a chain of short linear moves (a controller Move L keeps the flange, not the pen tip, on a
-straight line, so one long move would swing the tip). Simulate plays the chain on the target
-robot (ui/motion_preview.py); Execute sends it as continuous Move L moves through the window's
-run engine (run_engine.py). Planning is plan_step(); the widget only starts, chains and stops."""
+until Stop. Each step turns the tool smoothly through several random orientations inside a cone
+around "down" (or, with Orientation Free, random turns about any axis): a rotation spline through
+them, solved with the pen tip fixed every CURVE_STEP_DEG of turn, and sent as one free curve
+(Move S) through those joint poses, so the arm moves at an even speed without stopping inside a
+step (2026-12-15; before, a chain of short Move L legs, each sent on its own, slowed at every
+join and stopped at every step). Simulate plays the step on the target robot; Execute sends it
+through the window's run engine (run_engine.py). Planning is plan_step(); the widget only
+starts, chains and stops."""
 from __future__ import annotations
 import logging
 import math
@@ -39,6 +41,9 @@ MAX_TURN_DEG = 60.0           # Largest turn of one step (more legs than are use
 PREVIEW_TURN_STEP_DEG = 0.4   # Simulate frames: joints are interpolated between them, so they are close.
 MIN_STEP_S = 0.5              # Simulate: shortest time of one step.
 FREE_TURN_DEG = 45.0          # Orientation Free: largest random turn of one step.
+STEP_KEYS = 4                 # Random orientations one step turns through (fewer if no path is found).
+CURVE_STEP_DEG = 3.0          # Turn between the free curve's points (pen tip solved at each).
+MAX_CURVE_POINTS = 200        # The RC7 takes at most 200 points per free curve.
 
 
 class SelfMotionError(ValueError):
@@ -117,6 +122,49 @@ def waypoints(model, seed, tcp, offset, target_rotation, max_turn_deg=MAX_TURN_D
     return points
 
 
+def smooth_waypoints(model, seed, tcp, offset, keys, step_deg=CURVE_STEP_DEG):
+    """Joint waypoints from `seed` along a smooth turn (rotation spline, even angular speed)
+    through the orientations `keys` (3x3 each), the pen tip fixed at `tcp`, one every
+    `step_deg` of turn at most. Raises SelfMotionError as waypoints()."""
+    from scipy.spatial.transform import Rotation, RotationSpline
+    seed = np.asarray(seed, float)[:6]
+    start = model.tcp_pose(dict(zip(NAMES, seed)))[:3, :3]
+    rotations = Rotation.from_matrix([start] + [np.asarray(k, float) for k in keys])
+    turns = [math.degrees((a.inv() * b).magnitude()) for a, b in zip(rotations[:-1], rotations[1:])]
+    if max(turns) > MAX_TURN_DEG + 1e-6:
+        raise SelfMotionError("the turn is too large")
+    times = np.concatenate([[0.0], np.cumsum(np.maximum(turns, 1e-3))])
+    spline = RotationSpline(times, rotations)
+    # Dense samples, then points evenly spaced in turn (the spline's speed varies a little).
+    dense = np.linspace(0.0, times[-1], 40 * len(keys) + 1)
+    rotated = spline(dense)
+    along = np.concatenate([[0.0], np.cumsum(np.degrees((rotated[:-1].inv() * rotated[1:]).magnitude()))])
+    count = max(1, math.ceil(along[-1] / step_deg))
+    if count + 1 > MAX_CURVE_POINTS:
+        raise SelfMotionError("the turn is too long for one free curve")
+    at = np.interp(np.linspace(0.0, along[-1], count + 1)[1:], along, dense)
+    points, q = [seed], seed
+    for rotation in spline(at).as_matrix():
+        solved, position_error, rotation_error = model.solve_flange_pose(
+            q, np.asarray(tcp, float) - rotation @ np.asarray(offset, float), rotation, 60,
+            POSITION_TOLERANCE_M / 2, ROTATION_TOLERANCE_RAD / 2)
+        if position_error > POSITION_TOLERANCE_M or math.radians(rotation_error) > ROTATION_TOLERANCE_RAD:
+            raise SelfMotionError("the pen tip cannot stay in place")
+        if np.max(np.abs(solved - q)) > MAX_WAYPOINT_STEP_DEG:
+            raise SelfMotionError("near a singularity")
+        points.append(solved)
+        q = solved
+    return points, float(along[-1])
+
+
+def curve_frames(points, per_point=4):
+    """Simulate and the self-collision check: the free curve's points with `per_point` joint
+    poses between each two (the points are CURVE_STEP_DEG apart, so joint space is close)."""
+    points = np.asarray(points, float)
+    t = np.linspace(0.0, len(points) - 1, (len(points) - 1) * per_point + 1)
+    return np.column_stack([np.interp(t, np.arange(len(points)), points[:, k]) for k in range(6)])
+
+
 def within_margins(joints, limits):
     """Joint values clear of the joint limits and of the wrist singularity."""
     return (all(low + LIMIT_MARGIN_DEG <= v <= high - LIMIT_MARGIN_DEG for v, (low, high) in zip(joints, limits))
@@ -128,53 +176,73 @@ def is_lively(change):
 
 
 def plan_step(model, checker, seed, tcp, offset, axis, tilt_limit_deg, rng, limits,
-              joint_speed_deg_s=180.0, linear_speed_mm_s=10.0):
-    """Plan one step: a random target orientation inside the tilt cone and the legs to it.
-    `axis` None is Orientation Free: a random turn about any axis, no tilt cone.
-    Returns (waypoints, planned): the joint waypoints (the first is `seed`) and the Simulate
-    plan of linear moves between them (ui/motion_preview.plan). Raises SelfMotionError when
-    MAX_DRAWS random orientations all fail (no solution, joint-limit or J5 margin, a jump
-    between waypoints, too little joint change, self-collision)."""
+              joint_speed_deg_s=180.0, linear_speed_mm_s=10.0, keys=STEP_KEYS):
+    """Plan one step: up to `keys` random orientations inside the tilt cone, each a moderate
+    turn from the one before, and the smooth turn through them (smooth_waypoints). `axis`
+    None is Orientation Free: random turns about any axis, no tilt cone. Fewer orientations
+    are tried when no path through `keys` is found.
+    Returns (waypoints, planned): the joint waypoints (the first is `seed`; the free curve's
+    points) and the Simulate plan [(frames, seconds)], one move eased in and out once.
+    Raises SelfMotionError when MAX_DRAWS random draws all fail (no solution, joint-limit or J5
+    margin, a jump between waypoints, too little joint change, self-collision)."""
     seed = np.asarray(seed, float)[:6]
     reasons = {}
     current = model.tcp_pose(dict(zip(NAMES, seed)))[:3, :3]
     free = axis is None
     lean = 0.0 if free else tool_axis_tilt_deg(current, axis)
     max_turn = MAX_TURN_DEG + max(0.0, lean - tilt_limit_deg)  # A start outside the cone may need a long way in.
-    for _ in range(MAX_DRAWS):
-        target = random_turn(rng, current) if free else random_orientation(rng, axis, tilt_limit_deg, current)
-        try:
-            points = waypoints(model, seed, tcp, offset, target, max_turn)
-        except SelfMotionError as exc:
-            reasons[str(exc)] = reasons.get(str(exc), 0) + 1
-            continue
-        tilts = [0.0] * len(points) if free else [
-            tool_axis_tilt_deg(model.tcp_pose(dict(zip(NAMES, q)))[:3, :3], axis) for q in points]
-        # The turn may start outside the cone (a pose set by hand); it must not lean further out.
-        change = np.abs(points[-1] - seed)
-        problem = ("the turn leaves the tilt limit" if max(tilts[1:]) > max(tilt_limit_deg, tilts[0]) + TILT_CHECK_DEG else
-                   "a joint limit or the wrist singularity is too close" if not all(
-                       within_margins(q, limits) for q in points[1:]) else
-                   "the move is too large" if np.max(change) > MAX_JOINT_CHANGE_DEG else
-                   "too little joint motion" if not is_lively(change) else None)
-        if problem is None:
-            planned = motion_preview.plan(model, seed, [(q, "linear") for q in points[1:]],
-                                          joint_speed_deg_s, linear_speed_mm_s, PREVIEW_TURN_STEP_DEG)
-            if any(checker.collisions(frame) for frames, _ in planned for frame in frames):
+    counts = [k for k in sorted({max(1, keys), 2, 1}, reverse=True) if k <= max(1, keys)]
+    for count in counts:
+        for _ in range(MAX_DRAWS // len(counts) + 1):
+            chain, previous = [], current
+            for _ in range(count):
+                previous = random_turn(rng, previous) if free else random_orientation(rng, axis, tilt_limit_deg, previous)
+                chain.append(previous)
+            try:
+                if count == 1:  # One orientation: the straight turn (also from outside the cone).
+                    points = waypoints(model, seed, tcp, offset, chain[0], max_turn)
+                    if len(points) > MAX_CURVE_POINTS:
+                        raise SelfMotionError("the turn is too long for one free curve")
+                    turn = None
+                else:
+                    points, turn = smooth_waypoints(model, seed, tcp, offset, chain)
+            except SelfMotionError as exc:
+                reasons[str(exc)] = reasons.get(str(exc), 0) + 1
+                continue
+            tilts = [0.0] * len(points) if free else [
+                tool_axis_tilt_deg(model.tcp_pose(dict(zip(NAMES, q)))[:3, :3], axis) for q in points]
+            # The turn may start outside the cone (a pose set by hand); it must not lean further out.
+            excursion = np.abs(np.asarray(points) - seed).max(axis=0)
+            problem = ("the turn leaves the tilt limit" if max(tilts[1:]) > max(tilt_limit_deg, tilts[0]) + TILT_CHECK_DEG else
+                       "a joint limit or the wrist singularity is too close" if not all(
+                           within_margins(q, limits) for q in points[1:]) else
+                       "the move is too large" if np.max(excursion) > MAX_JOINT_CHANGE_DEG else
+                       "too little joint motion" if not is_lively(excursion) else None)
+            frames = curve_frames(points)
+            if problem is None and any(checker.collisions(frame) for frame in frames):
                 problem = "self-collision"
-        if problem is None:
-            return points, planned
-        reasons[problem] = reasons.get(problem, 0) + 1
+            if problem is None:
+                if turn is None:
+                    from scipy.spatial.transform import Rotation
+                    ends = [model.tcp_pose(dict(zip(NAMES, q)))[:3, :3] for q in (points[0], points[-1])]
+                    turn = math.degrees((Rotation.from_matrix(ends[0]).inv() * Rotation.from_matrix(ends[1])).magnitude())
+                return points, [(frames, step_seconds(model, points, turn, joint_speed_deg_s, linear_speed_mm_s))]
+            reasons[problem] = reasons.get(problem, 0) + 1
     raise SelfMotionError(f"no valid target after {MAX_DRAWS} draws ("
                           + ", ".join(f"{text}: {count}" for text, count in sorted(reasons.items())) + ")")
 
 
-def one_move(planned, joint_speed_deg_s):
-    """The legs of `planned` as one planned move, so Simulate eases in and out once per step
-    (not per leg): [(frames, seconds)]."""
-    frames = np.vstack([planned[0][0]] + [leg[1:] for leg, _ in planned[1:]])
-    along = np.abs(np.diff(frames, axis=0)).sum(axis=0).max()
-    return [(frames, max(MIN_STEP_S, float(along) / max(joint_speed_deg_s, 1e-6)))]
+def step_seconds(model, points, turn_deg, joint_speed_deg_s, linear_speed_mm_s):
+    """Simulate: how long the robot takes for a step, as the plot timing model has it (7.2): the
+    flange's path at the linear speed, but no faster than the controller turns the tool
+    (TURN_DEG_S_PER_PERCENT; the linear speed gives the percent), nor than the joints."""
+    from ..plotter.timing import SPEED_MM_S_PER_PERCENT, TURN_DEG_S_PER_PERCENT
+    flange = np.array([model.tcp_pose(dict(zip(NAMES, q)))[:3, 3] for q in points]) * 1000.0
+    path_mm = float(np.linalg.norm(np.diff(flange, axis=0), axis=1).sum())
+    percent = max(linear_speed_mm_s / SPEED_MM_S_PER_PERCENT, 1e-6)
+    along = float(np.abs(np.diff(np.asarray(points), axis=0)).sum(axis=0).max())
+    return max(MIN_STEP_S, path_mm / max(linear_speed_mm_s, 1e-6), turn_deg / (TURN_DEG_S_PER_PERCENT * percent),
+               along / max(joint_speed_deg_s, 1e-6))
 
 
 class SelfMotionTab(QWidget):
@@ -192,7 +260,8 @@ class SelfMotionTab(QWidget):
         v = QVBoxLayout(self)
         note = QLabel(self.tr("The pen tip stays in place while the joints move at random, until Stop. "
                               "Starts from the target in Simulate and from the actual pose in Execute; "
-                              "Interpolation is always Linear, Speed and Acceleration are the Motion box's. "
+                              "Each step is one smooth free curve (Move S); Speed and Acceleration are the "
+                              "Motion box's. "
                               "The self-collision guard is always on."))
         note.setWordWrap(True)
         note.setStyleSheet("color:#777")
@@ -324,15 +393,13 @@ class SelfMotionTab(QWidget):
             self.stop(f"stopped: {exc}")
             return
         self.steps += 1
-        self.status.setText(f"{KIND}: step {self.steps}, {len(points) - 1} moves")
+        self.status.setText(f"{KIND}: step {self.steps}, a free curve through {len(points)} points")
         if simulating:
-            window._start_preview(planned=one_move(planned, joint_speed), what=f"{KIND} step {self.steps}",
+            window._start_preview(planned=planned, what=f"{KIND} step {self.steps}",
                                   on_done=lambda end=points[-1]: self._step_done(end))
         else:
-            count = len(points) - 1
-            window.start_moves(KIND, [f"step {self.steps}.{i + 1}" for i in range(count)],
-                               [list(q) for q in points[1:]], ["linear"] * count, self.status,
-                               blends=[True] * (count - 1) + [False], prechecked=True)
+            window.start_moves(KIND, [f"step {self.steps}"], [list(points[-1])], ["spline"], self.status,
+                               vias=[[list(q) for q in points]], prechecked=True, first_prechecked=True)
             if window.sequence is None:  # Rejected: the engine said why.
                 self.running = False
                 self.status.setText(f"{KIND} stopped: the first move was not sent")

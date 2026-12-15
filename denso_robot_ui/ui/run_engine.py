@@ -75,7 +75,7 @@ class RunEngineMixin:
 
     def start_moves(self, kind, names, joints, paths, status_label, on_move=None, blends=None,
                     prechecked=False, trust_motion_complete=False, vias=None, speed=None,
-                    acceleration=None, shares=None, aheads=None, durations=None):
+                    acceleration=None, shares=None, aheads=None, durations=None, first_prechecked=False):
         """Run joint targets in order, each with its own path type (used by the plotter).
         Path "arc" moves need vias[i]: the joint position the arc passes through. Path
         "spline" moves (Move S) need vias[i]: the joint points of the free curve, from
@@ -91,6 +91,8 @@ class RunEngineMixin:
 
         prechecked: the path through moves 1.. was self-collision checked in advance
         (the first move, from the live pose, is still checked by the worker).
+        first_prechecked: the first move's path was checked too, from the live pose it starts
+        at (Self-motion's free curve, planned from the actual pose).
         trust_motion_complete: advance as soon as the controller reports the move
         complete (MotionComp), without waiting for the reported pose to settle; the
         pose feedback lags the controller by about 70 ms.
@@ -125,7 +127,7 @@ class RunEngineMixin:
         if acceleration is not None:
             self.acceleration_requested.emit(float(acceleration) if acceleration else None)
         if prechecked:
-            self.prechecked_requested.emit([tuple(j) for j in joints[1:]])
+            self.prechecked_requested.emit([tuple(j) for j in joints[0 if first_prechecked else 1:]])
         continuous = ", continuous" if self.sequence["blends"] else ""
         self.message(f"{kind}: {len(joints)} moves ({self.sequence['speed']:g}%{continuous})")
         seq = self.sequence

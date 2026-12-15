@@ -121,9 +121,10 @@ Safety stays as it is today: every path is checked before it is sent, Stop works
 ### 7.4 Self-motion
 
 - The Self-motion tab moves the joints at random while the pen tip (TCP) stays in place, until Stop. Each step turns the tool inside a cone around "down" (Tilt limit), or freely with Orientation Free.
-- Each step is a chain of short Move L moves (a controller Move L keeps the flange, not the pen tip, on a straight line).
+- Each step turns smoothly through up to 4 random orientations (a rotation spline), solved with the pen tip fixed every 3° of turn and sent as one free curve (Move S) through those joint poses, so the arm moves at an even speed inside a step (2026-12-15; before: a chain of short Move L legs that slowed at every join). If no path through 4 orientations is found, 2, then 1 (the straight turn). Simulate plays the same points at the time the plot timing model gives (path, tool turn rate, joint speed).
+- Between steps the arm stops: the next step is planned after the last one ends (about 1.8 s on this PC) and its free curve is then defined on the controller.
 - Start refuses when |J5| < 10° (wrist singularity).
-- ✅ On the robot: pen tip within 0.1 mm of its point.
+- ✅ On the robot (Move L chains): pen tip within 0.1 mm of its point. ⏳ The free-curve steps on the robot (10.1 #24).
 
 ### 7.5 Jogging, poses and moves
 
@@ -275,6 +276,7 @@ Marked so far: Motion, Connection and status, Angles & target, View settings and
 | 16 | **Performance:** Startup: about 1 s parsing the full robot meshes; cache them in the `.npz` like the simplified ones. One read less per curve point in `prepare_spline` (about 15%; check on the robot). | ⏳ |
 | 19 | **Short moves are send-limited** (gear DXF at 70%, 412 Move L of 0.46 mm: one move every 64 ms, so 28.0 s at 10% and 28.2 s at 5%). **Fixed 2026-12-15:** three or more lines in a row under 2 mm (inside one stretch) are refitted with arcs and lines within 0.05 mm (`track.runs` "short", `SHORT_LINE_MM`, `SHORT_LINE_RUN`, `SHORT_LINE_FIT_MM`; test_exact_paths), and the estimate has a least time per move. Gear at 150% offline: 190 blended Move C / L, no free curves, 15.4 s at 10%, 19.9 s at 5% (the user's runs as free curves or tiny lines: 29–37 s, with stops). A first version made them free curves: 41 curves, more than 20, so definitions during the plot (7.3). | ⏳ Robot (11.4 B2) |
 | 23 | **More than 20 small free curves stop the arm** (gear, Lines off, 2026-12-15 14:30; 7.3): definitions during the plot (30–80 ms per point behind queued moves) make the arm wait. Ideas: define later curves only while nothing waits in T0; fewer points per curve; the estimate with the measured definition time during a plot. Also: about 40 curves defined after the last free curve was sent. | ⏳ |
+| 24 | **Self-motion as free curves** (2026-12-15, 7.4): each step is one Move S through joint poses 3° of turn apart; offline the pen tip stays within 0.01 mm at the points and Simulate within 0.1 mm (test_self_motion). On the robot not yet run: the pen tip between the points, the even speed, Stop during a step. **Still open:** the stop between steps (planning about 1.8 s plus the curve's definition); idea: plan the next step while the current one runs and queue it blended. | ⏳ Robot (11.4 B5) |
 | 20 | **Stop latency.** The disconnect on Stop during a free curve is fixed (2026-12-15, robot re-run passed). But RobSlave refuses MotionSkip while a move waits behind the running one, so Stop took effect only when the running move ended (2.0 s into a free curve). **Fixed 2026-12-15:** the next move is queued only `STOP_QUEUE_AHEAD_S` 0.5 s before the running move's planned end (`run_engine._hold_queue`; test_run_engine); shorter moves still queue at once. Risk: a move that runs over 0.5 s longer than planned stops at its end before the next. `robot_plot_check --stop-after` now counts the arm still only over fresh feedback samples. | ⏳ Robot (11.4 B1) |
 | 21 | **Ink dots at pen down and pen up** (logo close-up, 2026-12-15; the T8 circles showed a small tick there too): the pen rests on the paper while the arm stops. **Built:** *Blend pen down and up* (off by default; `PEN_CHANGE_PASS_N` 1): the pen-down move and the last move before the lift are sent with `@1`; `robot_plot_check --blend-pen-changes`. Test in test_plotter. | ⏳ Robot + photo (11.4 C2) |
 | 22 | **Rotate pen along line, corners** (T14, 2026-12-15): every 10° step of a turn on the spot stopped (19 standstills, the user saw the wrist stop). **Fixed:** the steps flow into each other (`_turns_on_the_spot` in `_mark_blends`, with Blend moves); the arm still stops before and after the turn. The T15 wave's speed swings with the turn rate (9–21 mm/s at 10%) stay: that is the holder (7.3). | ⏳ Robot (11.4 B3) |
@@ -342,7 +344,7 @@ Dropped: T16 the pen as the controller's tool (2026-12-15; the script `robot_too
 
 ### 11.4 Next session, step by step
 
-Target: close 10.1 #6, #19–#22, and check the timing model (#4) on the robot. About 1 hour. Claude runs every step from a script and shows the exact command first; nothing starts without your yes. `PC` = `py -3 -X utf8 -m denso_robot_ui.tools.robot_plot_check`.
+Target: close 10.1 #6, #19–#22, #24, and check the timing model (#4) on the robot. About 1 hour. Claude runs every step from a script and shows the exact command first; nothing starts without your yes. `PC` = `py -3 -X utf8 -m denso_robot_ui.tools.robot_plot_check`.
 
 **A. Setup (You):** controller on, no error, pendant in hand; paper fixed, pen in the holder; app closed.
 
@@ -351,6 +353,7 @@ Target: close 10.1 #6, #19–#22, and check the timing model (#4) on the robot. 
 2. **Short lines (#19, #4).** `PC --drawing testdata/involute-gear-20-teeth.dxf --scale 150 --runs 10/10,5/10 --go`. **You:** watch: the pen should keep moving round the gear. Pass: within 10% of the estimate (15.4 / 19.9 s offline), no pause over 0.15 s.
 3. **Rotate along corners (#22, #4).** `PC --drawing testdata/robot_tests/T14_corners.svg --scale 100 --runs 10/10 --rotate-along --go`, then `T15_wave_200mm.svg` the same. **You:** watch the wrist: one stop before and after each corner turn, no stops in between. Pass: within 10% of the estimate.
 4. **Timing regression (#4).** `PC --runs 10/10 --scale 70 --go` (logo) and `PC --drawing testdata/TestVectorImage_v1.dxf --scale 70 --runs 10/10 --go`. Pass: within 5%; way to the start and return against Simulate recorded for the joint-speed refit (#4 b).
+5. **Self-motion (#24).** **You:** open the app, pen lifted, Self-motion tab, Execute at 10%, let it run 5 steps, then Stop; close the app. Pass: no stop inside a step, Stop takes effect at once, pen tip stays in place (Claude checks the recording).
 
 **C. Pen on paper, 10%, photo with the ruler**
 1. **You:** set the pen down to touch the paper (Plotter tab, Calibrate), then close the app.
