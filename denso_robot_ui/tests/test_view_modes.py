@@ -7,7 +7,8 @@ import numpy as np
 from PySide6.QtCore import QPointF, Qt
 from PySide6.QtGui import QKeyEvent, QWheelEvent
 from PySide6.QtCore import QPoint
-from PySide6.QtWidgets import QApplication
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QLabel
 
 from denso_robot_ui.ui.robot_view import TOP_FOV_DEG, TOP_MIN_DISTANCE, RobotView
 
@@ -38,6 +39,17 @@ class ViewModeTests(unittest.TestCase):
         self.assertEqual(self.view.view_mode, "3d")
         self.assertFalse(self.gl.top_down)
         self.assertTrue(self.view.mode_buttons["3d"].isChecked())
+
+    def test_help_button_lists_the_controls_until_closed(self):
+        self.assertFalse(self.view.help.isVisible())
+        self.view.help_button.click()
+        self.assertTrue(self.view.help.isVisible())
+        texts = {label.text() for label in self.view.help.findChildren(QLabel)}
+        for control in ("Left-drag", "Arrow keys", "Ctrl + right-drag", "Shift + wheel"):
+            self.assertIn(control, texts)
+        self.assertEqual(self.view.view_mode, "3d")  # Not one of the mode buttons.
+        QTest.keyClick(self.view.help, Qt.Key_Escape)
+        self.assertFalse(self.view.help.isVisible())
 
     def test_2d_looks_straight_down_at_the_drawing(self):
         self.view.set_plotter_layer("outline", OUTLINE)

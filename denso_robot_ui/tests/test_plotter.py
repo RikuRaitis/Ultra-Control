@@ -624,6 +624,34 @@ class PlotterTabTests(unittest.TestCase):
         self.assertTrue(plotter.solution.along_line)
         self.assertEqual(len(plotter.solution.joints), len(plotter.track.points))
 
+    def test_rotate_pen_along_line_draws_a_gear_with_the_pen_on_j6(self):
+        """Tooth roots turn the pen 30 degrees in 1.4 mm, and this near the base J5 passes 0."""
+        plotter, window = self.plotter, self.window
+        window.self_collision_guard.setChecked(False)
+        for spin, value in zip(window.tool_offset, (0.0, 0.0, 160.0)):  # As VerticalHolder.
+            spin.setValue(value)
+        plotter.pen_axis.setCurrentIndex(plotter.pen_axis.findData(2))
+        plotter.load_file(str(Path(__file__).parents[2] / "testdata" / "involute-gear-20-teeth.dxf"))
+        for name, value in (("x", 193.0), ("y", 35.7), ("z", 0.0), ("rz", 90.0)):
+            plotter.place_spins[name].setValue(value)
+        plotter.scale.setValue(150.0)
+        plotter.rotate_along.setChecked(True)
+        plotter.generate_track()
+        self.wait_for(lambda: plotter.worker is None, timeout=300)
+        solution, track = plotter.solution, plotter.track
+        self.assertTrue(solution.reachable, plotter.track_status.text())
+        self.assertTrue(solution.along_line)
+        self.assertEqual(len(solution.joints), len(track.points))
+        self.assertLessEqual(np.abs(np.diff(track.pen_angle)).max(), 10.0 + 1e-6)
+        self.assertLess(solution.joints[:, 4].min(), 0.0)  # J5 passes 0 ...
+        self.assertGreater(solution.joints[:, 4].max(), 0.0)
+        self.assertLess(np.abs(solution.joints[:, 3]).max(), 5.0)  # ... and J4 stays still.
+        self.assertLessEqual(np.abs(np.diff(solution.joints, axis=0)).max(), 15.0)
+        # Every turning waypoint ends a robot move, so the pen stays on the line.
+        moves = plotter.robot_moves(solution)
+        ends = np.array([move.point_index for move in moves])
+        self.assertLessEqual(np.abs(np.diff(track.pen_angle[ends])).max(), 10.0 + 1e-6)
+
     def test_unreachable_track_is_reported(self):
         plotter = self.plotter
         plotter.load_file(str(self.svg))

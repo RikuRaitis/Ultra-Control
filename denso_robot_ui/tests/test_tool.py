@@ -96,7 +96,7 @@ class ToolFolderTests(unittest.TestCase):
         self.assertEqual(collision_shapes_mm(Tool(self.folder, "Flat", box_mm={**TOOL_BOX_MM, "z": 0}), []), [])
 
     def test_path_setting_is_relative_inside_the_repository(self):
-        self.assertEqual(path_setting(DEFAULT_TOOL), "tools/HorizontalHolder")
+        self.assertEqual(path_setting(DEFAULT_TOOL), "Plotter tools/HorizontalHolder")
         self.assertEqual(path_setting(self.folder), str(self.folder.resolve()))
 
     def test_the_shipped_tools_load(self):

@@ -62,7 +62,7 @@ import numpy as np
 from .collision import TOOL_BOX_MM, tool_box_corners_mm
 
 REPO = Path(__file__).resolve().parents[2]
-TOOLS_DIR = REPO / "tools"
+TOOLS_DIR = REPO / "Plotter tools"
 DEFAULT_TOOL = TOOLS_DIR / "HorizontalHolder"
 TOOL_FILE = "tool.json"
 MESH_SUFFIXES = (".stl", ".obj", ".ply")
@@ -286,7 +286,7 @@ def mesh_files(folder):
 
 
 def tool_folders(root=TOOLS_DIR):
-    """The tool folders under tools/ (with tool.json or 3D files), sorted by name."""
+    """The tool folders under Plotter tools/ (with tool.json or 3D files), sorted by name."""
     root = Path(root)
     if not root.is_dir():
         return []

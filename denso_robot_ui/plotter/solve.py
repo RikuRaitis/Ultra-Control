@@ -166,8 +166,8 @@ def solve_track(model, track, seed_deg, tool_offset_m, pen_axis, pen_direction, 
     Each linear move between key waypoints is still checked: the pen tip must stay
     within MAX_PEN_DEVIATION_MM of the straight line.
 
-    `screen`: a quick reachability check of the move targets (key and via waypoints) only,
-    without the joint-jump and straight-line checks; the result is not a usable solution.
+    `screen`: a quick reachability check of the move targets (key and via waypoints) only
+    (every waypoint with `pen_angles`), without the joint-jump and straight-line checks; the result is not a usable solution.
     `fail_fast`: stop at the first problem waypoint (screening always does).
     `watch(index, joints, problem)`: called for every waypoint solved (joints) or failed
     (joints None, problem text), to show the search in the 3D view.
@@ -179,7 +179,9 @@ def solve_track(model, track, seed_deg, tool_offset_m, pen_axis, pen_direction, 
     (pen_orientation); `orientation` is then only the first waypoint's, for the start.
     """
     count = len(track.points)
-    if screen and track.key is not None:
+    # With pen_angles the screening solves every waypoint: the pen can turn far between the
+    # move targets, and near J5 = 0° the solver does not converge over such a step.
+    if screen and track.key is not None and pen_angles is None:
         wanted = track.key.copy()
         wanted[::SCREEN_STRIDE] = True  # Nearby seeds keep each solve short.
         if track.via is not None:
@@ -216,6 +218,8 @@ def solve_track(model, track, seed_deg, tool_offset_m, pen_axis, pen_direction, 
             start, _, _ = model.solve_flange_pose(seed, point / 1000.0 - rotation @ offset, rotation,
                                                   START_ITERATIONS)
             seed = _wrap_wrist(start)  # Checked below like every waypoint.
+        elif pen_angles is not None:
+            seed = _turn_flange(model, seed, rotation)
         if problem is None:
             values, position_error, rotation_error = model.solve_flange_pose(
                 seed, point / 1000.0 - rotation @ offset, rotation, POSE_ITERATIONS)
@@ -256,6 +260,17 @@ def solve_track(model, track, seed_deg, tool_offset_m, pen_axis, pen_direction, 
             keys[extra] = True
         _check_linear_moves(model, track, joints, tool_offset_m, ok, failed, problems, keys)
     return TrackSolution(joints, ok, failed, problems, extra_keys=extra)
+
+
+def _turn_flange(model, seed, rotation):
+    """`seed` with J6 turned by the part of the turn to `rotation` that is about J6's own axis.
+    Near J5 = 0° J4 and J6 turn the tool about almost the same axis; solved from the old J6,
+    the turn would be shared between them and J4 would drift until the pose is out of reach.
+    For a pen across J6's axis this changes next to nothing."""
+    turn = model.kinematics.forward(np.radians(seed)[None, :])[0, :3, :3].T @ rotation
+    seed = seed.copy()
+    seed[5] += math.degrees(math.atan2(turn[1, 0] - turn[0, 1], turn[0, 0] + turn[1, 1]))
+    return seed
 
 
 PEN_TURN_STEPS_DEG = tuple(sign * step for step in range(2, 16, 2) for sign in (1, -1))
@@ -302,7 +317,7 @@ SEED_SHOULDER_DEG, SEED_ELBOW_DEG = 45.0, 90.0
 
 
 LINE_ANGLE_PERIOD_DEG = 180.0  # Rotate pen along line: a line drawn either way gives the same pen angle.
-CORNER_TURN_STEP_DEG = 10.0    # A turn on the spot at a sharp corner is split into steps this big at most.
+CORNER_TURN_STEP_DEG = 10.0    # The pen turns at most this much per waypoint, on the spot and while it moves.
 
 
 # A turn this close to half the period (90° for a flat nib) costs about the same either way.
@@ -343,8 +358,11 @@ def along_line_track(track, pen_axis, pen_direction, corner_deg, period=LINE_ANG
     turns while it moves on. At a sharper corner the arm stops anyway: the waypoint keeps
     the incoming direction and copies of it (pen down, same place) turn the pen on the spot
     to the outgoing direction, in steps of at most `step_deg`. Pen up, the angle changes
-    evenly from the end of one line to the start of the next. `period` 180°: a line drawn
-    either way gives the same angle, as for a flat nib, so the pen turns less."""
+    evenly from the end of one line to the start of the next. Where the pen would turn more
+    than `step_deg` between two waypoints (tight curves with short pieces), waypoints are
+    added between them: a bigger turn would count as a jump of J6 (MAX_JOINT_STEP_DEG).
+    `period` 180°: a line drawn either way gives the same angle, as for a flat nib, so the
+    pen turns less."""
     from .track import Track
     zero = pen_orientation(pen_axis, pen_direction, 0.0)
     reference, side = zero[:, (pen_axis + 1) % 3], zero[:, (pen_axis + 2) % 3]
@@ -405,7 +423,19 @@ def along_line_track(track, pen_axis, pen_direction, corner_deg, period=LINE_ANG
     stroke = None if track.stroke is None else np.asarray(track.stroke)[rows].copy()
     via = None if track.via is None else np.full(len(rows), -1)
     curve = None if track.curve is None else np.zeros(len(rows), bool)
-    return Track(points[rows].copy(), down, track.stroke_count, key, stroke, via, curve, pen_angle=angles)
+    points = points[rows]
+    # Split the moves that turn the pen too much. Each added waypoint takes the line number and
+    # pen state of the move it is on; it is no key of its own (solve_track: extra_keys).
+    parts = np.maximum(1, np.ceil(np.abs(np.diff(angles, prepend=angles[0])) / step_deg - 1e-9)).astype(int)
+    ends = np.cumsum(parts) - 1  # Where each waypoint lands.
+    total = int(parts.sum())
+    owner = np.repeat(np.arange(len(parts)), parts)
+    split_key = np.zeros(total, bool)
+    split_key[ends] = key
+    return Track(np.column_stack([np.interp(np.arange(total), ends, points[:, i]) for i in range(3)]),
+                 down[owner], track.stroke_count, split_key, None if stroke is None else stroke[owner],
+                 None if via is None else np.full(total, -1), None if curve is None else np.zeros(total, bool),
+                 pen_angle=np.interp(np.arange(total), ends, angles))
 
 
 def pen_orientation(pen_axis, pen_direction, angle_deg):

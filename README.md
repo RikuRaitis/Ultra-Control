@@ -208,6 +208,7 @@ preferences and are not restored.
     (`plotter/timing.py`) was calibrated on this robot with the logo: measured 40.0 s at
     10% and 22.0 s at 100% speed (50% acceleration), model 40.0 s and 22.3 s. Other
     drawings and settings are estimates; the move to the start position is not included.
+  - The **?** button in the 3D view (beside 3D / 2D) lists its mouse and key controls.
   - The divider between the 3D view and the right-hand panel can be dragged; its position
     is saved as `MAIN_SPLITTER_SIZES`.
   - **Advanced settings** (folded away): paper Z, pen axis, tilt X/Y of the drawing plane,

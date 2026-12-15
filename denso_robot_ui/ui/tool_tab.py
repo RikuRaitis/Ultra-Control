@@ -1,4 +1,4 @@
-"""Tool tab: the tool on the J6 flange, chosen from the tool folders under tools/ (robot/tool.py).
+"""Tool tab: the tool on the J6 flange, chosen from the tool folders under Plotter tools/ (robot/tool.py).
 
 Every edit here is written to the loaded tool's tool.json (0.5 s after the last change, and
 on exit); settings.json keeps only which tool was loaded (TOOL_PATH).
@@ -146,7 +146,7 @@ class ToolTab(QWidget):
         # The tool folders and No tool (Load… and No tool buttons until 2026-12-15).
         self.tool_select = QComboBox()
         self.tool_select.setAccessibleName(self.tr("Tool"))
-        self.tool_select.setToolTip(self.tr("The folders under tools/, or No tool. A folder without tool.json gets "
+        self.tool_select.setToolTip(self.tr("The folders under Plotter tools/, or No tool. A folder without tool.json gets "
                                             "one when selected, with every 3D file in it as a part."))
         self.tool_choices = []  # Tool folders in the list's order; None: No tool.
         self.tool_select.currentIndexChanged.connect(lambda index: self.choose_tool(self.tool_choices[index]))

@@ -16,6 +16,7 @@ from .robot_model import VP6242Model, tool_pose
 from .scene_view import (COMPASS_SIZE, COMPASS_TOP, DEFAULT_FOV_DEG, OVERLAY_MARGIN, TOP_FIT_MARGIN,
                          TOP_FOV_DEG, TOP_MAX_DISTANCE, TOP_MIN_DISTANCE, MarkerLayer, ScaledGLViewWidget,
                          TypedLayer)
+from .view_help import ViewHelp
 from .view_panel import ViewPanel, light_shade, rgba
 
 LINK_COLORS = {
@@ -136,6 +137,12 @@ class RobotView(QWidget):
             switch_layout.addWidget(button)
             self.mode_buttons[mode] = button
         self.mode_buttons["3d"].setChecked(True)
+        self.help = ViewHelp(self)
+        self.help_button = QPushButton("?")
+        self.help_button.setToolTip("Mouse and keys in this view")
+        self.help_button.setAccessibleName("Mouse and keys")
+        self.help_button.clicked.connect(lambda: self.help.open_under(self.help_button))
+        switch_layout.addWidget(self.help_button)
         self.mode_switch.adjustSize()
         self.view.top_right_widget = self.mode_switch  # Top right; the 2D compass sits under it.
         self.view.place_top_right()
