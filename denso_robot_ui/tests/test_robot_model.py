@@ -4,6 +4,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -62,21 +63,23 @@ class KinematicsTests(unittest.TestCase):
 class MeshCacheTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        robot_model._SIMPLIFIED.clear()
+        robot_model._MESHES.clear()
         cls.reference = VP6242Model(URDF, cache_dir=None)
 
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.cache = Path(self.directory.name) / "robot_mesh"
-        robot_model._SIMPLIFIED.clear()
+        robot_model._MESHES.clear()
 
     def tearDown(self):
-        robot_model._SIMPLIFIED.clear()
+        robot_model._MESHES.clear()
         self.directory.cleanup()
 
     def assert_same_mesh(self, model):
         self.assertEqual(len(model.simplified_visuals), len(self.reference.simplified_visuals))
-        for visual, expected in zip(model.simplified_visuals, self.reference.simplified_visuals):
+        self.assertEqual(len(model.visuals), len(self.reference.visuals))
+        for visual, expected in zip(model.simplified_visuals + model.visuals,
+                                    self.reference.simplified_visuals + self.reference.visuals):
             self.assertEqual(visual.link, expected.link)
             np.testing.assert_array_equal(visual.vertices, expected.vertices)
             np.testing.assert_array_equal(visual.faces, expected.faces)
@@ -90,8 +93,9 @@ class MeshCacheTests(unittest.TestCase):
     def test_disk_cache_is_written_and_gives_the_identical_mesh(self):
         self.assert_same_mesh(VP6242Model(URDF, cache_dir=self.cache))
         self.assertEqual(len(self.files()), 1)
-        robot_model._SIMPLIFIED.clear()  # A new process: only the file is left.
-        self.assert_same_mesh(VP6242Model(URDF, cache_dir=self.cache))
+        robot_model._MESHES.clear()  # A new process: only the file is left.
+        with patch.object(robot_model, "_load_trimesh", side_effect=AssertionError("mesh files parsed again")):
+            self.assert_same_mesh(VP6242Model(URDF, cache_dir=self.cache))
         self.assertEqual(len(self.files()), 1)
 
     def test_memory_cache_gives_independent_copies(self):
@@ -105,7 +109,7 @@ class MeshCacheTests(unittest.TestCase):
         VP6242Model(URDF, cache_dir=self.cache)
         (path,) = self.files()
         for damage in (b"not an npz file", path.read_bytes()[:200], b""):
-            robot_model._SIMPLIFIED.clear()
+            robot_model._MESHES.clear()
             path.write_bytes(damage)
             self.assert_same_mesh(VP6242Model(URDF, cache_dir=self.cache))
             self.assertGreater(path.stat().st_size, 1000)  # Rewritten with a valid cache.

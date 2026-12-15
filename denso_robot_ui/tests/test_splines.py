@@ -115,6 +115,14 @@ class SplineClientTests(unittest.TestCase):
         self.assertEqual(commands[-1], [1003, 0, 0, 1, 0, 0, 0, 1, 0, -1])
         self.assertTrue(self.client._motion_active)
 
+    def test_definition_waits_for_a_free_command_slot_only_once(self):
+        """T0 is empty after a point is done, so it is not read again before the next (10.1 #16)."""
+        waits = []
+        wait = self.client._wait_rbs_free
+        self.client._wait_rbs_free = lambda *args: waits.append(1) or wait(*args)
+        self.client.prepare_spline(self.points)
+        self.assertEqual(len(waits), 1)  # Only before the first command.
+
     def test_prepared_curve_is_not_defined_again_and_curves_rotate(self):
         self.assertEqual(self.client.prepare_spline(self.points), 1)
         count = len(self.commands())

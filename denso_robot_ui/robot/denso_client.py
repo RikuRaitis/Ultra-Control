@@ -598,15 +598,17 @@ class DensoRobotClient:
             self._yield_to_feedback()  # Reads only (2026-12-14, 10.1 #2): the wait can last a whole move.
             time.sleep(self.BUSY_RETRY_S)
 
-    def _rbs_run(self, command, cancelled):
+    def _rbs_run(self, command, cancelled, free=False):
         """One RobSlave command that does not move the arm: wait while RobSlave is busy,
         write it, wait until it is taken and done. A command not taken in QUEUE_WAIT_S
-        means RobSlave stopped (for example on a controller error)."""
+        means RobSlave stopped (for example on a controller error). `free`: T0 is known to be
+        empty (this call's last command was just done), so it is not read again first."""
         def check():
             if cancelled() or self._stop_requested:
                 raise MotionRejected("Stopped while defining a free curve")
-        self._wait_rbs_free(check, lambda: MotionUncertain(
-            "RobSlave stayed busy; free curve not defined. Check the controller"))
+        if not free:
+            self._wait_rbs_free(check, lambda: MotionUncertain(
+                "RobSlave stayed busy; free curve not defined. Check the controller"))
         self._rbs_put("T0", command)
         deadline = time.monotonic() + self.QUEUE_WAIT_S
         while self._rbs_command_pending():
@@ -670,9 +672,9 @@ class DensoRobotClient:
             self._partial = {k: p for k, p in self._partial.items() if p[0] != curve}
             part = self._partial[key] = [curve, 0, 0.0]
         curve = part[0]
-        yielded = -float("inf")
+        yielded, cleared = -float("inf"), part[1] == 0
         try:
-            if part[1] == 0:
+            if cleared:
                 self._rbs_run([self.RBS_CLR_SPLINE, curve] + [0] * 7 + [-1], cancelled)
             for count, point in enumerate(points[part[1]:]):
                 if budget_s is not None and count and time.monotonic() - started >= budget_s:
@@ -682,7 +684,7 @@ class DensoRobotClient:
                     raise MotionRejected("Stopped while defining a free curve")
                 self._rbs_put(f"J{self.RBS_SPLINE_POINT}", point)
                 self._rbs_run([self.RBS_SET_SPLINE, curve, self.RBS_POSE_J, self.RBS_SPLINE_POINT]
-                              + [0] * 5 + [-1], cancelled)
+                              + [0] * 5 + [-1], cancelled, free=cleared or count > 0)
                 part[1] += 1
                 if time.monotonic() - yielded >= self.SPLINE_FEEDBACK_S:
                     yielded = time.monotonic()

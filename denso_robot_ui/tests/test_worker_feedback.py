@@ -82,6 +82,22 @@ class WorkerFeedbackTests(unittest.TestCase):
             self.app.processEvents()
         self.assertEqual(calls, ["C"])
 
+    def test_a_curve_sent_before_its_definition_is_not_defined_twice(self):
+        """The move defines its own curve; the waiting request would define it again (10.1 #23)."""
+        calls = []
+        self.client.prepare_spline = lambda points, cancelled=None, budget_s=None, in_turn=False: calls.append(points)
+        self.client.is_connected = Mock(return_value=True)
+        self.client.queue_move = Mock()
+        curve = [(0.0, 0.0, 90.0, 0.0, 30.0, v) for v in (0.0, 1.0)]
+        other = [(0.0, 0.0, 90.0, 0.0, 30.0, v) for v in (1.0, 2.0)]
+        self.worker.prepare_spline(curve)  # One part; the rest waits.
+        self.worker.prepare_spline(other)
+        handled = self.worker.curves_handled
+        self.worker.queue_move(curve[-1], curve[0], 10.0, "spline", False, [tuple(p) for p in curve])
+        self.client.queue_move.assert_called_once()
+        self.assertEqual(list(self.worker._curves), [other])
+        self.assertEqual(self.worker.curves_handled, handled + 1)  # The run engine counts it as done.
+
 
 if __name__ == "__main__":
     unittest.main()

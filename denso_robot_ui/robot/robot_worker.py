@@ -310,6 +310,8 @@ class RobotWorker(QObject):
             options = {"via": via} if path in ("arc", "spline") else {}
             if share is not None:
                 options["share"] = share
+            if path == "spline":
+                self._curve_sent(via)
             self.client.queue_move(targets, start, speed, path=path, blend=blend,
                                    cancelled=self._move_cancelled.is_set, **options)
             accepted = True
@@ -367,6 +369,8 @@ class RobotWorker(QObject):
                 options["via"] = via
             if share is not None:
                 options["share"] = share
+            if path == "spline":
+                self._curve_sent(via)
             self.message.emit(self.client.move_joints(targets, speed, **options))
             accepted = True
             self.state.emit(self.read_state())
@@ -398,6 +402,18 @@ class RobotWorker(QObject):
             dropped = len(self._curves)
             self._curves.clear()
             self.curves_handled += dropped
+
+    def _curve_sent(self, points):
+        """A Move S is about to go out: it defines its own curve if that is still waiting in the
+        queue (or half defined), so the waiting request is dropped. Left there, the same curve
+        was defined again under the next number, which also shifted every later curve's number
+        (about 40 extra definitions after the gear's last curve, robot 2026-12-15 14:30)."""
+        with self._curves_lock:
+            for index, waiting in enumerate(self._curves):
+                if waiting is points or list(waiting) == list(points):
+                    del self._curves[index]
+                    self.curves_handled += 1
+                    return
 
     @Slot(object)
     def prepare_spline(self, points):

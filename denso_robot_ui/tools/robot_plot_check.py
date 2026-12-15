@@ -41,8 +41,6 @@ sharp corners (--corner-scope all: at every join on the paper). 0 (default) leav
 """
 import argparse
 import json
-import logging
-import os
 import re
 import time
 from datetime import datetime
@@ -54,6 +52,7 @@ REPO = Path(__file__).resolve().parents[2]
 PAUSE_S = 0.15
 JOIN_MIN_MM = 2.0     # Lowest speed within this path distance of a join.
 JOIN_WINDOW_MM = 5.0  # Time to pass this path distance before and after a join.
+J5_MARGIN_DEG = 2.0   # Closer to 0° than this, the report warns (wrist singularity, Project_status.md 13).
 KINDS = {"linear": "L", "arc": "C", "spline": "S"}
 
 
@@ -188,7 +187,10 @@ def parse_args():
     parser.add_argument("--blend-pen-changes", action="store_true",
                         help="Blend pen down and up: land and lift the pen with @1, no stop")
     parser.add_argument("--shift", default="0,0", metavar="DX,DY", help="Move the drawing by this much, mm")
+    parser.add_argument("--at", metavar="X,Y[,RZ]", help="The drawing's place, mm and degrees, instead of the "
+                                                         "saved one (robot tests: the same place every time)")
     parser.add_argument("--no-arcs", action="store_true", help="Arcs (C) off: curves as free curves (S)")
+    parser.add_argument("--no-lines", action="store_true", help="Lines (L) off: straight lines as free curves (S)")
     parser.add_argument("--no-free-curves", action="store_true",
                         help="Free curves (S) off: curves fitted with arcs and lines within the Tolerance")
     parser.add_argument("--tolerance", type=float, metavar="MM", help="Tolerance (simplify), mm")
@@ -257,89 +259,28 @@ def sends_after(log_path, since):
 
 def main():
     args = parse_args()
-    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-    from PySide6.QtWidgets import QApplication
-    from denso_robot_ui.logging_setup import setup_logging
     from denso_robot_ui.plotter.recording import analyse
     from denso_robot_ui.robot.denso_client import CORNER_PASS_MM_PER_N, MAX_PASS_N, pass_n
-    from denso_robot_ui.ui.ultra_window import UltraWindow
+    from denso_robot_ui.tools.session import Session
 
     if not 0 <= args.corner_rounding <= MAX_PASS_N:
         raise SystemExit(f"--corner-rounding must be 0-{MAX_PASS_N}")
     runs = [tuple(float(v) for v in run.split("/")) for run in args.runs.split(",") if run.strip()]
-    log_path = None
-    if not args.mock:
-        log_path = setup_logging()
-    log = logging.getLogger("robot_plot_check")
-    app = QApplication.instance() or QApplication([])
-    if args.mock:
-        from denso_robot_ui.robot.mock_client import MockRobotClient as Client
-    else:
-        from denso_robot_ui.robot.denso_client import DensoRobotClient as Client
-    window = UltraWindow(Client(), mock=args.mock)
-    plotter = window.plotter
-    warnings = []
-    original_message = window.message
-
-    def watched_message(text, level=None):
-        original_message(text, level)
-        if level is not None and level >= logging.WARNING or level is None and any(
-                word in text.lower() for word in ("rejected", "error", "not sent", "failed", "no safe way")):
-            warnings.append(text)
-    window.message = watched_message
-
-    def say(text):
-        print(f"{time.strftime('%H:%M:%S')}  {text}", flush=True)
-        log.info("Plot check: %s", text)
-
-    def spin(seconds):
-        end = time.monotonic() + seconds
-        while time.monotonic() < end:
-            app.processEvents(); time.sleep(0.01)
-
-    def finish(code):
-        if window.state == "Connected":
-            if args.go and window.execute_mode.isChecked():
-                window.simulate_mode.click()  # Motors off, RobSlave stopped.
-                end = time.monotonic() + 15
-                while window._robot_step is not None and time.monotonic() < end:
-                    app.processEvents(); time.sleep(0.01)
-            window.disconnect_robot()
-            end = time.monotonic() + 10
-            while window.state != "Disconnected" and time.monotonic() < end:
-                app.processEvents(); time.sleep(0.01)
-        say(f"Ended ({window.state}).")
-        logging.shutdown()
-        os._exit(code)  # Skip the app's save on close: settings.json stays as it is.
-
-    def abort(reason):
-        say(f"ABORT: {reason}")
-        if window.state == "Connected":
-            window.stop()
-            spin(1.0)
-        finish(1)
-
-    def wait(condition, timeout, what):
-        end = time.monotonic() + timeout
-        while not condition():
-            if warnings:
-                abort(f"warning during {what}: {warnings[-1]}")
-            if time.monotonic() > end:
-                abort(f"time-out waiting for {what}")
-            app.processEvents(); time.sleep(0.01)
+    session = Session("Plot check", go=args.go, mock=args.mock)
+    window, plotter, warnings, log_path = session.window, session.window.plotter, session.warnings, session.log_path
+    app, say, spin, wait, abort = session.app, session.say, session.spin, session.wait, session.abort
 
     say(f"Plot check, {'ON THE ROBOT (--go)' if args.go else 'DRY RUN (nothing moves)'}: "
         f"{Path(args.drawing).name}, runs {args.runs}")
-    window.connect_robot()
-    wait(lambda: window.state == "Connected" and window.have_state, 20, "connection and feedback")
-    spin(0.5)  # The app restores the saved drawing once it runs.
-    wait(lambda: plotter.worker is None, 120, "the saved toolpath to restore")
+    session.connect()
     window.tabs.setCurrentWidget(plotter)
     for box, value in ((plotter.free_curves, True), (plotter.arc_moves, True), (plotter.line_moves, True),
                        (plotter.continuous, True), (plotter.corner_stops, False), (plotter.turn_pen, False),
                        (plotter.rotate_along, args.rotate_along),
                        (plotter.pen_change_blend, args.blend_pen_changes),
-                       (plotter.return_to_start, True)):
+                       (plotter.return_to_start, True),
+                       (plotter.skip_unreachable, False), (window.self_collision_guard, True),
+                       (window.ground_check, True)):
         box.setChecked(value)
     plotter.sharp_corner.setValue(40)
     if args.lines_only:
@@ -347,6 +288,8 @@ def main():
         plotter.arc_moves.setChecked(False)
     if args.no_arcs:
         plotter.arc_moves.setChecked(False)
+    if args.no_lines:
+        plotter.line_moves.setChecked(False)
     if args.no_free_curves:
         plotter.free_curves.setChecked(False)
     if args.tolerance is not None:
@@ -359,6 +302,9 @@ def main():
     paper = plotter.place_spins["z"].value()
     plotter.load_file(str(Path(args.drawing)), quiet=True)
     plotter.place_spins["z"].setValue(paper + args.lift)
+    if args.at:
+        for key, value in zip(("x", "y", "rz"), args.at.split(",")):
+            plotter.place_spins[key].setValue(float(value))
     shift = [float(v) for v in args.shift.split(",")]
     for key, delta in zip(("x", "y"), shift):
         plotter.place_spins[key].setValue(plotter.place_spins[key].value() + delta)
@@ -382,6 +328,10 @@ def main():
         + (f"@{args.corner_rounding} ({args.corner_scope}) at {sum(1 for m in moves if pass_n(m.blend))} joins"
            if args.corner_rounding > 0 else "off")
         + f"; pen down / up {'blended (@1)' if args.blend_pen_changes else 'stop'}")
+    j5 = np.abs(plotter.solution.joints[:, 4]).min() if (np.ptp(np.sign(plotter.solution.joints[:, 4])) == 0) else 0.0
+    say("joints over the plot: " + ", ".join(f"J{i + 1} {low:.0f} to {high:.0f}°" for i, (low, high) in enumerate(
+        zip(plotter.solution.joints.min(axis=0), plotter.solution.joints.max(axis=0))))
+        + f"; J5 at least {j5:.1f}° from 0°" + (" - WRIST SINGULARITY: choose another place" if j5 < J5_MARGIN_DEG else ""))
     here = list(window.snapshot.joints[:6])
     now = lowest_points(window, [type("Pose", (), {"joints": here, "drawing": False, "label": "now",
                                                    "path": "joint"})()], here)
@@ -389,9 +339,7 @@ def main():
         f"flange {now['flange'] - paper:.1f} mm, tool's lowest point {now['box'] - paper:.1f} mm "
         f"(measure these with a ruler to check the tool model)")
     if args.go:
-        window.execute_mode.click()
-        wait(lambda: window._can_run, 40, "Execute (RobSlave and motors)")
-        say("Execute ready: RobSlave running, motors on")
+        session.execute_mode()
 
     results = []
     for number, (speed, accel) in enumerate(runs, 1):
@@ -427,34 +375,15 @@ def main():
         since = datetime.now()
         plotter.run_on_robot()
         wait(lambda: plotter.plotting, 10, f"run {number} to start")
-        stopped = None
+        stopped = still_s = None
         if args.stop_after is not None and number == 1:
             end = time.monotonic() + args.stop_after
             while plotter.plotting and time.monotonic() < end:
                 app.processEvents(); time.sleep(0.01)
             if plotter.plotting:
                 stopped = datetime.now()
-                pressed, joints = time.monotonic(), np.array(window.snapshot.joints[:6], float)
-                still_since, still_s, fresh, last = None, None, 0, window.snapshot
                 window.stop()
-                end = time.monotonic() + 15
-                # Standing still: no joint moves 0.01° for 0.3 s, over at least 3 new feedback
-                # samples (2026-12-15: while halt() waited, no feedback came and the arm looked still).
-                while time.monotonic() < end:
-                    app.processEvents(); time.sleep(0.01)
-                    if window.snapshot is last:
-                        continue
-                    last = window.snapshot
-                    now = np.array(last.joints[:6], float)
-                    if np.abs(now - joints).max() > 0.01:
-                        joints, still_since, fresh = now, None, 0
-                    elif still_since is None:
-                        still_since, fresh = time.monotonic(), 1
-                    else:
-                        fresh += 1
-                        if time.monotonic() - still_since >= 0.3 and fresh >= 3:
-                            still_s = still_since - pressed
-                            break
+                still_s = session.time_to_still()
                 say(f"run {number}: Stop pressed {args.stop_after:g} s into the plot; arm still after "
                     f"{'-' if still_s is None else f'{still_s:.2f}'} s (feedback)")
             end = time.monotonic() + 30
@@ -499,6 +428,10 @@ def main():
         say(f"run {number}: measured {summary['measured_s']} s against {estimate:.2f} s; definition "
             f"{report.get('ms_per_point')} ms per point; {len(report.get('pauses', []))} pauses, "
             f"{report.get('paused_s')} s in all ({new[-1].name})")
+        off = summary.get("deviation_mm") or {}
+        result["deviation_mm"], result["speed_mm_s"] = off, summary.get("drawing_speed_mm_s")
+        say(f"    pen path (feedback): off the plan by {off.get('median')} mm median, {off.get('p95')} mm p95, "
+            f"{off.get('max')} mm at most")
         say(f"    way to the start: measured {summary.get('to_start_s')} s, Simulate {sim_to_start:.2f} s; return: "
             f"measured {summary.get('return_s')} s, Simulate "
             f"{'-' if sim_return is None else f'{sim_return:.2f}'} s")
@@ -515,9 +448,10 @@ def main():
 
     if results:
         out = REPO / "logs" / "plots" / f"plot_check_{time.strftime('%Y%m%d-%H%M%S')}.json"
+        out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(json.dumps(results, indent=2), encoding="utf-8")
         say(f"Results saved: {out}")
-    finish(0)
+    session.finish()
 
 
 if __name__ == "__main__":

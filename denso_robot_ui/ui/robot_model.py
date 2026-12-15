@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import partial
 import hashlib
 import math
 import os
@@ -240,12 +241,12 @@ def _simplify_mesh_arrays(vertices: np.ndarray, faces: np.ndarray) -> tuple[np.n
     return _face_sample_mesh_arrays(vertices, faces, target_faces)
 
 
-# The simplified meshes depend only on the URDF, its mesh files and the simplification itself;
-# bump the version when _simplify_mesh_arrays changes. They are kept in this process (by digest)
-# and in an .npz per digest in a git-ignored folder, so a start after the first one skips the ~1-3 s.
-SIMPLIFY_VERSION = 1
+# The full and the simplified meshes depend only on the URDF, its mesh files and the code here;
+# bump the version when _visual_mesh or _simplify_mesh_arrays changes. They are kept in this process (by digest)
+# and in an .npz per digest in a git-ignored folder, so a start after the first one neither parses nor simplifies them (~1-4 s).
+SIMPLIFY_VERSION = 2
 MESH_CACHE_DIR = Path(__file__).resolve().parents[2] / ".cache" / "robot_mesh"
-_SIMPLIFIED: dict[str, list[tuple[np.ndarray, np.ndarray]]] = {}
+_MESHES: dict[str, list[tuple[np.ndarray, np.ndarray]]] = {}
 
 
 def _simplification_digest(urdf_path: Path, mesh_files: list[Path]) -> str:
@@ -291,22 +292,37 @@ def _store_cached_meshes(path: Path, meshes: list[tuple[np.ndarray, np.ndarray]]
         raise
 
 
-def _simplified_meshes(visuals: list[Visual], digest: str, cache_dir: Path | None):
-    meshes = _SIMPLIFIED.get(digest)
+def _robot_meshes(sources: list, digest: str, cache_dir: Path | None):
+    """(full meshes, simplified meshes), one (vertices, faces) per entry of `sources` (functions
+    that build the full mesh; called only when there is no cache)."""
+    count = len(sources)
+    meshes = _MESHES.get(digest)
     if meshes is None:
         path = None if cache_dir is None else Path(cache_dir) / f"{digest}.npz"
-        meshes = None if path is None else _load_cached_meshes(path, len(visuals))
+        meshes = None if path is None else _load_cached_meshes(path, 2 * count)
         if meshes is None:
-            meshes = [_simplify_mesh_arrays(visual.vertices, visual.faces) for visual in visuals]
+            full = [build() for build in sources]
+            meshes = full + [_simplify_mesh_arrays(vertices, faces) for vertices, faces in full]
             if path is not None:
                 try:
                     path.parent.mkdir(parents=True, exist_ok=True)
                     _store_cached_meshes(path, meshes)
                 except Exception:  # A cache that cannot be written only costs the next start its rebuild.
                     pass
-        _SIMPLIFIED.clear()  # One URDF is in use at a time.
-        _SIMPLIFIED[digest] = meshes
-    return [(vertices.copy(), faces.copy()) for vertices, faces in meshes]
+        _MESHES.clear()  # One URDF is in use at a time.
+        _MESHES[digest] = meshes
+    copies = [(vertices.copy(), faces.copy()) for vertices, faces in meshes]
+    return copies[:count], copies[count:]
+
+
+def _mesh_from_file(path: Path, scale: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    mesh = _load_trimesh(path)
+    return _clean_mesh_arrays(np.asarray(mesh.vertices, dtype=float) * scale, np.asarray(mesh.faces, dtype=np.int32).copy())
+
+
+def _cylinder_mesh(radius: float, length: float) -> tuple[np.ndarray, np.ndarray]:
+    mesh = trimesh.creation.cylinder(radius=radius, height=length, sections=32)
+    return _clean_mesh_arrays(np.asarray(mesh.vertices, dtype=float).copy(), np.asarray(mesh.faces, dtype=np.int32).copy())
 
 
 class ArmKinematics:
@@ -374,12 +390,13 @@ class VP6242Model:
         self.joint_by_name: dict[str, Joint] = {}
         self.visuals: list[Visual] = []
         self.simplified_visuals: list[Visual] = []
+        self._mesh_sources: list = []  # Per visual: (link, origin, function that builds its full mesh).
         self._parse()
         digest = _simplification_digest(self.urdf_path, self._mesh_files)
-        self.simplified_visuals = [
-            Visual(visual.link, vertices, faces, visual.origin.copy())
-            for visual, (vertices, faces) in zip(self.visuals, _simplified_meshes(self.visuals, digest, cache_dir))
-        ]
+        meshes = _robot_meshes([build for _, _, build in self._mesh_sources], digest, cache_dir)
+        self.visuals, self.simplified_visuals = (
+            [Visual(link, vertices, faces, origin.copy())
+             for (link, origin, _), (vertices, faces) in zip(self._mesh_sources, kind)] for kind in meshes)
 
         child_links = {j.child for j in self.joints}
         roots = sorted(self.links - child_links)
@@ -431,29 +448,12 @@ class VP6242Model:
                 if mesh_elem is not None:
                     mesh_path = self._resolve_mesh(mesh_elem.attrib["filename"])
                     self._mesh_files.append(mesh_path)
-                    mesh = _load_trimesh(mesh_path)
-                    vertices = np.asarray(mesh.vertices, dtype=float).copy()
                     scale = _vec(mesh_elem.attrib.get("scale"), default=(1.0, 1.0, 1.0))
-                    vertices *= scale
-                    faces = np.asarray(mesh.faces, dtype=np.int32).copy()
-                    vertices, faces = _clean_mesh_arrays(vertices, faces)
-                    self.visuals.append(Visual(link_name, vertices, faces, origin))
+                    self._mesh_sources.append((link_name, origin, partial(_mesh_from_file, mesh_path, scale)))
                 elif cylinder_elem is not None:
                     radius = float(cylinder_elem.attrib["radius"])
                     length = float(cylinder_elem.attrib["length"])
-                    mesh = trimesh.creation.cylinder(radius=radius, height=length, sections=32)
-                    vertices, faces = _clean_mesh_arrays(
-                        np.asarray(mesh.vertices, dtype=float).copy(),
-                        np.asarray(mesh.faces, dtype=np.int32).copy(),
-                    )
-                    self.visuals.append(
-                        Visual(
-                            link_name,
-                            vertices,
-                            faces,
-                            origin,
-                        )
-                    )
+                    self._mesh_sources.append((link_name, origin, partial(_cylinder_mesh, radius, length)))
 
         for joint_elem in root.findall("joint"):
             parent_elem = joint_elem.find("parent")

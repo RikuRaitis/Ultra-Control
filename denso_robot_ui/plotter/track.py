@@ -6,6 +6,8 @@ import math
 
 import numpy as np
 
+from .timing import SPLINE_SLOTS
+
 DRAW_STEP_MM = 2.0     # Waypoint spacing along drawn lines.
 TRAVEL_STEP_MM = 10.0  # Waypoint spacing for pen-up moves.
 SIMPLIFY_MM = 0.2  # Lines may deviate this much from the drawing to save robot moves.
@@ -152,6 +154,29 @@ def _short_line_run(group):
                 marked[start:index] = [True] * (index - start)
             start = None
     return marked
+
+
+# The RC7 keeps 20 free curves; the rest are defined during the plot, and where they are short
+# the arm waits for them (gear with Lines off: 79 curves, 53 waits, 30.7 s instead of 8.7 s; robot
+# 2026-12-15 14:30, 10.1 #23). So in a drawing with more than 20, the shortest curves under
+# SMALL_CURVE_MM are fitted with arcs (Move C) and lines within SHORT_LINE_FIT_MM until 20 are left.
+# Longer curves stay: there is time to define one while another runs (T24, 25 curves, no wait).
+SMALL_CURVE_MM = 20.0
+
+
+def _joined(group):
+    """The points of a run's pieces as one line."""
+    return np.vstack([group[0][1]] + [piece[1:] for _, piece in group[1:]])
+
+
+def _refit_small_curves(groups):
+    """Mark the shortest small free curves in `groups` (runs) "short" (see SMALL_CURVE_MM)."""
+    curves = [group for group in groups if not (len(group) == 1 and group[0][0] in ("line", "arc"))
+              and group[0][0] != "short"]
+    lengths = [float(np.linalg.norm(np.diff(_joined(group), axis=0), axis=1).sum()) for group in curves]
+    for index in np.argsort(lengths, kind="stable")[:max(0, len(curves) - SPLINE_SLOTS)]:
+        if lengths[index] < SMALL_CURVE_MM:
+            curves[index][:] = [("short", points) for _, points in curves[index]]
 
 
 def runs(group, arcs=True, lines=True):
@@ -592,7 +617,8 @@ def build_track(strokes3d, normal, start_lift_mm, travel_lift_mm,
     are one free curve (Move S) through points on the segments themselves (curve_points).
     Without `arc_moves`, circular arcs are part of the free curve too, and without
     `line_moves` straight lines on the paper (pen down, pen up and travel stay Move L).
-    `tolerance` is not used.
+    `tolerance` is not used. With more than SPLINE_SLOTS free curves, the shortest small ones
+    become arcs and lines, whatever the move types.
     """
     normal = np.asarray(normal, dtype=float) / np.linalg.norm(normal)
     exact = splines and paths3d is not None and len(paths3d) > 0
@@ -602,6 +628,10 @@ def build_track(strokes3d, normal, start_lift_mm, travel_lift_mm,
         ordered = [np.vstack([points for _, points in path]) for path in ordered_paths]
     else:
         ordered = order_strokes([np.asarray(s, dtype=float) for s in strokes3d])
+    if exact:
+        line_groups = [[run for stretch in stretches(path, corner_deg) for run in runs(stretch, arc_moves, line_moves)]
+                       for path in ordered_paths]
+        _refit_small_curves([group for groups in line_groups for group in groups])
     points = [ordered[0][0] + normal * start_lift_mm]
     down, key, number, via, curve = [False], [True], [1], [-1], [False]
 
@@ -641,13 +671,10 @@ def build_track(strokes3d, normal, start_lift_mm, travel_lift_mm,
             go(stroke[0] + normal * PEN_APPROACH_MM, travel_step, False, line)
         go(stroke[0], travel_step, False, line)
         if exact:
-            groups = (run for stretch in stretches(ordered_paths[index], corner_deg)
-                      for run in runs(stretch, arc_moves, line_moves))
-            for group in groups:
+            for group in line_groups[index]:
                 kind, piece = group[0]
-                if kind == "short":  # Runs of tiny lines: arcs and lines within SHORT_LINE_FIT_MM.
-                    joined = np.vstack([group[0][1]] + [piece[1:] for _, piece in group[1:]])
-                    for end, middle in fit_segments(joined, SHORT_LINE_FIT_MM, arc_moves):
+                if kind == "short":  # Runs of tiny lines, small curves: arcs and lines within SHORT_LINE_FIT_MM.
+                    for end, middle in fit_segments(_joined(group), SHORT_LINE_FIT_MM, arc_moves):
                         if middle is None:
                             go(end, draw_step, True, line)
                         else:

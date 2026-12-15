@@ -147,6 +147,27 @@ class ExactTrackTests(unittest.TestCase):
         self.assertIn("arc", drawn)
         self.assertLess(len(drawn), 5)
 
+    def test_more_than_20_free_curves_leaves_20_and_refits_the_smallest(self):
+        """Robot 2026-12-15 (10.1 #23): the arm waited 53 times for curves defined during the plot."""
+        def wave(x, length):
+            t = np.linspace(0, 1, 400)
+            return [("curve", np.column_stack((x + length * t, 0.1 * length * np.sin(2 * np.pi * t), 0 * t)))]
+
+        def drawn(paths, **options):
+            track = build_track(None, [0, 0, 1], 30, 5, splines=True, paths3d=paths, **options)
+            return track, [m.path for m in robot_moves(track, solved(track))
+                           if m.drawing and track.down[m.point_index]]
+        small = [wave(50.0 * k, 8.0) for k in range(25)]
+        self.assertEqual(drawn(small[:20])[1].count("spline"), 20)
+        track, paths = drawn(small[:24] + [wave(2000.0, 4.0)])
+        self.assertEqual(paths.count("spline"), 20)
+        self.assertGreater(paths.count("arc"), 0)
+        # The 4 mm one is among those refitted, within SHORT_LINE_FIT_MM of the drawing.
+        near = track.points[(track.points[:, 0] > 1999) & track.down]
+        self.assertLess(np.abs(near[:, 1] - 0.4 * np.sin(2 * np.pi * (near[:, 0] - 2000) / 4)).max(), 0.08)
+        self.assertEqual(drawn([wave(50.0 * k, 30.0) for k in range(25)])[1].count("spline"), 25)  # Long: kept.
+        self.assertEqual(drawn(small, arc_moves=False)[1].count("spline"), 20)
+
     def test_corners_come_from_where_segments_meet(self):
         _, paths = self.track()
         by_kind = {tuple(kind for kind, _ in path): path for path in paths}

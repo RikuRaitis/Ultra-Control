@@ -524,6 +524,8 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
         self.free_curves.setChecked(bool(getattr(config, "PLOTTER_FREE_CURVES", old_mode == "spline")))
         self.free_curves.setToolTip(self.tr(
             "On (normal): drawing curves become smooth Move S through points on the curve, within 0.05 mm. "
+            "In a drawing with more than 20 of them, the shortest (under 20 mm) become arcs and lines within "
+            "0.05 mm: the controller keeps 20 and the arm would wait for the rest. "
             "Off: curves become lines (and arcs, if Arcs is on) within Tolerance."))
         self.arc_moves = QCheckBox(self.tr("Arcs (C)"))
         self.arc_moves.setChecked(bool(getattr(config, "PLOTTER_ARC_MOVES", old_mode in ("spline", "arc"))))
