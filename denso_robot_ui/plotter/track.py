@@ -595,7 +595,7 @@ def corners(stroke, corner_deg, window=CORNER_WINDOW_MM):
 def build_track(strokes3d, normal, start_lift_mm, travel_lift_mm,
                 draw_step=DRAW_STEP_MM, travel_step=TRAVEL_STEP_MM, tolerance=SIMPLIFY_MM, arcs=False,
                 splines=False, corner_deg=MAX_BLEND_CORNER_DEG, paths3d=None, arc_moves=True,
-                line_moves=True):
+                line_moves=True, pieces=None, end_lift_mm=None):
     """Pen track: approach from `start_lift_mm` above the first point, draw each stroke,
     lift `travel_lift_mm` between strokes and retreat `start_lift_mm` at the end.
 
@@ -619,21 +619,33 @@ def build_track(strokes3d, normal, start_lift_mm, travel_lift_mm,
     `line_moves` straight lines on the paper (pen down, pen up and travel stay Move L).
     `tolerance` is not used. With more than SPLINE_SLOTS free curves, the shortest small ones
     become arcs and lines, whatever the move types.
+
+    `pieces` (Skip unreachable lines, reach.py: the plan's pieces, one per stroke): the strokes
+    are drawn in the given order and direction, with the pen-up way and the pen angles of the
+    plan (the track's `pen_angle`). A piece along which the pen turns is drawn as lines only,
+    with a waypoint at least every millimetre. `end_lift_mm`: the last lift, if not the start's.
     """
     normal = np.asarray(normal, dtype=float) / np.linalg.norm(normal)
     exact = splines and paths3d is not None and len(paths3d) > 0
-    if exact:
+    if pieces is not None:
+        ordered_paths = paths3d
+        ordered = [np.asarray(s, dtype=float) for s in strokes3d]
+    elif exact:
         order = _order([p[0][1][0] for p in paths3d], [p[-1][1][-1] for p in paths3d])
         ordered_paths = [_reverse_path(paths3d[i]) if flipped else paths3d[i] for i, flipped in order]
         ordered = [np.vstack([points for _, points in path]) for path in ordered_paths]
     else:
         ordered = order_strokes([np.asarray(s, dtype=float) for s in strokes3d])
+    turning = [piece is not None and len({angle for _, angle in piece["angles"]}) > 1
+               for piece in (pieces or [None] * len(ordered))]
     if exact:
-        line_groups = [[run for stretch in stretches(path, corner_deg) for run in runs(stretch, arc_moves, line_moves)]
-                       for path in ordered_paths]
+        line_groups = [[] if turns else [run for stretch in stretches(path, corner_deg)
+                                         for run in runs(stretch, arc_moves, line_moves)]
+                       for path, turns in zip(ordered_paths, turning)]
         _refit_small_curves([group for groups in line_groups for group in groups])
     points = [ordered[0][0] + normal * start_lift_mm]
     down, key, number, via, curve = [False], [True], [1], [-1], [False]
+    pen_angles = []  # With `pieces`.
 
     def add(p, drawing, line, is_key):
         points.append(p)
@@ -665,12 +677,21 @@ def build_track(strokes3d, normal, start_lift_mm, travel_lift_mm,
     for index, stroke in enumerate(ordered):
         line = index + 1
         lift = start_lift_mm if index == 0 else travel_lift_mm
-        if index:
+        travel = pieces[index]["travel"] if pieces is not None and index else None
+        if travel:
+            for x, y, z, angle in travel:
+                add(np.array([x, y, z]), False, line, True)
+                pen_angles.append(angle)
+        elif index:
             go(stroke[0] + normal * lift, travel_step, False, line)
         if lift > PEN_APPROACH_MM + 1e-6:
             go(stroke[0] + normal * PEN_APPROACH_MM, travel_step, False, line)
         go(stroke[0], travel_step, False, line)
-        if exact:
+        landed = len(points)
+        if turning[index]:
+            for end, _ in fit_segments(stroke, tolerance, False):
+                go(end, draw_step / 2, True, line)
+        elif exact:
             for group in line_groups[index]:
                 kind, piece = group[0]
                 if kind == "short":  # Runs of tiny lines, small curves: arcs and lines within SHORT_LINE_FIT_MM.
@@ -707,45 +728,18 @@ def build_track(strokes3d, normal, start_lift_mm, travel_lift_mm,
                     go(end, draw_step, True, line)
                 else:
                     arc(middle, end, line)
+        if pieces is not None:
+            at, angles = np.array(pieces[index]["angles"], dtype=float).T
+            drawn = np.linalg.norm(np.diff(np.array(points[landed - 1:]), axis=0), axis=1).cumsum()
+            pen_angles += [angles[0]] * (landed - len(pen_angles))
+            pen_angles += np.interp(drawn / max(drawn[-1], 1e-12) * at[-1], at, angles).tolist()
         last = index == len(ordered) - 1
-        go(stroke[-1] + normal * (start_lift_mm if last else travel_lift_mm), travel_step, False, line)
+        end_lift = start_lift_mm if end_lift_mm is None else end_lift_mm
+        go(stroke[-1] + normal * (end_lift if last else travel_lift_mm), travel_step, False, line)
+        if pieces is not None:
+            pen_angles += [angles[-1]] * (len(points) - len(pen_angles))
     return Track(np.array(points), np.array(down), len(ordered), np.array(key), np.array(number),
-                 np.array(via), np.array(curve))
-
-
-LINE_END_MM = 0.05  # Skip unreachable lines: a line is matched by its ends within this distance.
-
-
-def line_ends(track, lines):
-    """(start, end) of the drawn part of each given line (track line numbers), mm. They
-    identify the line in the drawing's line lists, whose order the track does not keep."""
-    ends = []
-    for line in lines:
-        drawn = np.flatnonzero((track.stroke == line) & track.down)
-        if len(drawn):
-            ends.append((track.points[drawn[0] - 1].copy(), track.points[drawn[-1]].copy()))
-    return ends
-
-
-def matches_ends(first, last, ends, tolerance=LINE_END_MM):
-    """True when a line from `first` to `last` (either way round) is one of `ends`."""
-    first, last = np.asarray(first, float), np.asarray(last, float)
-    close = lambda a, b: float(np.linalg.norm(a - np.asarray(b, float))) <= tolerance
-    return any((close(first, s) and close(last, e)) or (close(first, e) and close(last, s)) for s, e in ends)
-
-
-def stroke_ends(stroke):
-    return stroke[0], stroke[-1]
-
-
-def path_ends(path):
-    """First and last point of a placed path (place_paths: [(kind, points), ...])."""
-    return path[0][1][0], path[-1][1][-1]
-
-
-def without_lines(items, ends, ends_of):
-    """`items` (strokes or placed paths) without the lines in `ends`."""
-    return [item for item in items if not matches_ends(*ends_of(item), ends)]
+                 np.array(via), np.array(curve), np.array(pen_angles) if pieces is not None else None)
 
 
 @dataclass

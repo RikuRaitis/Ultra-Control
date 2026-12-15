@@ -24,9 +24,10 @@ from ..robot.collision import GROUND_TOLERANCE_M
 from ..plotter.timing import (accel_mm_s2, move_turns, path_acceleration, plot_timeline, run_acceleration_mm_s2,
                               speed_mm_s)
 from ..plotter.track import (place_paths, MAX_BLEND_CORNER_DEG, SIMPLIFY_MM, Placement, build_track, outline,
-                             place, robot_moves, nearest_wrist, shift_wrist, display_path, smooth_points, MIN_MOVE_DEG, line_ends,
-                             matches_ends, path_ends, stroke_ends, without_lines)
-from ..plotter.solve import along_line_track, solve_track_best, pen_turn_indices, check_track_collisions
+                             place, robot_moves, nearest_wrist, shift_wrist, display_path, smooth_points, MIN_MOVE_DEG)
+from ..plotter.reach import (Cancelled, ReachPlanner, cut_path, joined, left_out, solve_reachable, turns)
+from ..plotter.solve import (TrackSolution, along_line_track, solve_track_best, pen_turn_indices,
+                             check_track_collisions)
 
 LOG = logging.getLogger(__name__)
 PEN_AXES = (("Tool Z", 2), ("Tool X", 0), ("Tool Y", 1))
@@ -42,9 +43,8 @@ SEARCH_SCREEN_POINT_S = 0.004  # Pause per move target in the quick check of an 
 SEARCH_SOLVE_POINT_S = 0.003   # Pause per waypoint in the full solve.
 SEARCH_START_S = 0.25          # Pause on each start pose.
 SEARCH_RESULT_S = 0.4          # Pause on each angle's outcome.
-SKIP_ROUNDS = 5  # Skip unreachable lines: at most this many solves again without the bad lines.
 SEARCH_STAGES = {"screen": "quick check of the move targets", "solve": "full solve of every waypoint",
-                 "turn": "full solve, lines only, the pen angle may change"}
+}
 
 
 def _search_name(angle, wrist):
@@ -60,19 +60,19 @@ class TrackWorker(QThread):
     checking = Signal()  # Solving done; the self-collision check of the track starts.
     trying = Signal(float)  # Screening this pen angle about the pen's own axis.
     watched = Signal(object)  # Show search: one step of the search (dict, see solve_track_best).
-    skipping = Signal(int)  # Skip unreachable lines: solving again without this many lines.
+    planning = Signal()  # Skip unreachable lines: finding the parts of the lines within reach.
 
     def __init__(self, model, track, tool_offset_m, pen_axis, pen_direction, parent=None,
-                 collision_checker=None, show_search=False, turn_track=None, rebuild=None, along=False):
+                 collision_checker=None, show_search=False, turn_track=None, rebuild=None, along=False,
+                 skip=False, turn_up=False, turn_drawing=False):
         super().__init__(parent)
         self.model = model
         self.common = (np.array(tool_offset_m), pen_axis, np.array(pen_direction), dict(config.JOINT_LIMITS))
         self.track = track
-        self.turn_track = turn_track  # Let the pen angle change: the lines-only track.
+        self.turn_track = turn_track  # Rotate pen along line: the lines-only track.
         self.along = along  # Rotate pen along line: solve only turn_track, its pen angles following the line.
-        # Skip unreachable lines: rebuild(ends) gives (track, turn_track) without the lines whose
-        # (start, end) are in `ends`, or (None, None) when no line is left.
-        self.rebuild = rebuild
+        self.rebuild = rebuild  # _track_builder's tracks, also given a plan (reach.py).
+        self.skip, self.turn_up, self.turn_drawing = skip, turn_up, turn_drawing  # What a plan may do.
         self.collision_checker = collision_checker
         self.show_search = show_search
         self._solved = []
@@ -113,46 +113,67 @@ class TrackWorker(QThread):
                                     watch=self._watch if self.show_search else None, along=turn_track.pen_angle)
         return solve_track_best(self.model, track, *self.common, cancelled=self.isInterruptionRequested,
                                 progress=self.progress.emit, check=check, trying=self.trying.emit,
-                                watch=self._watch if self.show_search else None, turn_track=turn_track)
+                                watch=self._watch if self.show_search else None)
 
     def run(self):
         try:
-            track, turn_track, skipped = self.track, self.turn_track, []
-            for round_ in range(SKIP_ROUNDS + 1):
-                solution = self._solve(track, turn_track)
-                if solution is None:
-                    return  # Cancelled.
-                if solution.reachable or self.rebuild is None or round_ == SKIP_ROUNDS:
-                    break  # The solution always belongs to `track` / `turn_track`.
-                # Skip unreachable lines: drop every line with a problem waypoint and solve again,
-                # so what is plotted (travel included) is always checked as a whole.
-                used = turn_track if solution.lines_only else track
-                lines = sorted({int(line) for line in used.stroke[solution.failed]})
-                if not lines:
-                    break
-                ends = skipped + line_ends(used, lines)
-                rebuilt, rebuilt_turn = self.rebuild(ends)
-                if rebuilt is None:
-                    solution.nothing_left = True
-                    skipped = ends
-                    break
-                track, turn_track, skipped = rebuilt, rebuilt_turn, ends
-                self.skipping.emit(len(skipped))
-            solution.track, solution.turn_track, solution.skipped = track, turn_track, skipped
-            self.solved.emit(solution)
+            solution = self._planned() if self.skip or self.turn_up or self.turn_drawing else self._whole()
+            if solution is not None:
+                self.solved.emit(solution)
+        except Cancelled:
+            pass
         except Exception as exc:  # Reported to the user; never crash the UI thread.
             LOG.exception("Track generation failed")
             self.failed.emit(str(exc))
 
+    def _whole(self):
+        solution = self._solve(self.track, self.turn_track)
+        if solution is not None:
+            solution.track, solution.turn_track = self.track, self.turn_track
+        return solution
+
+    def _planned(self):
+        """The whole drawing when one pen angle draws it, else a plan: the pen turning (Turn pen
+        while up / while drawing), and only the parts within reach (Skip unreachable lines).
+        None when cancelled."""
+        tracks = self.rebuild
+        self.planning.emit()
+        planner = ReachPlanner(self.model, tracks.source, tracks.normal, *tracks.lifts, *self.common,
+                               checker=self.collision_checker, cancelled=self.isInterruptionRequested,
+                               progress=self.progress.emit)
+        whole = None
+        if self.along or not self.skip or planner.single_angle_may_do():
+            whole = self._whole()
+            if whole is None or whole.reachable:
+                return whole
+
+        def check(track, solution):
+            self.checking.emit()
+            return check_track_collisions(self.collision_checker, track, solution,
+                                          cancelled=self.isInterruptionRequested, progress=self.progress.emit)
+        solution, track = solve_reachable(
+            planner, lambda plan: tracks(plan)[0], self.common, turn_up=self.turn_up,
+            turn_drawing=self.turn_drawing, along=self.along, whole=not self.skip,
+            check=check if self.collision_checker is not None else None, round_started=self.planning.emit)
+        if solution is None and not self.skip:
+            return whole  # Not the whole drawing even so: what is wrong at one pen angle.
+        if solution is None:  # Nothing within reach.
+            count = len(self.track.points)
+            solution = TrackSolution(np.full((count, 6), np.nan), np.zeros(count, bool), np.ones(count, bool),
+                                     ["no part of any line is within reach"])
+            solution.nothing_left, track = True, self.track
+        solution.track = solution.turn_track = track
+        return solution
+
 
 class TrackBuilder(QThread):
     """Builds the tracks off the UI thread (Generate's first step, about 1 s on a large
-    drawing): tracks() and, when the saved toolpath skipped lines, tracks(skipped) for its
+    drawing): tracks() and, when the saved toolpath left parts out, tracks(plan) for its
     restore. Read `built`, `rebuilt` and `error` once it has finished."""
 
-    def __init__(self, tracks, skipped, parent=None):
+    def __init__(self, tracks, plan, parent=None):
         super().__init__(parent)
-        self.tracks, self.skipped = tracks, skipped
+        self.tracks, self.plan = tracks, plan
         self.built = self.rebuilt = self.error = None
         self.dropped = False  # Cancelled or settings changed: also after run() returned, which Qt's flag misses.
 
@@ -163,8 +184,11 @@ class TrackBuilder(QThread):
     def run(self):
         try:
             self.built = self.tracks()
-            if self.skipped and not self.isInterruptionRequested():
-                self.rebuilt = self.tracks(self.skipped)
+            if self.plan and not self.isInterruptionRequested():
+                try:
+                    self.rebuilt = self.tracks(self.plan)
+                except (KeyError, IndexError, TypeError, ValueError) as exc:  # Of another drawing: not used.
+                    LOG.info("Saved plotter toolpath not rebuilt: %r", exc)
         except Exception as exc:  # Reported to the user; never crash the UI thread.
             LOG.exception("Track build failed")
             self.error = str(exc)
@@ -212,6 +236,7 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
         self.track = None
         self.solution = None
         self.worker = None
+        self._failed = False  # The last Generate ended with an error.
         self.sim = None
         self._drag = None
         self.sim_rate = 1.0  # Simulation runs in real time (tests speed it up).
@@ -228,9 +253,9 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
         self.view.view.shift_handler = self.handle_view_mouse
         self._restored = False
         self._solution_key = None
-        self._turn_track = None  # Let the pen angle change: the lines-only track of the solve.
-        self._rebuilt = ([], None)  # (skipped, tracks without them) from TrackBuilder, for the restore.
-        self._skipped_strokes = []  # Skip unreachable lines: the placed lines left out of the toolpath.
+        self._turn_track = None  # Rotate pen along line: the lines-only track of the solve.
+        self._rebuilt = (None, None)  # (plan, its tracks) from TrackBuilder, for the restore.
+        self._skipped_strokes = []  # Skip unreachable lines: the parts of the lines left out of the toolpath.
         # Plot progress over the bottom of the 3D view (robot runs and Simulate).
         self.progress = PlotProgressOverlay(self.view.view)
         self._progress_plan = None  # (planned end time of each run move, total) of the running plot.
@@ -547,13 +572,22 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
         self.continuous.setChecked(bool(getattr(config, "PLOTTER_CONTINUOUS", True)))
         self.continuous.setToolTip(self.tr("On (normal): moves along a line blend into each other (pass motion). "
                                            "Off stops after every move, only for troubleshooting."))
-        self.turn_pen = QCheckBox(self.tr("Let the pen angle change"))
-        self.turn_pen.setChecked(bool(getattr(config, "PLOTTER_TURN_PEN", False)))
-        self.turn_pen.setToolTip(self.tr(
-            "Off (normal): the pen keeps one angle about its own axis for the whole drawing. On: when no "
-            "single angle reaches every waypoint, Generate solves again letting the pen turn about its axis "
-            "where it must (as jogging does). That toolpath draws with lines (Move L) only: arcs and free "
-            "curves keep the pen on the line only at one angle."))
+        # Two settings since 2026-12-16 (Let the pen angle change before, PLOTTER_TURN_PEN).
+        before = bool(getattr(config, "PLOTTER_TURN_PEN", False))
+        self.turn_up = QCheckBox(self.tr("Turn pen while up"))
+        self.turn_up.setChecked(bool(getattr(config, "PLOTTER_TURN_PEN_UP", before)))
+        self.turn_up.setToolTip(self.tr(
+            "Off (normal): the pen keeps one angle about its own axis for the whole drawing. On: where no single "
+            "angle reaches everything, the pen turns between lines, so each line gets an angle that reaches it. "
+            "Arcs and free curves stay. Turning takes time, and lines drawn at different angles meet exactly only "
+            "if the tool offset is exact. Not used with Rotate pen along line."))
+        self.turn_drawing = QCheckBox(self.tr("Turn pen while drawing"))
+        self.turn_drawing.setChecked(bool(getattr(config, "PLOTTER_TURN_PEN_DRAWING", before)))
+        self.turn_drawing.setToolTip(self.tr(
+            "Off (normal): the pen never turns while it draws. On: where no single angle reaches a whole line, the "
+            "pen turns while drawing it instead of lifting. That line is drawn with lines (Move L) only, more "
+            "slowly: arcs and free curves keep the pen on the line only at one angle. Not used with Rotate pen "
+            "along line."))
         # Ink dots (logo, robot 2026-12-15): the pen rested on the paper while the arm stopped at
         # every pen down and pen up. Off until a robot test with the pen on the paper confirms it.
         self.pen_change_blend = QCheckBox(self.tr("Blend pen down and up"))
@@ -574,10 +608,12 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
         self.skip_unreachable = QCheckBox(self.tr("Skip unreachable lines"))
         self.skip_unreachable.setChecked(bool(getattr(config, "PLOTTER_SKIP_UNREACHABLE", False)))
         self.skip_unreachable.setToolTip(self.tr(
-            "Off (normal): a drawing with any unreachable line cannot be plotted. On: Generate leaves out every "
-            "line with a waypoint the robot cannot reach (or that the self-collision guard refuses) and solves "
-            f"the rest again, up to {SKIP_ROUNDS} times. Only a toolpath that passes every check as a whole is "
-            "plotted; the skipped lines are shown in the 3D view (View panel: Skipped lines)."))
+            "Off (normal): a drawing with any unreachable part cannot be plotted. On: every line is drawn as far "
+            "as the robot reaches, also when that is in the middle of it, and goes on where it comes back within "
+            "reach; the pen stops 1-2 mm before the limit. Generate picks the pen angle that draws the most. With "
+            "Turn pen while up and Turn pen while drawing the pen also turns to draw more. Only a "
+            "toolpath that passes every check as a whole is plotted; the parts left out are red in the 3D view "
+            "(View panel: Skipped lines)."))
         self.return_to_start = QCheckBox(self.tr("Return to start after plot"))
         self.return_to_start.setChecked(bool(getattr(config, "PLOTTER_RETURN_TO_START", True)))
         self.return_to_start.setToolTip(self.tr(
@@ -590,7 +626,8 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
                         (None, self.corner_rounding), (self.tr("Corner distance"), self.corner_pass_box),
                         (self.tr("Apply at"), self.corner_pass_scope), (None, self.pen_change_blend),
                         (None, self.continuous), (None, self.return_to_start),
-                        (None, self.show_search), (None, self.turn_pen), (None, self.rotate_along),
+                        (None, self.show_search), (None, self.turn_up), (None, self.turn_drawing),
+                        (None, self.rotate_along),
                         (None, self.skip_unreachable),
                         (None, self.commands_button)))
         a.addWidget(QLabel(self.tr("Move types")), row, 0); a.addWidget(self.curves, row, 1, 1, 3)
@@ -627,8 +664,11 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
         for widget in (self.start_lift, self.travel_lift, self.tolerance):
             widget.valueChanged.connect(lambda *_: self.invalidate_track())
         self.pen_axis.currentIndexChanged.connect(lambda *_: self.invalidate_track())
-        self.turn_pen.toggled.connect(lambda *_: self.invalidate_track())
+        self.turn_up.toggled.connect(lambda *_: self.invalidate_track())
+        self.turn_drawing.toggled.connect(lambda *_: self.invalidate_track())
         self.rotate_along.toggled.connect(lambda *_: self.invalidate_track())
+        self.rotate_along.toggled.connect(self._turn_state)
+        self._turn_state()
         self.skip_unreachable.toggled.connect(lambda *_: self.invalidate_track())
         self.free_curves.toggled.connect(self._line_moves_state)
         self._line_moves_state()
@@ -660,6 +700,16 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
         if self.curve_mode() != "spline" or not getattr(self.drawing, "paths", None):
             return None
         return place_paths(self.drawing.paths, self.drawing.center, placement)
+
+    def _turn_state(self, *_):
+        """Rotate pen along line decides the pen angle itself."""
+        for box in (self.turn_up, self.turn_drawing):
+            box.setEnabled(not self.rotate_along.isChecked())
+
+    def turning(self):
+        """(Turn pen while up, Turn pen while drawing) as used: neither with Rotate pen along line."""
+        along = self.rotate_along.isChecked()
+        return self.turn_up.isChecked() and not along, self.turn_drawing.isChecked() and not along
 
     def _accuracy_state(self, *_):
         exact = self.curve_mode() == "spline"
@@ -1015,9 +1065,9 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
             return  # Nothing saved: skip build_track (about 0.85 s at startup).
         self.invalidate_track()
         placement = self.placement()
+        self._failed = False
         tracks = self._tracks = self._track_builder(placement)
-        skipped = self._saved_skipped()
-        builder = self.worker = TrackBuilder(tracks, skipped, self)
+        builder = self.worker = TrackBuilder(tracks, self._saved_plan(), self)
         builder.finished.connect(lambda: self._track_built(builder, placement, saved_only))
         if not saved_only:
             self.track_status.setText("Building the toolpath…")
@@ -1031,7 +1081,7 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
         builder.deleteLater()
         if builder.dropped or builder.built is None:
             if builder.error is not None:
-                self.window.message(f"Track generation failed: {builder.error}")
+                self._generation_failed(builder.error)
             elif getattr(builder, "user_cancelled", False):
                 self.track_status.setText("Toolpath generation cancelled.")
             self._update_buttons()
@@ -1043,9 +1093,9 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
         if self.track is None:  # No line to draw.
             self._update_buttons()
             return
-        self._rebuilt = (builder.skipped, builder.rebuilt)
+        self._rebuilt = (builder.plan, builder.rebuilt)
         guard = self.window.self_collision_guard.isChecked()
-        # Keys of the whole drawing's tracks: a toolpath with skipped lines is saved under them too.
+        # Keys of the whole drawing's tracks: a toolpath with parts left out is saved under them too.
         self._solution_key = self._solve_key(self.track, placement, guard)
         self._turn_key = (None if self._turn_track is None else
                           self._solve_key(self._turn_track, placement, guard, lines_only=True))
@@ -1082,11 +1132,12 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
                                   self.pen_axis.currentData(), -placement.normal(), self,
                                   collision_checker=checker, show_search=self.show_search.isChecked(),
                                   turn_track=self._turn_track,
-                                  rebuild=tracks if self.skip_unreachable.isChecked() else None,
+                                  rebuild=tracks, skip=self.skip_unreachable.isChecked(),
+                                  turn_up=self.turning()[0], turn_drawing=self.turning()[1],
                                   along=self.rotate_along.isChecked())
         worker = self.worker
-        self.worker.skipping.connect(lambda count: self.track_status.setText(
-            f"Some lines are not reachable: solving again without {count} line{'s' if count != 1 else ''}…"))
+        self.worker.planning.connect(lambda: setattr(self, "_work", "Finding the parts within reach:"))
+        self.worker.planning.connect(lambda: self.track_status.show_progress("Finding the parts within reach…"))
         self.worker.watched.connect(lambda info: self._show_search_step(worker, info))
         self._work = "Solving"
         self.worker.checking.connect(lambda: setattr(self, "_work", "Checking self-collision on"))
@@ -1096,7 +1147,7 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
         self.worker.progress.connect(lambda percent: self.track is not None and self.track_status.show_progress(
             f"{self._work} {len(self.track.points)} waypoints… {percent}%"))
         self.worker.solved.connect(self._track_solved)
-        self.worker.failed.connect(lambda text: self.window.message(f"Track generation failed: {text}"))
+        self.worker.failed.connect(self._generation_failed)
         self.worker.finished.connect(self._worker_finished)
         self.track_status.setText("Choosing the pen angle…")
         LOG.info("Generating plotter track: %d waypoints, %d lines", len(self.track.points), self.track.stroke_count)
@@ -1104,34 +1155,51 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
         self._update_buttons()
 
     def _track_builder(self, placement):
-        """tracks(ends=()) -> (track, lines-only track or None) of the placed drawing without
-        the lines whose (start, end) are in `ends`; (None, None) when no line is left. Safe to
-        call from the solve worker: it uses only values read here."""
+        """tracks() -> (track, lines-only track or None) of the placed drawing; (None, None)
+        without lines. tracks(plan) -> the track of a plan's parts of it (Skip unreachable lines,
+        reach.py), twice. Safe to call from the solve worker: it uses only values read here."""
         strokes = place(self.drawing.strokes, self.drawing.center, placement)
         paths = self._placed_paths(placement)
         normal, start_lift, travel_lift = placement.normal(), self.start_lift.value(), self.travel_lift.value()
         tolerance, corner, mode = self.tolerance.value(), self.sharp_corner.value(), self.curve_mode()
         arc_moves, line_moves = self.arc_moves.isChecked(), self.line_moves.isChecked()
         along, pen_axis = self.rotate_along.isChecked(), self.pen_axis.currentData()
-        turn = self.turn_pen.isChecked() or along
 
-        def tracks(ends=()):
-            kept = without_lines(strokes, ends, stroke_ends) if len(ends) else strokes
-            kept_paths = paths if paths is None or not len(ends) else without_lines(paths, ends, path_ends)
-            if not kept or (paths is not None and not kept_paths):
+        source = paths if paths else [[("line", stroke)] for stroke in strokes]  # What a plan cuts.
+
+        def tracks(plan=None):
+            if plan is not None:
+                cut = [cut_path(source[piece["line"]], piece["from"], piece["to"]) for piece in plan["pieces"]]
+                lines = [joined(path) for path in cut]
+                if along:
+                    track = along_line_track(build_track(lines, normal, start_lift, travel_lift, tolerance=tolerance,
+                                                         corner_deg=corner), pen_axis, -normal, corner)
+                else:
+                    track = build_track(lines, normal, start_lift, travel_lift, tolerance=tolerance, arcs=mode == "arc",
+                                        splines=mode == "spline", arc_moves=arc_moves, line_moves=line_moves,
+                                        corner_deg=corner, paths3d=cut if paths else None, pieces=plan["pieces"],
+                                        end_lift_mm=plan["end_lift"])
+                return track, track
+            if not strokes or (paths is not None and not paths):
                 return None, None
-            track = build_track(kept, normal, start_lift, travel_lift, tolerance=tolerance, arcs=mode == "arc",
+            track = build_track(strokes, normal, start_lift, travel_lift, tolerance=tolerance, arcs=mode == "arc",
                                 splines=mode == "spline", arc_moves=arc_moves, line_moves=line_moves,
-                                corner_deg=corner, paths3d=kept_paths)
+                                corner_deg=corner, paths3d=paths)
             turn_track = None
-            if turn:  # Lines only (Move L): the pen may turn along every move.
-                turn_track = track if mode == "line" else build_track(
-                    kept, normal, start_lift, travel_lift, tolerance=tolerance, corner_deg=corner)
-                if along:  # Rotate pen along line: the pen angle of every waypoint, turns at sharp corners.
-                    turn_track = along_line_track(turn_track, pen_axis, -normal, corner)
+            if along:  # Rotate pen along line: lines only (Move L), the pen angle of every waypoint, turns at corners.
+                turn_track = along_line_track(track if mode == "line" else build_track(
+                    strokes, normal, start_lift, travel_lift, tolerance=tolerance, corner_deg=corner),
+                    pen_axis, -normal, corner)
             return track, turn_track
-        tracks.strokes = strokes  # The whole drawing's lines: the skipped ones are drawn from these.
+        tracks.source, tracks.normal, tracks.lifts = source, normal, (start_lift, travel_lift)
         return tracks
+
+    def _generation_failed(self, text):
+        """An error stopped Generate (not the user): say so, also after the worker has ended."""
+        self._failed = True
+        self.track_status.setStyleSheet("color: #e45b4a;")
+        self.track_status.setText(f"Toolpath generation failed: {text}")
+        self.track_status.setStyleSheet("")
 
     def _worker_finished(self):
         worker, self.worker = self.worker, None
@@ -1141,7 +1209,8 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
         if self.solution is None and self.track is not None:
             self.track = None
             self.view.clear_plotter_layers("track_up")
-            self.track_status.setText("Toolpath generation cancelled.")
+            if not self._failed:
+                self.track_status.setText("Toolpath generation cancelled.")
         self._update_buttons()
         if self.window.closing:
             self.window.close()
@@ -1152,11 +1221,10 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
         if getattr(solution, "track", None) is not None:  # From the worker: the tracks it solved last.
             self._turn_track = solution.turn_track
             self.track = solution.turn_track if solution.lines_only else solution.track
-            skipped = solution.skipped
-            self._skipped_strokes = ([s for s in self._tracks.strokes if matches_ends(*stroke_ends(s), skipped)]
-                                     if skipped else [])
+            self._skipped_strokes = ([] if solution.plan is None or not solution.reachable else
+                                     left_out(self._tracks.source, solution.plan))
         if solution.lines_only and getattr(self, "_turn_key", None) is not None:
-            # Let the pen angle change: the solution belongs to the lines-only track.
+            # Rotate pen along line: the solution belongs to the lines-only track.
             self._solution_key = self._turn_key
         if solution.extra_keys is not None and len(solution.extra_keys):
             self.track.key[solution.extra_keys] = True  # Where the pen turns: short moves.
@@ -1176,20 +1244,20 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
         if solution.reachable and solution.along_line:
             summary += (f" The pen follows the line at {solution.pen_angle_deg:.0f}° to it and turns "
                         f"{solution.pen_angle_change_deg or 0:.0f}° in all; lines (Move L) only.")
-        elif solution.reachable and solution.lines_only:
-            summary += (f" No single pen angle reaches the whole drawing: the pen angle changes by "
-                        f"{solution.pen_angle_change_deg or 0:.0f}° along it, starting at {solution.pen_angle_deg:.0f}°; "
-                        "lines (Move L) only.")
+        elif solution.reachable and solution.plan is not None and solution.pen_angle_change_deg > 0.5:
+            turning = sum(map(turns, solution.plan["pieces"]))
+            summary += (f" The pen angle changes by {solution.pen_angle_change_deg:.0f}° along the drawing, starting at "
+                        f"{solution.pen_angle_deg:.0f}°" + (f"; {turning} line{'s' if turning != 1 else ''} drawn while "
+                        "the pen turns (Move L only)." if turning else ", only with the pen up."))
         elif solution.reachable and solution.pen_angle_deg is not None:
             summary += (f" Pen angle {solution.pen_angle_deg:.0f}° about its axis (least wrist travel: "
                         f"{solution.wrist_travel_deg:.0f}°).")
-        skipped = len(getattr(solution, "skipped", None) or [])
         if getattr(solution, "nothing_left", False):
             summary += " No line of the drawing can be plotted."
-        elif skipped:
-            total = skipped + track.stroke_count
-            summary = (f"{skipped} of {total} lines skipped (not reachable; shown in the 3D view as Skipped lines). "
-                       + summary)
+        elif self._skipped_strokes:
+            drawn, total, parts = solution.plan["drawn_mm"], solution.plan["total_mm"], len(self._skipped_strokes)
+            summary = (f"{100 * drawn / total:.1f} % of the drawing within reach; {(total - drawn) / 1000:.2f} m in "
+                       f"{parts} part{'s' if parts != 1 else ''} left out (red in the 3D view: Skipped lines). " + summary)
         self.show_moves()
         if solution.reachable:
             restored, self._restored = self._restored, False
@@ -1218,7 +1286,7 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
             return  # A cancelled run's late steps.
         self._search_shown = True
         event, points = info["event"], self.track.points
-        if info.get("stage") == "turn" and self._turn_track is not None:
+        if self._turn_track is not None:
             points = self._turn_track.points
         name = _search_name(info["angle"], info["wrist"])
         if event == "no_start":
@@ -1254,8 +1322,7 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
     def _show_search_results(self, current):
         lines = [current]
         for stage, title in (("screen", "Quick checks (✓ wrist travel, ✗ not reachable)"),
-                             ("solve", "Full solves, least wrist travel first"),
-                             ("turn", "Pen angle may change, lines only")):
+                             ("solve", "Full solves, least wrist travel first")):
             done = [f"{name} {outcome}" for kind, name, outcome in self._search_results if kind == stage]
             if done:
                 lines.append(f"{title}: " + " · ".join(done))
@@ -1303,7 +1370,8 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
         self.view.set_plotter_layer("pen_up", np.array(ups) if ups else None)
         self.view.set_plotter_layer("waypoints", track.points[waypoints] if waypoints else None)
         turns = pen_turn_indices(self.view.model, solution.joints, self.pen_axis.currentData(),
-                                 -self.placement().normal()) if solution.lines_only else []
+                                 -self.placement().normal()) if (
+                                     solution.lines_only or solution.plan is not None) else []
         self.view.set_plotter_layer("pen_turns", track.points[turns] if len(turns) else None)
         tool_turns = move_turns(lambda q: self.view.model.kinematics.forward(q, None), moves)
         self.timeline = plot_timeline(track, moves, *self.speed_percents(), turns=tool_turns)
@@ -1483,7 +1551,8 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
                 "PLOTTER_CORNER_PASS_N": self.corner_pass_n_value(),
                 "PLOTTER_CORNER_PASS_ALL": bool(self.corner_pass_scope.currentData()),
                 "PLOTTER_SHARP_CORNER_DEG": self.sharp_corner.value(),
-                "PLOTTER_TURN_PEN": self.turn_pen.isChecked(),
+                "PLOTTER_TURN_PEN_UP": self.turn_up.isChecked(),
+                "PLOTTER_TURN_PEN_DRAWING": self.turn_drawing.isChecked(),
                 "PLOTTER_ROTATE_ALONG_LINE": self.rotate_along.isChecked(),
                 "PLOTTER_SKIP_UNREACHABLE": self.skip_unreachable.isChecked(),
                 "PLOTTER_TOOLPATH": self._toolpath_setting()}

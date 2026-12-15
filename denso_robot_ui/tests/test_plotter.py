@@ -255,7 +255,8 @@ class PlotterTabTests(unittest.TestCase):
             "PLOTTER_FREE_CURVES": True,
             "PLOTTER_ARC_MOVES": True,
             "PLOTTER_LINE_MOVES": True,
-            "PLOTTER_TURN_PEN": False,
+            "PLOTTER_TURN_PEN_UP": False,
+            "PLOTTER_TURN_PEN_DRAWING": False,
             "PLOTTER_ROTATE_ALONG_LINE": False,
             "PLOTTER_SKIP_UNREACHABLE": False,
             "PLOTTER_TRAVEL_SPEED_MM_S": 800.0,
@@ -316,14 +317,14 @@ class PlotterTabTests(unittest.TestCase):
         self.wait_for(lambda: plotter.worker is None, timeout=120)
         self.assertTrue(plotter.solution.reachable, plotter.track_status.text())
         self.assertEqual(plotter.track.stroke_count, 1)
-        self.assertIn("1 of 2 lines skipped", plotter.track_status.text())
+        self.assertIn("50.0 % of the drawing within reach; 0.02 m in 1 part left out", plotter.track_status.text())
         self.assertLess(plotter.track.points[:, 0].max(), 400.0)  # Only the reachable line.
         self.assertTrue(view.plotter_items["skipped"].visible())
         self.assertGreater(view.plotter_items["skipped"].pos[:, 0].min() * 1000, 1290.0)
         self.assertTrue(plotter.can_simulate())
         # Saved with the toolpath; the next Generate restores it without solving.
         saved = plotter._toolpath_setting()
-        self.assertEqual(len(saved["skipped"]), 1)
+        self.assertEqual(len(saved["plan"]["pieces"]), 1)
         points = plotter.track.points.copy()
         with patch.object(config, "PLOTTER_TOOLPATH", saved, create=True):
             plotter.generate_track()
@@ -334,15 +335,43 @@ class PlotterTabTests(unittest.TestCase):
         plotter.skip_unreachable.setChecked(False)  # Changes the toolpath: generate again.
         self.assertIsNone(plotter.solution)
         self.assertFalse(view.plotter_items["skipped"].visible())
-        # No rounds left: the last failed solve is shown as it is, nothing dropped after it
-        # (it once dropped lines anyway and crashed on the mismatched waypoints).
+        # Nothing within reach: says so, and nothing can be plotted.
         plotter.skip_unreachable.setChecked(True)
-        with patch("denso_robot_ui.ui.plotter_tab.SKIP_ROUNDS", 0):
+        plotter.place_spins["x"].setValue(-900.0)
+        plotter.place_spins["y"].setValue(900.0)
+        plotter.generate_track()
+        self.wait_for(lambda: plotter.worker is None, timeout=120)
+        self.assertFalse(plotter.solution.reachable)
+        self.assertIn("No line of the drawing can be plotted", plotter.track_status.text())
+        self.assertEqual(len(plotter.solution.failed), len(plotter.track.points))
+
+    def test_a_line_is_cut_where_the_reach_ends(self):
+        plotter, view = self.plotter, self.window.robot_view
+        svg = Path(self.directory.name) / "long.svg"  # 400 mm along X, half of it out of reach.
+        svg.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="400mm" height="10mm" '
+                       'viewBox="0 0 400 10"><path d="M0 5 H400"/></svg>', encoding="utf-8")
+        plotter.load_file(str(svg))
+        plotter.place_spins["x"].setValue(480.0)
+        plotter.skip_unreachable.setChecked(True)
+        for turn in (False, True):
+            plotter.turn_up.setChecked(turn)
+            plotter.turn_drawing.setChecked(turn)
             plotter.generate_track()
             self.wait_for(lambda: plotter.worker is None, timeout=120)
-        self.assertFalse(plotter.solution.reachable)
-        self.assertEqual(plotter.track.stroke_count, 2)
-        self.assertEqual(len(plotter.solution.failed), len(plotter.track.points))
+            self.assertTrue(plotter.solution.reachable, plotter.track_status.text())
+            drawn = plotter.track.points[plotter.track.down]
+            self.assertGreater(drawn[:, 0].max() - drawn[:, 0].min(), 50.0)
+            self.assertLess(drawn[:, 0].max(), 500.0)
+            # Red is exactly the rest of the line.
+            red = view.plotter_items["skipped"].pos[:, 0] * 1000
+            self.assertAlmostEqual(red.max(), 680.0, delta=0.1)
+            left = sum(float(np.ptp(part[:, 0])) for part in plotter._skipped_strokes)
+            self.assertAlmostEqual(left + plotter.solution.plan["drawn_mm"], 400.0, delta=0.1)
+            self.assertTrue(any(abs(part[:, 0].min() - drawn[:, 0].max()) < 0.1 for part in plotter._skipped_strokes))
+            self.assertTrue(plotter.can_simulate())
+            if not turn:  # One straight move (Move L) draws it.
+                moves = plotter.robot_moves(plotter.solution)
+                self.assertEqual(sum(bool(plotter.track.down[move.point_index]) for move in moves), 1)
 
     def test_load_place_generate_and_simulate(self):
         plotter, view = self.plotter, self.window.robot_view
@@ -545,33 +574,33 @@ class PlotterTabTests(unittest.TestCase):
         plotter.pen_axis.setCurrentIndex(plotter.pen_axis.findData(0))
         plotter.load_file(str(Path(__file__).resolve().parents[2] / "testdata" / "Suunto-Logo.svg"))
         plotter.set_placement(Placement(x=216.4, y=-18.3, z=0.0, rz=90.0, scale=5.0))
-        self.assertFalse(plotter.turn_pen.isChecked())  # Off by default.
+        self.assertFalse(plotter.turn_up.isChecked() or plotter.turn_drawing.isChecked())  # Off by default.
         plotter.generate_track()
         self.wait_for(lambda: plotter.worker is None, timeout=120)
         self.assertFalse(plotter.solution.reachable)
         self.assertIn("with the pen at the same angle", plotter.track_status.text())
-        plotter.turn_pen.setChecked(True)
+        plotter.turn_drawing.setChecked(True)
         self.assertIsNone(plotter.solution)  # The option changes the toolpath.
         plotter.generate_track()
         self.wait_for(lambda: plotter.worker is None, timeout=300)
         solution = plotter.solution
         self.assertTrue(solution.reachable, plotter.track_status.text())
-        self.assertTrue(solution.lines_only)
+        self.assertEqual(plotter._skipped_strokes, [])  # All of it, without Skip unreachable lines.
         self.assertGreater(solution.pen_angle_change_deg, 1.0)
-        self.assertIn("the pen angle changes by", plotter.track_status.text())
+        self.assertIn("The pen angle changes by", plotter.track_status.text())
         self.assertEqual(len(solution.joints), len(plotter.track.points))
-        self.assertEqual({move.path for move in plotter.robot_moves(solution)[1:]}, {"linear"})
         turns = window.robot_view.plotter_items["pen_turns"]  # Legend: Pen angle changes.
         self.assertTrue(turns.visible())
         self.assertGreater(len(turns.pos), 0)
         saved = plotter.settings()
-        self.assertTrue(saved["PLOTTER_TURN_PEN"])
-        self.assertTrue(saved["PLOTTER_TOOLPATH"]["lines_only"])
+        self.assertTrue(saved["PLOTTER_TURN_PEN_DRAWING"])
+        self.assertFalse(saved["PLOTTER_TURN_PEN_UP"])
+        self.assertTrue(saved["PLOTTER_TOOLPATH"]["plan"])
         with patch.object(config, "PLOTTER_TOOLPATH", saved["PLOTTER_TOOLPATH"], create=True):
             plotter.invalidate_track()
             plotter.generate_track(saved_only=True)  # Restored at startup, not solved again.
             self.wait_for(lambda: plotter.worker is None, timeout=30)
-        self.assertTrue(plotter.solution.reachable and plotter.solution.lines_only)
+        self.assertTrue(plotter.solution.reachable and plotter.solution.plan)
         self.assertEqual(len(plotter.solution.joints), len(plotter.track.points))
 
     def test_rotate_pen_along_line_keeps_one_angle_to_the_line(self):
@@ -582,7 +611,9 @@ class PlotterTabTests(unittest.TestCase):
         plotter.generate_track()
         self.wait_for(lambda: plotter.worker is None, timeout=120)
         fixed_key, fixed_s = plotter._solution_key, plotter.timeline.total_s
+        self.assertTrue(plotter.turn_up.isEnabled() and plotter.turn_drawing.isEnabled())
         plotter.rotate_along.setChecked(True)
+        self.assertFalse(plotter.turn_up.isEnabled() or plotter.turn_drawing.isEnabled())
         self.assertIsNone(plotter.solution)  # The option changes the toolpath.
         plotter.generate_track()
         self.wait_for(lambda: plotter.worker is None, timeout=300)
@@ -923,6 +954,17 @@ class PlotterTabTests(unittest.TestCase):
             self.app.processEvents()
         self.assertEqual(errors, [])
         self.wait_for(lambda: plotter.worker is None)
+
+    def test_an_error_while_generating_is_not_shown_as_cancelled(self):
+        plotter = self.plotter
+        plotter.load_file(str(self.svg))
+        with patch("denso_robot_ui.ui.plotter_tab.solve_track_best", side_effect=ValueError("no answer")):
+            plotter.generate_track()
+            self.wait_for(lambda: plotter.worker is None, timeout=30)
+        self.assertEqual(plotter.track_status.text(), "Toolpath generation failed: no answer")
+        self.assertIsNone(plotter.track)
+        plotter.generate_track()
+        self.wait_for(lambda: plotter.solution is not None, timeout=60)
 
     def test_cancel_or_settings_change_while_the_track_builds(self):
         plotter = self.plotter

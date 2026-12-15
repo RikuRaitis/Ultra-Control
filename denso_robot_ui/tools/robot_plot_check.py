@@ -38,6 +38,9 @@ so several plots fit side by side on one sheet; --no-arcs plots curves as free c
 Corner rounding (numeric pass @n, Project_status.md 11.4 T20): --corner-rounding N sends @N at the
 sharp corners (--corner-scope all: at every join on the paper). 0 (default) leaves it off.
 --blend-pen-changes lands and lifts the pen with @1 instead of stopping (against ink dots).
+
+Reach (Project_status.md 11.4, T26): --skip-unreachable draws the parts within reach; --turn-up and
+--turn-drawing let the pen turn to draw more. --tool picks the tool on the flange, whatever is saved.
 """
 import argparse
 import json
@@ -57,10 +60,12 @@ KINDS = {"linear": "L", "arc": "C", "spline": "S"}
 
 
 def lowest_points(window, plan, joints):
-    """Lowest pen tip and flange Z (mm) along the plan, each move sampled in joint space from
-    the previous target (a joint move is not straight for the pen), and for the way to the
+    """Lowest pen tip and flange Z (mm) along the plan, each move sampled from the previous
+    target (a joint move in joint space, where the pen does not go straight; the others along the
+    flange's straight line, an arc or curve by its chord: same heights), and for the way to the
     start (the moves before the first drawing move). "box": the tool's lowest point (Tool tab:
     its 3D parts or the tool box); inf without a tool."""
+    from denso_robot_ui.ui.motion_preview import _linear_frames
     view = window.robot_view
     model, offset = view.model, view.tool_offset
     corners = window.tool_points_mm()
@@ -72,8 +77,10 @@ def lowest_points(window, plan, joints):
     for move in plan:
         target = np.asarray(move.joints[:6], float)
         start = start and not move.drawing
-        steps = np.linspace(0.0, 1.0, 41)[:, None]
-        q = np.radians(previous + steps * (target - previous))
+        if move.path == "joint":
+            q = np.radians(previous + np.linspace(0.0, 1.0, 41)[:, None] * (target - previous))
+        else:
+            q = np.radians(_linear_frames(model, previous, target)[0])
         poses = model.kinematics.forward(q, None)
         flange = poses[:, 2, 3] * 1000.0
         tip = model.kinematics.forward(q, offset)[:, 2, 3] * 1000.0
@@ -196,6 +203,11 @@ def parse_args():
     parser.add_argument("--tolerance", type=float, metavar="MM", help="Tolerance (simplify), mm")
     parser.add_argument("--rotate-along", action="store_true",
                         help="Rotate pen along line (lines only; the pen turns with the line's direction)")
+    parser.add_argument("--skip-unreachable", action="store_true",
+                        help="Skip unreachable lines: draw the parts within reach, leave out the rest")
+    parser.add_argument("--turn-up", action="store_true", help="Turn pen while up (between lines)")
+    parser.add_argument("--turn-drawing", action="store_true", help="Turn pen while drawing")
+    parser.add_argument("--tool", help="The tool on the flange, a folder of Plotter tools (default: the saved tool)")
     return parser.parse_args()
 
 
@@ -259,6 +271,7 @@ def sends_after(log_path, since):
 
 def main():
     args = parse_args()
+    from denso_robot_ui.plotter.reach import turns
     from denso_robot_ui.plotter.recording import analyse
     from denso_robot_ui.robot.denso_client import CORNER_PASS_MM_PER_N, MAX_PASS_N, pass_n
     from denso_robot_ui.tools.session import Session
@@ -266,7 +279,7 @@ def main():
     if not 0 <= args.corner_rounding <= MAX_PASS_N:
         raise SystemExit(f"--corner-rounding must be 0-{MAX_PASS_N}")
     runs = [tuple(float(v) for v in run.split("/")) for run in args.runs.split(",") if run.strip()]
-    session = Session("Plot check", go=args.go, mock=args.mock)
+    session = Session("Plot check", go=args.go, mock=args.mock, tool=args.tool)
     window, plotter, warnings, log_path = session.window, session.window.plotter, session.warnings, session.log_path
     app, say, spin, wait, abort = session.app, session.say, session.spin, session.wait, session.abort
 
@@ -275,11 +288,12 @@ def main():
     session.connect()
     window.tabs.setCurrentWidget(plotter)
     for box, value in ((plotter.free_curves, True), (plotter.arc_moves, True), (plotter.line_moves, True),
-                       (plotter.continuous, True), (plotter.corner_stops, False), (plotter.turn_pen, False),
+                       (plotter.continuous, True), (plotter.corner_stops, False), (plotter.turn_up, args.turn_up),
+                       (plotter.turn_drawing, args.turn_drawing),
                        (plotter.rotate_along, args.rotate_along),
                        (plotter.pen_change_blend, args.blend_pen_changes),
                        (plotter.return_to_start, True),
-                       (plotter.skip_unreachable, False), (window.self_collision_guard, True),
+                       (plotter.skip_unreachable, args.skip_unreachable), (window.self_collision_guard, True),
                        (window.ground_check, True)):
         box.setChecked(value)
     plotter.sharp_corner.setValue(40)
@@ -328,6 +342,12 @@ def main():
         + (f"@{args.corner_rounding} ({args.corner_scope}) at {sum(1 for m in moves if pass_n(m.blend))} joins"
            if args.corner_rounding > 0 else "off")
         + f"; pen down / up {'blended (@1)' if args.blend_pen_changes else 'stop'}")
+    plan = plotter.solution.plan
+    if plan is not None:
+        say(f"drawn {100 * plan['drawn_mm'] / plan['total_mm']:.1f}% of the drawing in {len(plan['pieces'])} pieces, "
+            f"{len(plotter._skipped_strokes)} parts left out; pen angle {plotter.solution.pen_angle_deg:.0f}°, changing "
+            f"{plotter.solution.pen_angle_change_deg:.0f}°, {sum(map(turns, plan['pieces']))} pieces drawn while it turns; "
+            f"the pen goes up to {np.hypot(*plotter.track.points[:, :2].T).max():.0f} mm from the robot's axis")
     j5 = np.abs(plotter.solution.joints[:, 4]).min() if (np.ptp(np.sign(plotter.solution.joints[:, 4])) == 0) else 0.0
     say("joints over the plot: " + ", ".join(f"J{i + 1} {low:.0f} to {high:.0f}°" for i, (low, high) in enumerate(
         zip(plotter.solution.joints.min(axis=0), plotter.solution.joints.max(axis=0))))
@@ -360,7 +380,7 @@ def main():
         back = plan[lead + rest:]
         sim_return = simulated_s(window, plan[lead + rest - 1].joints, back, speed) if back else None
         low = lowest_points(window, plan, list(window.snapshot.joints[:6]))
-        say(f"lowest along every move (joint moves sampled; above the paper height {paper:.1f} mm): "
+        say(f"lowest along every move (above the paper height {paper:.1f} mm): "
             f"pen tip {low['tip'] - paper:.1f} mm, flange {low['flange'] - paper:.1f} mm, "
             f"tool {low['box'] - paper:.1f} mm; "
             f"way to the start: pen tip {low['start_tip'] - paper:.1f} mm, flange {low['start_flange'] - paper:.1f} mm, "

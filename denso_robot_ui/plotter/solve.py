@@ -30,8 +30,8 @@ class TrackSolution:
     collision_checked: bool = False  # The whole track passed the self-collision check.
     pen_angle_deg: float | None = None  # Pen turn about its own axis (pen_orientation), if chosen.
     wrist_travel_deg: float | None = None  # Total J4 + J5 + J6 travel over the track.
-    # Let the pen angle change: solved on the lines-only track (Move L only), the pen angle
-    # turning by this much in all along the drawing.
+    # Solved on the lines-only track (Rotate pen along line), and how much the pen angle changes
+    # along the drawing (also with Turn pen while up / while drawing).
     lines_only: bool = False
     pen_angle_change_deg: float | None = None
     # Waypoints that end a robot move besides track.key: where the pen turns, every waypoint
@@ -39,6 +39,8 @@ class TrackSolution:
     extra_keys: np.ndarray | None = None
     # Rotate pen along line: the pen's angle follows the line (track.pen_angle); lines_only too.
     along_line: bool = False
+    # Skip unreachable lines: the parts drawn (reach.ReachPlanner's plan); None: the whole drawing.
+    plan: dict | None = None
 
     @property
     def reachable(self):
@@ -90,37 +92,6 @@ def check_track_collisions(checker, track, solution, cancelled=lambda: False, pr
     return True
 
 
-PEN_TURN_ITERATIONS = 100  # Solving with the pen angle free (Let the pen angle change).
-
-
-def _solve_pen_axis(model, seed_deg, tip_m, offset, pen_axis, pen_direction, iterations=PEN_TURN_ITERATIONS):
-    """Joints that put the pen tip at `tip_m` with tool axis `pen_axis` along `pen_direction`,
-    the pen angle about that axis free: damped least squares from `seed_deg`, so the angle
-    turns as little as it must. Returns (joints, position error m, pen axis error degrees)."""
-    q = np.asarray(seed_deg, dtype=float)[:6].copy()
-    direction = np.asarray(pen_direction, dtype=float)
-    direction = direction / np.linalg.norm(direction)
-    steps = np.eye(6) * 1e-3
-
-    def residuals(rows):
-        poses = model.kinematics.forward(np.radians(rows))
-        tips = poses[:, :3, 3] + poses[:, :3, :3] @ offset
-        return np.concatenate((tip_m - tips, np.cross(poses[:, :3, pen_axis], direction)), axis=1)
-
-    for _ in range(iterations):
-        rows = residuals(np.vstack((q, q + steps)))
-        error = rows[0]
-        if np.linalg.norm(error[:3]) < POSE_TOLERANCE_M / 2 and np.linalg.norm(error[3:]) < math.radians(
-                POSE_TOLERANCE_DEG) / 2:
-            break
-        jacobian = ((rows[1:] - error) / -1e-3).T
-        q += jacobian.T @ np.linalg.solve(jacobian @ jacobian.T + 1e-6 * np.eye(6), error)
-    pose = model.kinematics.forward(np.radians(q)[None, :])[0]
-    position_error = float(np.linalg.norm(tip_m - pose[:3, 3] - pose[:3, :3] @ offset))
-    axis_error = math.degrees(math.acos(float(np.clip(pose[:3, pen_axis] @ direction, -1.0, 1.0))))
-    return q, position_error, axis_error
-
-
 def pen_angle_deg(rotation, pen_axis, pen_direction):
     """The pen angle (see pen_orientation) of flange rotation `rotation`, 0-360°."""
     zero = pen_orientation(pen_axis, pen_direction, 0.0)
@@ -144,19 +115,9 @@ def pen_turn_indices(model, joints, pen_axis, pen_direction, min_deg=PEN_TURN_SH
     return np.flatnonzero(np.abs(np.degrees(np.diff(angles))) > min_deg) + 1
 
 
-def pen_angle_change_deg(model, joints, pen_axis, pen_direction):
-    """Largest minus smallest pen angle along the solved rows (unwrapped)."""
-    rows = joints[~np.isnan(joints).any(axis=1)]
-    if not len(rows):
-        return 0.0
-    poses = model.kinematics.forward(np.radians(rows))
-    angles = np.unwrap(np.radians([pen_angle_deg(pose[:3, :3], pen_axis, pen_direction) for pose in poses]))
-    return float(np.degrees(angles.max() - angles.min()))
-
-
 def solve_track(model, track, seed_deg, tool_offset_m, pen_axis, pen_direction, joint_limits,
                 cancelled=lambda: False, progress=lambda percent: None, orientation=None, screen=False,
-                fail_fast=False, watch=None, turn_pen=False, pen_angles=None):
+                fail_fast=False, watch=None, pen_angles=None, keep_going=False):
     """Joint targets for every waypoint, each seeded from the previous solution.
 
     The tool keeps one orientation for the whole track: `orientation`, a flange rotation
@@ -171,12 +132,10 @@ def solve_track(model, track, seed_deg, tool_offset_m, pen_axis, pen_direction, 
     `fail_fast`: stop at the first problem waypoint (screening always does).
     `watch(index, joints, problem)`: called for every waypoint solved (joints) or failed
     (joints None, problem text), to show the search in the 3D view.
-    `turn_pen` (Let the pen angle change): a waypoint the pen cannot reach at the angle of
-    the one before is solved with the pen angle free (it turns as little as it must), and
-    the next waypoints keep the new angle. Only for a lines-only track: Move C and Move S
-    keep the pen on the line only at one orientation.
-    `pen_angles` (Rotate pen along line, lines only): the pen angle of every waypoint
+    `pen_angles` (Rotate pen along line, Turn pen while up / while drawing): the pen angle of every waypoint
     (pen_orientation); `orientation` is then only the first waypoint's, for the start.
+    `keep_going` (Skip unreachable lines): report every problem waypoint, also after
+    MAX_FAILURES, and do not count the way past one as a jump of the arm.
     """
     count = len(track.points)
     # With pen_angles the screening solves every waypoint: the pen can turn far between the
@@ -201,7 +160,7 @@ def solve_track(model, track, seed_deg, tool_offset_m, pen_axis, pen_direction, 
     first_done = False
     previous = None
     last_percent = -1
-    turned_at = []  # turn_pen: waypoints where the pen angle changed.
+    turned_at = []  # pen_angles: waypoints where the pen angle changed.
     for index, point in enumerate(track.points):
         if cancelled():
             return None
@@ -225,12 +184,6 @@ def solve_track(model, track, seed_deg, tool_offset_m, pen_axis, pen_direction, 
                 seed, point / 1000.0 - rotation @ offset, rotation, POSE_ITERATIONS)
             problem = _waypoint_problem(index, point, values, position_error, rotation_error, limits,
                                         None if screen else previous, "with the pen at the same angle")
-            if problem is not None and turn_pen and index > 0:
-                turned = _turn_pen(model, seed, point, offset, rotation, pen_axis, pen_direction, limits,
-                                   None if screen else previous, index)
-                if turned is not None:
-                    values, rotation, problem = turned[0], turned[1], None
-                    turned_at.append(index)
         if watch is not None:
             watch(index, None if problem is not None else values, problem)
         if problem is None:
@@ -238,11 +191,13 @@ def solve_track(model, track, seed_deg, tool_offset_m, pen_axis, pen_direction, 
             seed = previous = values
         else:
             failed[index] = True
+            if keep_going:
+                previous = None
             if len(problems) < 5:
                 problems.append(problem)
             if screen or fail_fast:
                 break  # One unreachable waypoint rules this pen angle out.
-            if failed.sum() >= MAX_FAILURES and index + 1 < count:
+            if failed.sum() >= MAX_FAILURES and not keep_going and index + 1 < count:
                 problems.append(f"checking stopped after {MAX_FAILURES} problem waypoints "
                                 f"({count - index - 1} not checked)")
                 break
@@ -271,27 +226,6 @@ def _turn_flange(model, seed, rotation):
     seed = seed.copy()
     seed[5] += math.degrees(math.atan2(turn[1, 0] - turn[0, 1], turn[0, 0] + turn[1, 1]))
     return seed
-
-
-PEN_TURN_STEPS_DEG = tuple(sign * step for step in range(2, 16, 2) for sign in (1, -1))
-
-
-def _turn_pen(model, seed, point, offset, rotation, pen_axis, pen_direction, limits, previous, index):
-    """Let the pen angle change at waypoint `index`: (joints, flange rotation) with the pen
-    turned as little as it must from `rotation`, within the joint limits and without a jump
-    from `previous`; None if no turn up to the largest PEN_TURN_STEPS_DEG works. The
-    least-turn solve comes first; when it breaks a limit, whole pen angles nearby are tried."""
-    values, position_error, axis_error = _solve_pen_axis(model, seed, point / 1000.0, offset, pen_axis, pen_direction)
-    if _waypoint_problem(index, point, values, position_error, axis_error, limits, previous, "") is None:
-        return values, model.kinematics.forward(np.radians(values)[None, :])[0, :3, :3]
-    angle = pen_angle_deg(rotation, pen_axis, pen_direction)
-    for step in PEN_TURN_STEPS_DEG:
-        turned = pen_orientation(pen_axis, pen_direction, angle + step)
-        values, position_error, rotation_error = model.solve_flange_pose(
-            seed, point / 1000.0 - turned @ offset, turned, POSE_ITERATIONS)
-        if _waypoint_problem(index, point, values, position_error, rotation_error, limits, previous, "") is None:
-            return values, turned
-    return None
 
 
 def _waypoint_problem(index, point, values, position_error, angle_error, limits, previous, how):
@@ -488,7 +422,7 @@ def wrist_travel_deg(joints):
 def solve_track_best(model, track, tool_offset_m, pen_axis, pen_direction, joint_limits,
                      cancelled=lambda: False, progress=lambda percent: None, check=None,
                      trying=lambda angle: None, angles=PEN_ANGLES_DEG, wrists=WRIST_SEEDS_DEG, watch=None,
-                     turn_track=None, along=None):
+                     along=None, keep_going=False):
     """The pen angle and wrist posture with the least wrist travel that draws the whole track.
 
     Independent of the arm's current pose: angles from `angles` are tried from a fixed
@@ -505,14 +439,11 @@ def solve_track_best(model, track, tool_offset_m, pen_axis, pen_direction, joint
     problem) and "no_start" (angle, wrist: the first waypoint is out of reach, or the
     other wrist seed found the same posture: `same`).
 
-    `turn_track` (Let the pen angle change): the same drawing as lines only. When no single
-    pen angle draws `track`, it is solved with the pen angle free to turn (solve_track
-    turn_pen), from the start poses whose quick check got furthest; that solution has
-    `lines_only` set and belongs to `turn_track`.
-
     `along` (Rotate pen along line): the pen angle of every waypoint of the lines-only
     `track` (track.pen_angle). Each angle tried is then the pen's angle to the line, added to
     `along`; solutions have `lines_only` and `along_line` set.
+
+    `keep_going`: see solve_track; for the report when no angle works.
     """
     arguments = (model, track)
     along = None if along is None else np.asarray(along, float)
@@ -543,7 +474,7 @@ def solve_track_best(model, track, tool_offset_m, pen_axis, pen_direction, joint
     common = (tool_offset_m, pen_axis, pen_direction, joint_limits)
     first = track.points[0]
     base = math.degrees(math.atan2(first[1], first[0]))
-    candidates, starts, tried, partial = [], [], set(), []
+    candidates, starts, tried = [], [], set()
 
     def screen(angle):
         tried.add(angle)
@@ -567,9 +498,6 @@ def solve_track_best(model, track, tool_offset_m, pen_axis, pen_direction, joint
             finished("screen", angle, wrist, screened)
             if screened.reachable:
                 candidates.append((wrist_travel_deg(screened.joints), angle, wrist, start, orientation))
-            else:  # How far the quick check got: the most promising starts to let the pen turn from.
-                reached = int(np.argmax(screened.failed)) if screened.failed.any() else len(screened.failed)
-                partial.append((-reached / max(1, len(screened.failed)), angle, wrist, start, orientation))
         return True
 
     for angle in angles[::2]:
@@ -602,56 +530,14 @@ def solve_track_best(model, track, tool_offset_m, pen_axis, pen_direction, joint
             collision_failure = solution
     if collision_failure is not None:
         return collision_failure
-    if turn_track is not None and along is None:
-        turned = _solve_turning(model, turn_track, partial, common, cancelled, progress, check, trying, notify,
-                                points, finished)
-        if turned is not False:
-            return turned
     # Nothing works: the first angle's full report (every problem waypoint, up to MAX_FAILURES).
     seed = [base, SEED_SHOULDER_DEG, SEED_ELBOW_DEG, 0.0, wrists[0], 0.0]
     solution = mark(solve_track(*arguments, seed, *common, cancelled=cancelled, progress=progress,
-                                orientation=first_orientation(angles[0]), pen_angles=angles_for(angles[0])))
+                                orientation=first_orientation(angles[0]), pen_angles=angles_for(angles[0]),
+                                keep_going=keep_going))
     if solution is not None:
         solution.pen_angle_deg = angles[0]
     return solution
-
-
-TURN_STARTS = 4  # Let the pen angle change: start poses tried, most promising first.
-
-
-def _solve_turning(model, track, partial, common, cancelled, progress, check, trying, notify, points, finished):
-    """Solve the lines-only `track` with the pen angle free to turn, from the starts in
-    `partial` that got furthest. Returns the first solution that draws everything (after
-    `check`), else the one that got furthest; None when cancelled; False when there was no
-    start to try."""
-    tool_offset_m, pen_axis, pen_direction, joint_limits = common
-    best = None
-    for _, angle, wrist, _, orientation in sorted(partial, key=lambda item: item[:2])[:TURN_STARTS]:
-        if cancelled():
-            return None
-        trying(angle)
-        start = _start_pose(model, track.points[0], orientation, tool_offset_m, joint_limits,
-                            [math.degrees(math.atan2(track.points[0][1], track.points[0][0])),
-                             SEED_SHOULDER_DEG, SEED_ELBOW_DEG, 0.0, wrist, 0.0])
-        if start is None:
-            continue
-        notify("start", stage="turn", angle=angle, wrist=wrist, joints=start)
-        solution = solve_track(model, track, start, *common, cancelled=cancelled, progress=progress,
-                               orientation=orientation, watch=points("turn", angle, wrist), turn_pen=True)
-        if solution is None:
-            return None
-        finished("turn", angle, wrist, solution)
-        solution.pen_angle_deg = angle
-        solution.lines_only = True
-        solution.wrist_travel_deg = wrist_travel_deg(solution.joints)
-        solution.pen_angle_change_deg = pen_angle_change_deg(model, solution.joints, pen_axis, pen_direction)
-        if solution.reachable and check is not None and not check(solution):
-            return None
-        if solution.reachable:
-            return solution
-        if best is None or solution.ok.sum() > best.ok.sum():
-            best = solution
-    return False if best is None else best
 
 
 def _check_linear_moves(model, track, joints, tool_offset_m, ok, failed, problems, keys=None):

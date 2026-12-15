@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="120mm" height="150mm" viewBox="0 0 120 150">
+<!-- T26: Skip unreachable lines and the turning pen: a 100 mm line, an 80 mm circle and a 100 mm
+     wave (one free curve), to be placed across the edge of the arm's reach so each is cut partway. -->
+<g fill="none" stroke="black" stroke-width="0.3">
+<path d="M 10 10 H 110"/>
+<circle cx="60" cy="65" r="40"/>
+<path d="M 10 130 C 22 117 32 117 43 130 C 54 143 64 143 75 130 C 86 117 98 117 110 130"/>
+</g>
+</svg>

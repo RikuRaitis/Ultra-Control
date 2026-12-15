@@ -203,14 +203,25 @@ class SelfCollisionChecker:
                                    options={"primal_feasibility_tolerance": 1e-9})
             if result.status == 0:
                 collisions.add((envelopes[a].link, envelopes[b].link))
-            elif result.status != 2:
-                raise ValueError("Self-collision geometry check could not be completed")
+            elif result.status != 2 and self._overlap_depth(np.vstack(normals), np.concatenate(offsets)) >= -1e-9:
+                collisions.add((envelopes[a].link, envelopes[b].link))
         if self.ground_check and ground:
             allowed = ground_allowed or {}
             for link, depth in self.ground_depths(angles).items():
                 if depth > max(GROUND_TOLERANCE_M, allowed.get(link, 0.0) + 1e-6):
                     collisions.add((GROUND, link))
         return tuple(sorted(collisions))
+
+    def _overlap_depth(self, normals, offsets):
+        """How deep (m, at most 1) a point can lie inside all the half-spaces; negative when they
+        share no point. For the rare pose where the plain yes-or-no question ends without an answer
+        (HiGHS status Unknown; frog drawing, 2026-12-16, envelopes 0.3-1.8 mm apart): this one
+        always has a solution."""
+        result = self._linprog([0.0, 0.0, 0.0, -1.0], A_ub=np.hstack((normals, np.ones((len(normals), 1)))),
+                               b_ub=offsets, bounds=[(None, None)] * 3 + [(None, 1.0)], method="highs")
+        if result.status != 0:
+            raise ValueError("Self-collision geometry check could not be completed")
+        return float(result.x[3])
 
     def _joint_dict(self, joints):
         return dict(zip((f"joint{i}" for i in range(1, 7)), joints))

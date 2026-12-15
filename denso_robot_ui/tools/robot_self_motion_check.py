@@ -62,6 +62,7 @@ def main():
     parser.add_argument("--accel", type=float, default=10.0, help="Acceleration %%")
     parser.add_argument("--at", default="280,0,80", metavar="X,Y,Z", help="Pen tip point, mm")
     parser.add_argument("--stop-after", type=float, default=1.0, metavar="S")
+    parser.add_argument("--tool", help="The tool on the flange, a folder of Plotter tools (default: the saved tool)")
     parser.add_argument("--go", action="store_true", help="Move the real robot")
     parser.add_argument("--mock", action="store_true", help="Mock client (checks the script only)")
     args = parser.parse_args()
@@ -77,7 +78,7 @@ def main():
     from ..ui.self_motion_tab import J5_MIN_DEG, NAMES, plan_step
     from .session import Session
 
-    session = Session("Self-motion check", go=args.go, mock=args.mock)
+    session = Session("Self-motion check", go=args.go, mock=args.mock, tool=args.tool)
     window, say = session.window, session.say
     tab, model = window.self_motion, window.robot_view.model
     say(f"{'ON THE ROBOT (--go)' if args.go else 'DRY RUN (nothing moves)'}: {args.steps} steps at {args.speed:g}%")

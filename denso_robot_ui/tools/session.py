@@ -8,6 +8,7 @@ import os
 import sys
 import time
 import traceback
+from pathlib import Path
 
 import numpy as np
 
@@ -15,13 +16,19 @@ STILL_DEG, STILL_S, STILL_SAMPLES = 0.01, 0.3, 3  # Standing still: no joint mov
 
 
 class Session:
-    def __init__(self, name, go=False, mock=False):
+    def __init__(self, name, go=False, mock=False, tool=None):
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         from PySide6.QtWidgets import QApplication
         from ..logging_setup import setup_logging
         from ..ui.tool_tab import ToolTab
         from ..ui.ultra_window import UltraWindow
         ToolTab.AUTOSAVE = False
+        if tool is not None:  # Not whichever tool is saved: the one on the flange.
+            from .. import config
+            folder = Path(__file__).resolve().parents[2] / "Plotter tools" / tool
+            if not (folder / "tool.json").is_file():
+                raise SystemExit(f"--tool: no such tool: {folder}")
+            config.TOOL_PATH = f"Plotter tools/{tool}"
         self.name, self.go = name, go
         self.log_path = None if mock else setup_logging()
         self.log = logging.getLogger(name.lower().replace(" ", "_"))
@@ -31,6 +38,8 @@ class Session:
         else:
             from ..robot.denso_client import DensoRobotClient as Client
         self.window = UltraWindow(Client(), mock=mock)
+        if tool is not None and self.window.tool_tab.tool.name != tool:
+            raise SystemExit(f"--tool: {tool} was not loaded, but {self.window.tool_tab.tool.name}")
         self.warnings = []
         original = self.window.message
 

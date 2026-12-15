@@ -101,6 +101,25 @@ class CollisionGeometryTests(unittest.TestCase):
         with self.assertRaisesRegex(MotionRejected, "cancelled"):
             guard.validate_path(CLEAR, PATH_END, cancelled=lambda: True)
 
+    def test_a_pose_the_solver_cannot_decide_is_decided_by_the_overlap_depth(self):
+        # The yes-or-no solve can end without an answer (status 4; seen with the frog drawing).
+        guard = checker()
+        solve, undecided = guard._linprog, []
+
+        def no_answer(c, **kwargs):
+            if len(c) == 3:
+                undecided.append(1)
+                return SimpleNamespace(status=4)
+            return solve(c, **kwargs)
+
+        rng = np.random.default_rng(3)
+        poses = [COLLIDING, CLEAR, *(np.array(CLEAR) + rng.uniform(-1, 1, (60, 6)) * [170, 60, 60, 180, 110, 180])]
+        expected = [guard.collisions(pose) for pose in poses]
+        with patch.object(guard, "_linprog", side_effect=no_answer):
+            self.assertEqual([guard.collisions(pose) for pose in poses], expected)
+        self.assertGreater(len(undecided), 5)
+        self.assertTrue(any(expected))
+
 
 class CollisionWorkerTests(unittest.TestCase):
     @classmethod

@@ -1,0 +1,198 @@
+"""Skip unreachable lines: the parts of the lines the pen can draw (plotter/reach.py)."""
+import json
+import math
+from pathlib import Path
+import unittest
+
+import numpy as np
+
+from denso_robot_ui import config
+from denso_robot_ui.plotter.reach import (LIFT_COST_MM, ReachPlanner, cut_path, joined, left_out, path_length,
+                                          solve_reachable, turns)
+from denso_robot_ui.plotter.solve import pen_orientation
+from denso_robot_ui.plotter.track import build_track
+from denso_robot_ui.ui.robot_model import VP6242Model
+
+URDF = next(Path(__file__).resolve().parents[2].glob("**/vp6242*.urdf"))
+UP = np.array([0.0, 0.0, 1.0])
+LIMITS = {"J1": (-160, 160), "J2": (-120, 120), "J3": (19, 160), "J4": (-160, 160), "J5": (-120, 120),
+          "J6": (-360, 360)}
+ON_J6 = (np.array([0.0, 0.0, 0.16]), 2)     # As VerticalHolder: the pen on J6's axis.
+OFF_J6 = (np.array([0.07, 0.0, 0.10]), 0)   # As HorizontalHolder: across J6, beside its axis.
+
+
+def line(*points):
+    return [("line", np.array(points, float))]
+
+
+def circle(x, y, radius, count=2000):
+    angle = np.linspace(0.0, 2 * math.pi, count + 1)
+    points = np.column_stack([x + radius * np.cos(angle), y + radius * np.sin(angle), np.zeros(count + 1)])
+    points[-1] = points[0]
+    return [("arc", points)]
+
+
+class CutTests(unittest.TestCase):
+    path = [("line", np.array([[0.0, 0, 0], [10, 0, 0]])), ("line", np.array([[10.0, 0, 0], [10, 10, 0]]))]
+
+    def test_cut_keeps_the_segments(self):
+        part = cut_path(self.path, 4.0, 12.0)
+        self.assertEqual([kind for kind, _ in part], ["line", "line"])
+        np.testing.assert_allclose(joined(part), [[4, 0, 0], [10, 0, 0], [10, 2, 0]])
+        np.testing.assert_allclose(joined(cut_path(self.path, 12.0, 4.0)), [[10, 2, 0], [10, 0, 0], [4, 0, 0]])
+        whole = cut_path(self.path, 0.0, 20.0)
+        self.assertIs(whole[0][1], self.path[0][1])  # A whole segment is not touched.
+
+    def test_a_cut_arc_is_the_same_arc_past_the_seam(self):
+        path = circle(300.0, 0.0, 50.0)
+        length = path_length(path)
+        part = joined(cut_path(path, length - 40.0, length + 60.0))
+        self.assertAlmostEqual(path_length([("arc", part)]), 100.0, places=3)
+        np.testing.assert_allclose(np.hypot(part[:, 0] - 300.0, part[:, 1]), 50.0, atol=1e-3)
+
+    def test_left_out_is_the_rest(self):
+        plan = {"pieces": [{"line": 0, "from": 12.0, "to": 4.0}]}
+        rest = left_out([self.path, self.path], plan)
+        self.assertEqual([round(path_length([("line", part)]), 6) for part in rest], [4.0, 8.0, 20.0])
+
+
+class PlannerTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.model = VP6242Model(URDF)
+
+    def planner(self, paths, tool=ON_J6, checker=None):
+        offset, axis = tool
+        return ReachPlanner(self.model, paths, UP, 30.0, 5.0, offset, axis, -UP, LIMITS, checker=checker)
+
+    def solve(self, paths, tool=ON_J6, checker=None, **turn):
+        planner = self.planner(paths, tool, checker)
+
+        def rebuild(plan):
+            json.dumps(plan)  # Saved in settings.json.
+            cut = [cut_path(paths[piece["line"]], piece["from"], piece["to"]) for piece in plan["pieces"]]
+            return build_track([joined(path) for path in cut], UP, 30.0, 5.0, splines=True, paths3d=cut,
+                               pieces=plan["pieces"], end_lift_mm=plan["end_lift"])
+        solution, track = solve_reachable(planner, rebuild, (tool[0], tool[1], -UP, LIMITS), **turn)
+        if solution is not None:
+            self.assertTrue(solution.reachable, solution.problems)
+            rows = np.radians(solution.joints)
+            tips = self.model.kinematics.forward(rows, tool[0])[:, :3, 3] * 1000
+            np.testing.assert_allclose(tips, track.points, atol=0.05)
+        return solution, track
+
+    def test_poses_put_the_pen_on_the_point(self):
+        for offset, axis in (ON_J6, OFF_J6):
+            planner = self.planner([line((250, -80, 0), (330, 90, 0))], (offset, axis))
+            sampled = planner.lines[0]
+            self.assertTrue(sampled.reach.any())
+            for s, a, w in np.argwhere(sampled.reach)[::97]:
+                pose = self.model.kinematics.forward(np.radians(sampled.joints[s, a, w][None].astype(float)), offset)[0]
+                np.testing.assert_allclose(pose[:3, 3] * 1000, sampled.points[s], atol=0.01)
+                np.testing.assert_allclose(pose[:3, :3], pen_orientation(axis, -UP, planner.angles[a]), atol=1e-5)
+
+    def test_a_line_is_drawn_up_to_the_limit(self):
+        # Out of reach beyond about X 430 mm: one line was left out as a whole before.
+        solution, track = self.solve([line((300, 0, 0), (600, 0, 0))])
+        self.assertEqual(track.stroke_count, 1)
+        drawn = track.points[track.down]
+        self.assertGreater(drawn[:, 0].max(), 424.0)
+        self.assertLess(drawn[:, 0].max(), 431.0)
+        np.testing.assert_allclose(drawn[:, 1:], 0.0, atol=1e-9)  # Still the same line.
+
+    def test_a_line_that_comes_back_is_drawn_in_two_pieces(self):
+        # A V whose tip is out of reach.
+        path = line((300, -100, 0), (500, 0, 0)) + line((500, 0, 0), (300, 100, 0))
+        solution, track = self.solve([path])
+        self.assertEqual(track.stroke_count, 2)
+        rest = left_out([path], solution.plan)
+        self.assertEqual(len(rest), 1)
+        self.assertGreater(np.hypot(rest[0][:, 0], rest[0][:, 1]).min(), 425.0)
+
+    def test_a_closed_line_is_one_piece_across_its_seam(self):
+        path = circle(345.0, 0.0, 100.0)  # Starts at its far side, at X 445: out of reach.
+        half = len(path[0][1]) // 2
+        points = np.vstack([path[0][1][half:-1], path[0][1][:half + 1]])  # Now at its near side.
+        solution, track = self.solve([[("arc", points)]])
+        self.assertEqual(track.stroke_count, 1)
+        self.assertTrue((track.via[track.key & track.down] >= 0).all())  # Still arcs (Move C).
+        drawn = track.points[track.down]
+        np.testing.assert_allclose(np.hypot(drawn[:, 0] - 345.0, drawn[:, 1]), 100.0, atol=0.01)
+
+    def test_turning_the_pen_draws_more(self):
+        # With the pen beside J6 each pen angle reaches a different side.
+        path = [line((330, -330, 0), (330, 330, 0))]
+        fixed, _ = self.solve(path, OFF_J6)
+        turned, track = self.solve(path, OFF_J6, turn_drawing=True)
+        self.assertGreater(turned.plan["drawn_mm"], fixed.plan["drawn_mm"] + 10.0)
+        self.assertFalse(any(map(turns, fixed.plan["pieces"])))
+        self.assertGreater(turned.pen_angle_change_deg, 5.0)
+        steps = np.abs(np.diff(track.pen_angle))
+        self.assertLessEqual(steps.max(), 10.0 + 1e-6)
+
+    def test_turning_only_while_up_keeps_the_angle_while_drawing(self):
+        paths = [line((330, -330, 0), (330, 330, 0))]
+        fixed, _ = self.solve(paths, OFF_J6)
+        raised, track = self.solve(paths, OFF_J6, turn_up=True)
+        self.assertFalse(any(map(turns, raised.plan["pieces"])))
+        self.assertGreater(raised.plan["drawn_mm"], fixed.plan["drawn_mm"] + 10.0)
+        turning = np.flatnonzero(np.abs(np.diff(track.pen_angle)) > 1e-9) + 1
+        self.assertTrue(len(turning))
+        self.assertFalse(track.down[turning].any())
+
+    def test_turning_only_while_drawing_keeps_the_angle_in_the_air(self):
+        paths = [line((330, -330, 0), (330, -30, 0)), line((330, 30, 0), (330, 330, 0))]
+        _, track = self.solve(paths, OFF_J6, turn_drawing=True)
+        turning = np.flatnonzero(np.abs(np.diff(track.pen_angle)) > 1e-9) + 1
+        self.assertTrue(track.down[turning].all())
+
+    def test_whole_drawing_or_nothing_without_skip(self):
+        self.assertEqual(self.solve([line((300, 0, 0), (600, 0, 0))], whole=True, turn_up=True), (None, None))
+
+    def test_only_lines_where_the_pen_turns(self):
+        pieces = [{"line": 0, "angles": [[0.0, 10.0], [50.0, 60.0]], "travel": None},
+                  {"line": 1, "angles": [[0.0, 60.0], [50.0, 60.0]], "travel": None}]
+        paths = [circle(300.0, 0.0, 30.0), circle(300.0, 80.0, 30.0)]
+        track = build_track([joined(path) for path in paths], UP, 30.0, 5.0, splines=True, paths3d=paths,
+                            pieces=pieces, end_lift_mm=5.0)
+        arcs = track.via >= 0
+        self.assertFalse(arcs[track.stroke == 1].any())
+        self.assertTrue(arcs[track.stroke == 2].any())
+        self.assertEqual(len(track.pen_angle), len(track.points))
+        self.assertAlmostEqual(track.pen_angle[np.flatnonzero(track.stroke == 1)[-1]], 60.0)
+        self.assertAlmostEqual(track.points[-1, 2], 5.0)  # end_lift_mm.
+
+    def test_collisions_are_left_out(self):
+        class Wall:  # Collides with the arm turned past J1 = 5°.
+            def __call__(self, joints):
+                return joints[:, 0] > 5.0
+        solution, track = self.solve([line((300, -60, 0), (300, 120, 0))], checker=Wall())
+        top = track.points[track.down][:, 1].max()
+        self.assertLess(top, 300.0 * math.tan(math.radians(5.0)) + 0.5)
+        self.assertGreater(top, 20.0)
+
+    def test_quick_collisions_agree_with_the_guard(self):
+        from denso_robot_ui.plotter.reach import QuickCollisions
+        from denso_robot_ui.robot.collision import SelfCollisionChecker
+        checker = SelfCollisionChecker(self.model)
+        checker.set_tool_box({"x_up": 30.0, "x_down": 30.0, "y": 60.0, "z": 160.0})
+        joints = np.random.default_rng(3).uniform([-90, -60, 40, -150, -110, 0], [90, 110, 155, 150, 110, 1], (80, 6))
+        exact = np.array([bool(checker.collisions(row)) for row in joints])
+        quick = QuickCollisions(checker)(joints)
+        self.assertTrue(exact.any() and not exact.all())
+        self.assertFalse((exact & ~quick).any())       # Nothing the guard refuses is planned here...
+        self.assertLessEqual((quick & ~exact).sum(), 4)  # ...and next to nothing else is refused.
+
+    def test_nothing_within_reach(self):
+        self.assertEqual(self.solve([line((700, 0, 0), (800, 0, 0))]), (None, None))
+
+    def test_no_crumbs(self):
+        planner = self.planner([line((300, 0, 0), (340, 0, 0))])
+        planner.lines[0].blocked[3:38] = True  # Leaves about 2 mm at each end, less the margin.
+        plan = planner.plan()
+        for piece in (plan["pieces"] if plan else ()):
+            self.assertGreaterEqual(abs(piece["to"] - piece["from"]), LIFT_COST_MM)
+
+
+if __name__ == "__main__":
+    unittest.main()

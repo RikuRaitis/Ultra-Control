@@ -12,7 +12,7 @@ import numpy as np
 
 from .. import config
 from ..plotter.solve import TrackSolution
-from ..plotter.track import matches_ends, stroke_ends
+from ..plotter.reach import left_out
 
 LOG = logging.getLogger("denso_robot_ui.ui.plotter_tab")  # The plotter's log lines keep one name.
 
@@ -20,49 +20,45 @@ LOG = logging.getLogger("denso_robot_ui.ui.plotter_tab")  # The plotter's log li
 # a change to the solver, the robot model, the pen path check or the self-collision check
 # means solving again. Track building is not listed: the key hashes the built track itself.
 SOLVER_SOURCES = tuple(Path(__file__).resolve().parents[1] / name for name in
-                       ("plotter/solve.py", "ui/robot_model.py", "ui/point_paths.py", "robot/collision.py"))
+                       ("plotter/solve.py", "plotter/reach.py", "ui/robot_model.py", "ui/point_paths.py", "robot/collision.py"))
 
 
 class ToolpathStoreMixin:
     """Mixed into PlotterTab (plotter_tab.py)."""
 
     def _restore_saved(self, key, tracks, lines_only):
-        """The toolpath saved in settings for `key`, its tracks rebuilt without the lines it
-        skipped; None when there is none (or it no longer fits)."""
+        """The toolpath saved in settings for `key`, its track rebuilt from its plan when it
+        left parts out; None when there is none (or it no longer fits)."""
         saved = getattr(config, "PLOTTER_TOOLPATH", None)
         if not isinstance(saved, dict) or saved.get("key") != key or bool(saved.get("lines_only")) != lines_only:
             return None
-        skipped = self._saved_skipped()
-        if skipped is None:
-            return None
-        if not skipped:
+        plan = self._saved_plan()
+        if plan is None:
             track, turn_track = self.track, self._turn_track
-        elif self._rebuilt[1] is not None and len(self._rebuilt[0]) == len(skipped) and all(
-                np.array_equal(a, c) and np.array_equal(b, d) for (a, b), (c, d) in zip(self._rebuilt[0], skipped)):
-            # Built by TrackBuilder, off the UI thread.
-            track, turn_track = self._rebuilt[1]
+        elif self._rebuilt[1] is not None and self._rebuilt[0] == plan:
+            track, turn_track = self._rebuilt[1]  # Built by TrackBuilder, off the UI thread.
         else:
-            track, turn_track = tracks(skipped)
+            try:
+                track, turn_track = tracks(plan)
+            except (KeyError, IndexError, TypeError, ValueError) as exc:
+                LOG.warning("Saved plotter toolpath ignored: %s", exc)
+                return None
         target = turn_track if lines_only else track
         if target is None:
             return None
         solution = self._saved_solution(key, len(target.points))
         if solution is not None:
             self.track, self._turn_track = target, turn_track
-            solution.skipped = skipped
-            self._skipped_strokes = [s for s in tracks.strokes if matches_ends(*stroke_ends(s), skipped)]
+            solution.plan = plan
+            self._skipped_strokes = [] if plan is None else left_out(tracks.source, plan)
         return solution
 
     @staticmethod
-    def _saved_skipped():
-        """The lines the saved toolpath skipped, as (start, end) pairs; None when unreadable."""
+    def _saved_plan():
+        """Skip unreachable lines: the plan (reach.py) of the saved toolpath; None: the whole drawing."""
         saved = getattr(config, "PLOTTER_TOOLPATH", None)
-        if not isinstance(saved, dict):
-            return []
-        try:
-            return [(np.array(s, float), np.array(e, float)) for s, e in saved.get("skipped") or []]
-        except (TypeError, ValueError):
-            return None
+        plan = saved.get("plan") if isinstance(saved, dict) else None
+        return plan if isinstance(plan, dict) else None
 
     def _solve_key(self, track, placement, guard, lines_only=False):
         """Fingerprint of everything the solve depends on (the solve does not depend on
@@ -74,10 +70,12 @@ class ToolpathStoreMixin:
         inputs = [track.stroke_count, np.asarray(self.view.tool_offset, float).tolist(), self.pen_axis.currentData(),
                   (-placement.normal()).tolist(), repr(sorted(dict(config.JOINT_LIMITS).items(), key=repr)),
                   bool(guard), self.window.tool_key()]
-        if lines_only:  # Let the pen angle change: a toolpath solved with the pen turning.
+        if lines_only:  # Rotate pen along line: a toolpath solved with the pen turning.
             inputs.append("lines only, pen turns")
         if self.skip_unreachable.isChecked():
             inputs.append("skip unreachable lines")
+        if any(self.turning()):
+            inputs.append(["turn pen while up / drawing", *self.turning()])
         if self.rotate_along.isChecked():  # Also on the whole drawing's key: never restore a fixed-angle toolpath.
             inputs.append("rotate pen along line")
         digest.update(json.dumps(inputs).encode())
@@ -117,5 +115,4 @@ class ToolpathStoreMixin:
                 "lines_only": bool(solution.lines_only), "pen_angle_change_deg": solution.pen_angle_change_deg,
                 "along_line": bool(solution.along_line),
                 "extra_keys": [] if solution.extra_keys is None else [int(i) for i in solution.extra_keys],
-                "skipped": [[np.round(s, 6).tolist(), np.round(e, 6).tolist()]
-                            for s, e in getattr(solution, "skipped", None) or []]}
+                "plan": solution.plan}
