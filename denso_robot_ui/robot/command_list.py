@@ -14,8 +14,8 @@ Built with the same rules and constants as DensoRobotClient, which sends them ov
   acceleration and deceleration when set).
 
 What the list cannot know in advance: a move to where the arm already is is skipped
-(except a closed free curve); a free curve already defined is not defined again; the
-curve numbers 1-20 rotate from where the last run left them (shown from 1 here).
+(except a closed free curve); a free curve still defined on its number from the last plot
+is not defined again. Curve numbers 1-20 rotate from 1 at each plot.
 """
 from __future__ import annotations
 

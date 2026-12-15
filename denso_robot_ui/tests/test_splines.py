@@ -2,6 +2,7 @@
 RobSlave spline protocol (ClrSplinePoint / SetSplinePoint / Move S)."""
 import math
 import os
+import time
 import unittest
 from unittest.mock import patch
 
@@ -9,8 +10,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
 
-from denso_robot_ui.plotter.track import (MAX_SPLINE_POINTS, TrackSolution, build_track, corners,
-                                          robot_moves)
+from denso_robot_ui.plotter.track import MAX_SPLINE_POINTS, build_track, corners, robot_moves
+from denso_robot_ui.plotter.solve import TrackSolution
 from denso_robot_ui.robot.denso_client import DensoRobotClient
 from denso_robot_ui.robot.motion import MotionRejected, MotionUncertain
 from denso_robot_ui.tests.test_arcs import FakeRobSlave, circle_points
@@ -230,6 +231,53 @@ class SplineClientTests(unittest.TestCase):
             self.client.queue_move(following[-1], self.points[-1], 10., path="spline", via=following,
                                    blend=True, cancelled=lambda: True)
 
+    def _busy_while_t0_holds_a_command(self):
+        class Busy(Exception):
+            hresult = DensoRobotClient.BUSY_HRESULT
+
+        def execute(robot, command, param=None):
+            if command == "MotionComp":
+                return self.comp
+            if command == "MotionSkip" and self.values["T0"][0] > 0:
+                raise Busy()
+        self.wire.robot_execute.side_effect = execute
+
+    def test_stop_withdraws_a_waiting_command_before_motionskip(self):
+        """Robot 2026-12-15 (10.1 #20): Stop during a free curve with the next move in T0.
+        RobSlave refuses MotionSkip while T0 holds a command; the read must not fail."""
+        self.client.move_joints(self.points[-1], 10., path="spline", via=self.points)
+        self.client._continuous = True
+        self.comp = 0
+        self.values["T0"] = [1001.0] + [0.0] * 8 + [-1.0]  # Written, not yet taken.
+        self._busy_while_t0_holds_a_command()
+        self.client.request_stop()
+        status = self.client.motion_status()
+        self.assertTrue(status.moving)
+        self.assertEqual(self.values["T0"][0], 0)  # Withdrawn.
+        self.assertIn("MotionSkip", [c.args[1] for c in self.wire.robot_execute.call_args_list])
+
+    def test_a_busy_refusal_while_stopping_is_tried_again_not_a_fault(self):
+        self.client.move_joints(self.points[-1], 10., path="spline", via=self.points)
+        self.client._continuous = True
+        self.comp = 0
+        self._busy_while_t0_holds_a_command()
+        real_put = self.robslave.put
+
+        def keep(handle, value):  # RobSlave takes the command just as it is withdrawn.
+            real_put(handle, value)
+            if handle == "T0":
+                self.values["T0"] = [1001.0] + [0.0] * 8 + [-1.0]
+        self.wire.variable_putvalue.side_effect = keep
+        self.values["T0"] = [1001.0] + [0.0] * 8 + [-1.0]
+        self.client.request_stop()
+        started = time.monotonic()
+        self.assertTrue(self.client.motion_status().moving)
+        self.assertLess(time.monotonic() - started, 0.5)  # Not the 2 s SKIP_WAIT_S.
+        self.client._last_skip -= 1
+        self.client._skips = self.client.MAX_SKIPS
+        with self.assertRaisesRegex(MotionUncertain, "repeated MotionSkip"):
+            self.client.motion_status()
+
     def test_high_path_accuracy_is_switched_once_before_a_move(self):
         self.client.high_path_accuracy = True
         self.client.move_joints(self.points[1], 10., path="linear")
@@ -260,6 +308,46 @@ class SplineClientTests(unittest.TestCase):
             self.client.move_joints(self.points[1], 10., path="linear")
         self.wire.robot_move.assert_not_called()
         self.assertFalse(self.client._motion_active)
+
+    def test_stop_applies_until_the_next_request_then_the_plot_predefines(self):
+        """Review 2026-12-14: a Stop left the flag set, so the next plot's curves were refused
+        before its first move. A new request clears it on the GUI thread (clear_stop); the
+        worker never clears it, so a Stop pressed while a request is on its way is kept."""
+        self.client.move_joints(self.points[-1], 10., path="spline", via=self.points)
+        self.client.halt()
+        self.client.motion_status()  # Complete.
+        following = [(np.array(p) + [0.8, 0.4, 0, 0, 0, 0]).tolist() for p in self.points]
+        with self.assertRaisesRegex(MotionRejected, "Stop requested"):
+            self.client.prepare_spline(following, in_turn=True)  # The Stop still applies.
+        self.client.clear_stop()  # The next plot is started.
+        self.client.begin_run()
+        self.assertEqual(self.client.prepare_spline(following, in_turn=True), 1)
+        # A Stop while a move is on its way is not overwritten by the move itself.
+        self.client.request_stop()
+        with self.assertRaises(MotionRejected):
+            self.client.move_joints(following[-1], 10., path="spline", via=following)
+
+    def test_identical_curves_in_a_plot_get_their_own_numbers(self):
+        """Review 2026-12-14: an identical curve took the first one's number without moving the
+        rotation on, so curve k + 20 could redefine a number whose Move S was still waiting."""
+        curves = [[(np.array(p) + [0.01 * k, 0, 0, 0, 0, 0]).tolist() for p in self.points] for k in range(25)]
+        plot = curves[:5] + [curves[2]] + curves[5:]  # The third curve twice.
+        self.client.begin_run()
+        numbers = [self.client.prepare_spline(c, in_turn=True) for c in plot]
+        self.assertEqual(numbers, [k % 20 + 1 for k in range(len(plot))])  # Curve k + 20 reuses curve k's.
+        # The same plot again: curves still on their numbers are not defined again.
+        self.client.begin_run()
+        count = len(self.commands())
+        self.assertEqual(self.client.prepare_spline(plot[6], in_turn=True), 1)  # Curve 7 is on number 7 now, not 1.
+        self.assertGreater(len(self.commands()), count)  # So it is defined again, on number 1.
+        self.client.begin_run()
+        small = [c for c in curves[:3]]
+        for k, curve in enumerate(small):
+            self.client.prepare_spline(curve, in_turn=True)
+        self.client.begin_run()
+        count = len(self.commands())
+        self.assertEqual([self.client.prepare_spline(c, in_turn=True) for c in small], [1, 2, 3])
+        self.assertEqual(len(self.commands()), count)  # On their numbers already: nothing sent.
 
     def test_definition_yields_to_feedback_between_points_and_stop_ends_it(self):
         steps = []

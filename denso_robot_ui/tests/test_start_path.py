@@ -151,3 +151,53 @@ class ToolBoxStartPathTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NearestWristTests(unittest.TestCase):
+    """Robot 2026-12-15: the way to the start turned the pen a full circle (J6) or flipped the
+    wrist when the plan's equivalent pose was on the other side of the arm's."""
+    LIMITS = {"J4": (-160.0, 160.0), "J5": (-120.0, 120.0), "J6": (-360.0, 360.0)}
+
+    @staticmethod
+    def moves(*wrists):
+        from denso_robot_ui.plotter.track import RobotMove
+        poses = [[10, 80, 110, j4, j5, j6] for j4, j5, j6 in wrists]
+        first = RobotMove(poses[0], "joint", "start", 0)
+        curve = RobotMove(poses[-1], "spline", "line", 1, points=poses)
+        arc = RobotMove(poses[-1], "arc", "line", 2, via=poses[-1])
+        return [first, curve, arc]
+
+    def test_j6_turns_a_whole_turn_towards_the_arm(self):
+        from denso_robot_ui.plotter.track import nearest_wrist, shift_wrist
+        moves = self.moves((0, 80, 179.9), (0, 80, 170.0))
+        choice = nearest_wrist(moves, [10, 80, 110, 0, 80, -172.8], self.LIMITS)
+        self.assertEqual(choice, (False, 0.0, -360.0))
+        shift_wrist(moves, *choice)
+        self.assertAlmostEqual(moves[0].joints[5], -180.1)
+        self.assertAlmostEqual(moves[1].points[-1][5], -190.0)
+        self.assertAlmostEqual(moves[2].via[5], -190.0)
+        self.assertEqual(moves[1].joints[:5], [10, 80, 110, 0, 80])
+
+    def test_the_wrist_flips_to_the_arms_side_with_the_same_pose(self):
+        from pathlib import Path
+        from denso_robot_ui.plotter.track import nearest_wrist, shift_wrist
+        from denso_robot_ui.ui.robot_model import VP6242Model
+        model = VP6242Model(Path(__file__).resolve().parents[1] / "model" / "vp6242.urdf")
+        # The 2026-12-15 case: the plan's start J4 85.2, J5 -91.7, J6 19.8; the arm J4 2.2, J5 87.6, J6 -180.1.
+        moves = self.moves((85.2, -91.7, 19.8), (80.0, -95.0, 25.0))
+        before = [list(p) for p in moves[1].points]
+        choice = nearest_wrist(moves, [17.2, 86.5, 96.0, 2.2, 87.6, -180.1], self.LIMITS)
+        self.assertEqual(choice, (True, -180.0, -180.0))
+        shift_wrist(moves, *choice)
+        np.testing.assert_allclose(moves[0].joints[3:], [-94.8, 91.7, -160.2])
+        for old, new in zip(before, moves[1].points):
+            a, b = (model.tcp_pose(dict(zip(NAMES, q))) for q in (old, new))
+            np.testing.assert_allclose(a, b, atol=1e-9)  # The same flange pose.
+
+    def test_nothing_changes_when_near_already_or_past_the_limits(self):
+        from denso_robot_ui.plotter.track import nearest_wrist
+        self.assertEqual(nearest_wrist(self.moves((0, 80, 179.9), (0, 80, 170.0)), [10, 80, 110, 0, 80, 175.0],
+                                       self.LIMITS), (False, 0.0, 0.0))
+        # Flipped, J4 would pass ±160 (the plot spans J4 -30..30): stays as planned.
+        self.assertFalse(nearest_wrist(self.moves((-30, 80, 0), (30, 80, 0)), [10, 80, 110, 0, -80, 180],
+                                       self.LIMITS)[0])

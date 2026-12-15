@@ -33,6 +33,12 @@ DEFINE_POLL_MS = 50
 # end, so the points go in while the arm moves. Too short loses that join's blend. 0.4 s held
 # almost nothing: most logo moves take 0.1-0.4 s at 10% (robot, 2026-12-11 13:16).
 QUEUE_HOLD_MARGIN_S = 0.15
+# Stop latency (robot, 2026-12-15, 10.1 #20): while a move waits behind the running one, RobSlave
+# refuses MotionSkip (busy) until the waiting move starts, so Stop took effect only at the end of
+# the running move (2.0 s into a free curve). The next move is therefore queued only this long
+# before the running move's planned end; Stop then waits at most about this long. Moves shorter
+# than this are queued at once, as before.
+STOP_QUEUE_AHEAD_S = 0.5
 # Simulate preview of Move: joint speeds J1-J6 at 100%. J6 measured on the robot (30 deg/s at
 # 10% on the way to the start, 2026-12-14); J1-J5 an estimate that matches short joint moves.
 PREVIEW_JOINT_SPEED_DEG_S = np.array([180.0, 180.0, 180.0, 180.0, 180.0, 300.0])
@@ -123,6 +129,10 @@ class RunEngineMixin:
         continuous = ", continuous" if self.sequence["blends"] else ""
         self.message(f"{kind}: {len(joints)} moves ({self.sequence['speed']:g}%{continuous})")
         seq = self.sequence
+        if not seq.get("repeat"):
+            # A new run: an earlier Stop no longer applies, and curve numbers rotate from 1
+            # (review 2026-12-14: a Stop left the next plot's curves refused).
+            self.run_begin_requested.emit()
         self._prepare_splines(seq)
         if self._definitions_pending():
             seq["defining_since"] = time.monotonic()
@@ -265,21 +275,25 @@ class RunEngineMixin:
         return bool(worker is not None and getattr(self, "_curve_requests", 0) > getattr(worker, "curves_handled", 0))
 
     def _hold_queue(self, seq):
-        """True while the next move should wait (see QUEUE_HOLD_MARGIN_S); a timer then
-        tries again at the planned time."""
+        """True while the next move should wait (see QUEUE_HOLD_MARGIN_S while a free curve
+        is being defined, STOP_QUEUE_AHEAD_S otherwise); a timer then tries again at the
+        planned time."""
         durations, running = seq.get("durations"), seq["index"]
         if not durations or seq["sent"] != running or durations[running] is None:
             return False
         started = seq.get("started_at", {}).get(running)
-        if started is None or not self._definitions_pending():
+        if started is None:
             return False
-        remaining = started + durations[running] - QUEUE_HOLD_MARGIN_S - time.monotonic()
+        defining = self._definitions_pending()
+        margin = QUEUE_HOLD_MARGIN_S if defining else STOP_QUEUE_AHEAD_S
+        remaining = started + durations[running] - margin - time.monotonic()
         if remaining <= 0:
             return False
         if seq.get("hold_for") != running:
             seq["hold_for"] = running
-            LOG.info("Next move held %.2f s while a free curve is defined (move %d of %.2f s)",
-                     remaining, running + 1, durations[running])
+            LOG.info("Next move held %.2f s %s (move %d of %.2f s)", remaining,
+                     "while a free curve is defined" if defining else "so Stop stays quick",
+                     running + 1, durations[running])
             QTimer.singleShot(int(remaining * 1000) + 1, lambda: self.sequence is seq and self._continue_chain())
         return True
 
@@ -407,13 +421,16 @@ class RunEngineMixin:
             self._prepare_splines(seq)  # The arm may have finished a curve.
 
     # ----- Simulate preview -----
-    def _start_preview(self, legs=None, start=None, speed=None, what="the move", planned=None, on_done=None):
+    def _start_preview(self, legs=None, start=None, speed=None, what="the move", planned=None, on_done=None,
+                       joint_speed=None):
         """Simulate: the target robot plays moves along the real arm's path (joint moves in
         joint space, linear moves straight; ui/motion_preview.py). Nothing is sent.
         Default: from the robot's pose (live, or the last known one) to the target, with the
         Interpolation and Speed of the Motion box. `legs`: [(joints, "joint" | "linear")].
         `planned` (motion_preview.plan format) replaces the planning; `on_done()` is called when
-        the preview ends by itself (not on Stop), and the start is not announced (Self-motion)."""
+        the preview ends by itself (not on Stop), and the start is not announced (Self-motion).
+        `joint_speed` (%): joint legs at another speed than the linear ones (a plot's way to the
+        start: joint moves run at the plot's external speed, linear legs at their Travel share)."""
         if planned is not None:
             self._preview_move = {"planned": planned, "t0": time.monotonic(),
                                   "duration": motion_preview.total_s(planned), "on_done": on_done}
@@ -427,9 +444,10 @@ class RunEngineMixin:
         if legs is None:
             legs = [([s.value() for s in self.joint_spins], self.path_type.currentData())]
         speed = self.speed.value() if speed is None else speed
+        joint_speed = speed if joint_speed is None else joint_speed
         try:
             planned = motion_preview.plan(self.robot_view.model, start, legs,
-                                          PREVIEW_JOINT_SPEED_DEG_S * speed / 100.0, speed_mm_s(speed))
+                                          PREVIEW_JOINT_SPEED_DEG_S * joint_speed / 100.0, speed_mm_s(speed))
         except Exception as exc:  # A preview only: never stop the UI for it.
             LOG.warning("Preview of %s failed: %s", what, exc)
             return

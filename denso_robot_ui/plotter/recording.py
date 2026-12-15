@@ -21,6 +21,7 @@ POSE = ["x", "y", "z", "rx", "ry", "rz"]
 TIP = ["tip_x", "tip_y", "tip_z"]
 ON_PATH_MM = 1.0  # A sample this close to a pen-down stretch of the plan counts as drawing.
 PLAN_END_MM = 0.5  # The plot has ended when the pen tip is this close to the plan's last point.
+MIN_SPEED_GAP_S = 0.005  # No pen speed between samples closer in time than this.
 
 
 def recording_folder(root, name):
@@ -88,7 +89,9 @@ def analyse(folder, write_csv=True):
     drawing = deviation <= ON_PATH_MM
     steps = np.linalg.norm(np.diff(tip, axis=0), axis=1)
     gaps = np.diff(t)
-    speed = np.r_[np.nan, steps / np.maximum(gaps, 1e-6)]
+    # Two samples a moment apart (the GUI reading feedback twice) gave speeds up to millions
+    # of mm/s: no speed between samples closer than MIN_SPEED_GAP_S (Project_status 10.1 #2).
+    speed = np.r_[np.nan, np.where(gaps >= MIN_SPEED_GAP_S, steps / np.maximum(gaps, 1e-6), np.nan)]
     moving = steps > 0.05  # Per step between neighbouring samples.
     # The estimate runs from the plan's first point (above the first line) to its last point
     # (the lift after the last line). The way to the start before it and a return to the start
@@ -106,6 +109,8 @@ def analyse(folder, write_csv=True):
         if len(reached) and t[after + reached[0]] < last:
             end = t[after + reached[0]]
             measured, returned, measured_to = end - first, last - end, "plan end"
+        elif np.linalg.norm(points[-1] - points[0]) <= PLAN_END_MM:
+            returned = 0.0  # The plan ends at its start: no return move (TestVectorImage, 2026-12-15).
     result = {
         "samples": int(len(t)),
         "sample_interval_s": {"median": _round(np.median(gaps)) if len(gaps) else None,

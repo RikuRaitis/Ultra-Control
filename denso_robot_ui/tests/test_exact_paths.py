@@ -8,9 +8,10 @@ import numpy as np
 from scipy.interpolate import CubicSpline
 
 from denso_robot_ui.plotter.drawing import parse_drawing
-from denso_robot_ui.plotter.track import (Placement, TrackSolution, build_track, curve_bounds, curve_points,
-                                          place_paths, robot_moves, runs, smooth_points, stretches,
-                                          SPLINE_GROWTH, SPLINE_MAX_STEP_MM, SPLINE_TOLERANCE_MM)
+from denso_robot_ui.plotter.track import (Placement, build_track, curve_bounds, curve_points, place_paths,
+                                          robot_moves, runs, smooth_points, stretches, SPLINE_GROWTH,
+                                          SPLINE_MAX_STEP_MM, SPLINE_TOLERANCE_MM)
+from denso_robot_ui.plotter.solve import TrackSolution
 
 SVG = (b'<svg xmlns="http://www.w3.org/2000/svg" width="100mm" height="100mm" viewBox="0 0 100 100">'
        b'<path d="M 10 10 L 40 10 L 40 40"/>'                      # Two lines, a 90 degree corner.
@@ -127,6 +128,15 @@ class ExactTrackTests(unittest.TestCase):
         line, arc, curve = ("line", None), ("arc", None), ("curve", None)
         self.assertEqual([[k for k, _ in run] for run in runs([line, curve, curve, arc, curve, line])],
                          [["line"], ["curve", "curve"], ["arc"], ["curve"], ["line"]])
+
+    def test_runs_of_short_lines_become_one_free_curve(self):
+        """Robot 2026-12-15 (10.1 #19): a gear of 0.46 mm DXF lines crawled, one Move L per 64 ms."""
+        short = lambda x: ("line", np.array([[x, 0.0, 0.0], [x + 0.5, 0.0, 0.0]]))
+        long_line = ("line", np.array([[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]]))
+        kinds = lambda group: [[k for k, _ in run] for run in runs(group)]
+        self.assertEqual(kinds([long_line, short(10), short(10.5), short(11), long_line]),
+                         [["line"], ["curve", "curve", "curve"], ["line"]])
+        self.assertEqual(kinds([short(0), short(0.5), long_line]), [["line"], ["line"], ["line"]])  # Two: kept.
 
     def test_corners_come_from_where_segments_meet(self):
         _, paths = self.track()

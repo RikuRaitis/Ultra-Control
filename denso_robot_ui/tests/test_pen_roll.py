@@ -6,8 +6,8 @@ from unittest.mock import patch
 
 import numpy as np
 
-from denso_robot_ui.plotter import track as track_module
-from denso_robot_ui.plotter.track import (PEN_ANGLES_DEG, TrackSolution, pen_orientation, solve_track_best,
+from denso_robot_ui.plotter import solve as solve_module
+from denso_robot_ui.plotter.solve import (PEN_ANGLES_DEG, TrackSolution, pen_orientation, solve_track_best,
                                           wrist_travel_deg)
 
 ANGLES = (0.0, 90.0, 180.0, 270.0)
@@ -50,8 +50,8 @@ class PenAngleTests(unittest.TestCase):
 
         def start_pose(model, point, orientation, *args):
             return np.array([0.0, 0.0, 90.0, 0.0, -60.0, angle_of(orientation)])
-        with patch.object(track_module, "solve_track", solver), \
-                patch.object(track_module, "_start_pose", start_pose):
+        with patch.object(solve_module, "solve_track", solver), \
+                patch.object(solve_module, "_start_pose", start_pose):
             solution = solve_track_best(None, track, None, 0, (0.0, 0.0, -1.0), None,
                                         angles=ANGLES, wrists=(-60.0,), **kwargs)
         return solution, solver.calls
@@ -132,14 +132,14 @@ class PenTurnTests(unittest.TestCase):
         cls.model = VP6242Model(Path(__file__).resolve().parents[1] / "model" / "vp6242.urdf")
 
     def test_pen_angle_of_a_pen_orientation(self):
-        from denso_robot_ui.plotter.track import pen_angle_deg
+        from denso_robot_ui.plotter.solve import pen_angle_deg
         down = np.array([0.0, 0.0, -1.0])
         for axis in (0, 1, 2):
             for angle in (0.0, 75.0, 330.0):
                 self.assertAlmostEqual(pen_angle_deg(pen_orientation(axis, down, angle), axis, down), angle, places=6)
 
     def test_pen_axis_solve_keeps_the_pen_down_and_turns_little(self):
-        from denso_robot_ui.plotter.track import _solve_pen_axis, pen_angle_deg
+        from denso_robot_ui.plotter.solve import _solve_pen_axis, pen_angle_deg
         down, offset = np.array([0.0, 0.0, -1.0]), np.array([0.05, 0.0, 0.01])
         seed = np.array([0.0, 30.0, 100.0, 0.0, -40.0, 0.0])
         pose = self.model.kinematics.forward(np.radians(seed)[None, :])[0]
@@ -150,3 +150,25 @@ class PenTurnTests(unittest.TestCase):
         self.assertLess(axis_error, 0.05)
         turned = self.model.kinematics.forward(np.radians(joints)[None, :])[0, :3, :3]
         self.assertAlmostEqual(abs(turned[:, 0] @ down), 1.0, places=6)
+
+
+class BalancedCornerTurnTests(unittest.TestCase):
+    """Rotate pen along line round a closed outline (TestVectorImage, 2026-12-15): turning
+    the same way at every 90° corner added up to 360°+ and ran J4 out of range."""
+
+    def square_track(self, loops=1):
+        from denso_robot_ui.plotter.solve import along_line_track
+        from denso_robot_ui.plotter.track import build_track
+        corners = [(0, 0), (20, 0), (20, 20), (0, 20)] * loops + [(0, 0)]
+        stroke = np.array([(x, y, 0.0) for x, y in corners], float)
+        track = build_track([stroke], np.array([0.0, 0.0, 1.0]), 5.0, 5.0)
+        return along_line_track(track, 0, np.array([0.0, 0.0, -1.0]), 30.0)
+
+    def test_a_closed_square_keeps_the_pen_within_one_corner_turn(self):
+        angles = self.square_track(loops=3).pen_angle
+        self.assertLessEqual(np.ptp(angles), 90.0 + 1e-6)  # Was 3 × 360° turned one way.
+
+    def test_short_turns_still_take_the_short_way(self):
+        from denso_robot_ui.plotter.solve import _balanced_unwrap
+        np.testing.assert_allclose(_balanced_unwrap([0, 30, 60, 130, 170], 180), [0, 30, 60, 130, 170])  # Short way.
+        self.assertLessEqual(np.ptp(_balanced_unwrap([0, 90, 180, 270, 360, 450], 180)), 90.0)  # Either way: balanced.

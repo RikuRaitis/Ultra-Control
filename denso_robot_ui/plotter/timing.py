@@ -24,7 +24,18 @@ ACCEL_MM_S2_PER_PERCENT = 55.0   # Tool acceleration per percent of the accelera
 STOP_PAUSE_S = 0.0               # Extra time after a full stop (feedback read during waits and
                                  # moves sent ahead leave none measurable).
 BLEND_SPEED_FACTOR = 0.7         # Speed kept through a blended join.
-SPLINE_POINT_DEFINE_S = 0.0105   # RobSlave SetSplinePoint per point (measured 7.5–10.6 ms).
+# RobSlave SetSplinePoint per point: 7.5–10.6 ms measured 2026-12-11; refit 2026-12-15 from the
+# first 20 curves of TestVectorImage (17.6 ms) and T24 (13.1 ms) to their mean.
+SPLINE_POINT_DEFINE_S = 0.015
+# Least time per move: each queued move costs about one send round (robot, 2026-12-15, gear DXF
+# of 412 Move L of 0.46 mm: one move every 64 ms, median, at 5% and 10% alike; 10.1 #19).
+MIN_MOVE_S = 0.064
+# Turning the tool: a Move L (or C) that changes the flange's orientation runs no faster than the
+# controller's rotation speed, and the line waits for it (robot T25, 2026-12-15: a 45° pen turn
+# took 1.57 s at 10% and 0.91 s at 20%, acceleration 20% both, with or without a 30 mm line).
+# Fitted as a trapezoid in degrees: 3.03 °/s per % of speed, 18 °/s² per % of acceleration.
+TURN_DEG_S_PER_PERCENT = 3.03
+TURN_DEG_S2_PER_PERCENT = 18.0
 SPLINE_SLOTS = 20                # Free curves 1-20; the first 20 are defined before the first move,
                                  # each later one once the curve 20 before it has ended (run_engine).
 
@@ -59,6 +70,9 @@ class Timeline:
     profiles: list = field(default_factory=list)
     # Each move's planned duration (s), by move number; None for moves that take no time.
     durations: list = field(default_factory=list)
+    # Defining the first SPLINE_SLOTS free curves, before the way to the start (arm still);
+    # not in times / total_s, which start with the first motion (review 2026-12-14).
+    define_s: float = 0.0
 
     def position(self, t):
         """Fractional waypoint index at time `t`."""
@@ -71,10 +85,27 @@ def run_acceleration_mm_s2(accel_percent, speed_percent):
     return _accel(accel_percent, speed_percent)
 
 
-def _accel(accel_percent, speed_percent):
+def _accel_setting(accel_percent, speed_percent):
+    """The acceleration setting (%) a run uses: 0 (Auto) is the controller's speed² / 100."""
     if not accel_percent:
         accel_percent = max(speed_percent ** 2 / 100.0, 0.5)
-    return ACCEL_MM_S2_PER_PERCENT * accel_percent
+    return accel_percent
+
+
+def _accel(accel_percent, speed_percent):
+    return ACCEL_MM_S2_PER_PERCENT * _accel_setting(accel_percent, speed_percent)
+
+
+def move_turns(forward, moves):
+    """Degrees each Move L / Move C turns the flange's orientation, from the move before it
+    (0 for joint moves and free curves). `forward(q)` maps (N, 6) joint radians to (N, 4, 4)
+    flange poses (ArmKinematics.forward without a tool)."""
+    joints = np.radians(np.array([np.asarray(move.joints, float)[:6] for move in moves]))
+    rotations = np.asarray(forward(joints))[:, :3, :3]
+    relative = np.einsum("nji,njk->nik", rotations[:-1], rotations[1:])
+    cosine = np.clip((np.trace(relative, axis1=1, axis2=2) - 1.0) / 2.0, -1.0, 1.0)
+    turns = np.concatenate([[0.0], np.degrees(np.arccos(cosine))])
+    return [float(turn) if move.path in ("linear", "arc") else 0.0 for move, turn in zip(moves, turns)]
 
 
 @dataclass
@@ -132,13 +163,15 @@ def _profile(length, v_max, v_in, v_out, accel):
     return time_at, t_up + t_cruise + t_down, Profile(length, v_in, v_max, v_out, accel, d_up, cruise)
 
 
-def plot_timeline(track, moves, draw_speed, travel_speed, acceleration):
+def plot_timeline(track, moves, draw_speed, travel_speed, acceleration, turns=None):
     """Timeline of `moves` (robot_moves) over `track`, at the Plot settings (percent).
 
     Move 0 (the joint move to the start position) starts at time 0 at its own target,
-    so it takes no time."""
+    so it takes no time. `turns` (move_turns, degrees per move) makes a move that turns
+    the tool last at least as long as the controller takes to turn it."""
     speed = max(draw_speed, travel_speed)
     accel = _accel(acceleration, speed)
+    turn_accel = TURN_DEG_S2_PER_PERCENT * _accel_setting(acceleration, speed)
     points = np.asarray(track.points, dtype=float)
     steps = np.linalg.norm(np.diff(points, axis=0), axis=1)
     distance = np.concatenate([[0.0], np.cumsum(steps)])
@@ -153,10 +186,10 @@ def plot_timeline(track, moves, draw_speed, travel_speed, acceleration):
     curves = [k for k, move in enumerate(moves) if move.path == "spline"]
     curve_count = {move: count for count, move in enumerate(curves)}
     ended_at = {}  # Move number -> time the move ended.
-    clock = defining_until = SPLINE_POINT_DEFINE_S * sum(len(moves[k].points) for k in curves[:SPLINE_SLOTS])
-    if clock:
-        times.append(clock)
-        index.append(float(moves[0].point_index))
+    # The first SPLINE_SLOTS are defined before the run's first move (before the way to the
+    # start), so the plot's clock starts with them done.
+    define_s = SPLINE_POINT_DEFINE_S * sum(len(moves[k].points) for k in curves[:SPLINE_SLOTS])
+    clock = defining_until = 0.0
     for number, move in enumerate(moves):
         if number == 0:
             continue
@@ -171,7 +204,8 @@ def plot_timeline(track, moves, draw_speed, travel_speed, acceleration):
                 clock = defining_until
                 times.append(clock)
                 index.append(float(a))
-        v_max = SPEED_MM_S_PER_PERCENT * (draw_speed if move.drawing else travel_speed)
+        percent = draw_speed if move.drawing else travel_speed
+        v_max = SPEED_MM_S_PER_PERCENT * percent
         blended = bool(move.blend) and number + 1 < len(moves)
         if blended:
             next_speed = SPEED_MM_S_PER_PERCENT * (draw_speed if moves[number + 1].drawing else travel_speed)
@@ -183,6 +217,19 @@ def plot_timeline(track, moves, draw_speed, travel_speed, acceleration):
         if length <= 0 and move.path == "joint":
             continue
         time_at, duration, profile = _profile(max(length, 1e-6), v_max, v_join, v_out, accel)
+        least = MIN_MOVE_S
+        turn = turns[number] if turns is not None else 0.0
+        if turn > 1e-3:  # The tool's turn, as its own trapezoid; blended ends keep turning.
+            rate = TURN_DEG_S_PER_PERCENT * percent
+            least = max(least, _profile(turn, rate, rate if v_join > 0 else 0.0, rate if blended else 0.0,
+                                        turn_accel)[1])
+        if duration < least:  # The same profile, slower: every speed / scale, accelerations / scale².
+            scale = least / duration
+            time_at = (lambda f, k: lambda s: f(s) * k)(time_at, scale)
+            duration = least
+            profile = Profile(profile.length, profile.v_in / scale, profile.v_peak / scale, profile.v_out / scale,
+                              profile.accel / scale ** 2, profile.d_up, profile.cruise)
+            v_out = profile.v_out
         profiles.append((lo, hi, profile))
         durations[number] = duration
         for k in range(lo + 1, hi + 1):
@@ -200,7 +247,7 @@ def plot_timeline(track, moves, draw_speed, travel_speed, acceleration):
             times.append(clock)
             index.append(float(b))
     times = np.maximum.accumulate(np.asarray(times))
-    return Timeline(times, np.asarray(index), stops, float(times[-1]), profiles, durations)
+    return Timeline(times, np.asarray(index), stops, float(times[-1]), profiles, durations, define_s)
 
 
 CURVATURE_WINDOW_MM = 1.0  # Curvature from the path this far either side of each point.

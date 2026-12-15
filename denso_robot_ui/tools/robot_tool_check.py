@@ -63,16 +63,20 @@ def denso_rotation(rx, ry, rz, order="xyz"):
     return Rotation.from_euler(order, [rx, ry, rz], degrees=True).as_matrix()
 
 
-def plan(model, joints, offset_mm, distance_mm, direction, tilt_deg):
-    """Start and target of stage B, and the predicted paths for tool 0 and the pen tool."""
+def plan(model, joints, offset_mm, distance_mm, direction, tilt_deg, axis=None):
+    """Start and target of stage B, and the predicted paths for tool 0 and the pen tool.
+    The pen turns `tilt_deg` about `axis` (base frame, through the pen tip); by default a
+    horizontal axis across the move (robot_pen_turn_check passes the pen's own axis)."""
     q_s = np.asarray(joints[:6], float)
     offset = np.asarray(offset_mm, float) / 1000.0
     start = model.kinematics.forward(np.radians(q_s)[None], None)[0]
     r_s, flange_s = start[:3, :3], start[:3, 3]
     tip_s = flange_s + r_s @ offset
     move = np.asarray(direction, float) / np.linalg.norm(direction) * distance_mm / 1000.0
-    axis = np.cross(move, [0.0, 0.0, 1.0])
-    axis = axis / np.linalg.norm(axis) if np.linalg.norm(axis) > 1e-9 else np.array([1.0, 0.0, 0.0])
+    if axis is None:
+        axis = np.cross(move, [0.0, 0.0, 1.0])
+        axis = axis / np.linalg.norm(axis) if np.linalg.norm(axis) > 1e-9 else np.array([1.0, 0.0, 0.0])
+    axis = np.asarray(axis, float) / np.linalg.norm(axis)
     r_t = axis_angle_matrix(axis, math.radians(tilt_deg)) @ r_s
     tip_t = tip_s + move
     flange_t = tip_t - r_t @ offset
@@ -91,7 +95,8 @@ def plan(model, joints, offset_mm, distance_mm, direction, tilt_deg):
         1: {"flange": tip_line - rotations @ offset, "rotation": rotations, "tip": tip_line},
     }
     for path in paths.values():
-        path["deviation_mm"] = 1000 * line_distance(path["tip"], tip_s, tip_t).max()
+        path["deviation_mm"] = (1000 * line_distance(path["tip"], tip_s, tip_t).max() if distance_mm > 0 else
+                                1000 * np.linalg.norm(path["tip"] - tip_s, axis=1).max())
     return {"q_s": q_s, "q_t": q_t, "tip_s": tip_s, "tip_t": tip_t, "r_s": r_s, "offset": offset,
             "paths": paths}
 

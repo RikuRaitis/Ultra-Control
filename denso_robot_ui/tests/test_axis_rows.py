@@ -267,6 +267,23 @@ class AnglesTabTests(unittest.TestCase):
             self.assertTrue(all(row.actual_value is None for row in window.joint_rows))
         finally:
             window.close()
+        # The last feedback is saved also after a disconnect (review 2026-12-14).
+        with patch.object(config, "LAST_ROBOT_JOINTS", saved, create=True):
+            window = UltraWindow(MockRobotClient(), mock=True)
+        try:
+            window.connection_button.click()
+            deadline = time.monotonic() + 20
+            while not window.have_state and time.monotonic() < deadline:
+                QTest.qWait(10)
+            self.assertTrue(window.have_state)
+            last = [round(float(v), 3) for v in window.snapshot.joints[:6]]
+            window.clear_state("disconnected")
+            self.assertIsNone(window.snapshot)
+            with patch.object(config, "save_settings") as save:
+                window.save_settings()
+            self.assertEqual(save.call_args.kwargs["LAST_ROBOT_JOINTS"], last)
+        finally:
+            window.close()
         with patch.object(config, "LAST_ROBOT_JOINTS", [999, 0, 0, 0, 0, 0], create=True):
             window = UltraWindow(MockRobotClient(), mock=True)  # Out of limits: ignored.
         try:

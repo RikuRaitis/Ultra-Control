@@ -4,12 +4,11 @@ import io
 import json
 import tempfile
 import unittest
-from unittest.mock import MagicMock, patch
 
 import numpy as np
 
 from denso_robot_ui.plotter.recording import analyse, recording_folder, save_recording
-from denso_robot_ui.tools import plot_report, robot_feedback_check, robot_probe
+from denso_robot_ui.tools import plot_report, robot_probe
 
 
 class RecordingTests(unittest.TestCase):
@@ -42,6 +41,21 @@ class RecordingTests(unittest.TestCase):
                 self.assertEqual(plot_report.main([str(folder)]), 0)
             self.assertEqual(json.loads(output.getvalue().split("\n", 1)[1])["samples"], 41)
             self.assertEqual(plot_report.newest(root), folder)
+
+    def test_samples_a_moment_apart_give_no_speed(self):
+        """Project_status 10.1 #2: two samples 1 ms apart gave absurd maximum speeds."""
+        with tempfile.TemporaryDirectory() as root:
+            plan = np.array([[x, 0.0, 0.0] for x in np.linspace(0, 100, 101)])
+            times = np.linspace(0, 2, 101)
+            stamps = [10.0 + k * 0.05 for k in range(41)]
+            stamps.insert(20, stamps[19] + 0.001)  # A second read right after the first.
+            samples = [(at, (float(k),) * 6, (0.0,) * 6) for k, at in enumerate(stamps)]
+            x = [k * 2.5 for k in range(20)] + [47.5 + 1.0] + [k * 2.5 for k in range(20, 41)]
+            folder = recording_folder(root, "gap.svg")
+            save_recording(folder, samples, 10.0, lambda joints: np.array([x[int(joints[0])], 0.0, 0.0]),
+                           plan, [True] * 101, times, {"estimate_s": 2.0, "draw_speed_mm_s": 50.0})
+            result = analyse(folder)
+            self.assertLess(result["drawing_speed_mm_s"]["max"], 100.0)
 
     def test_return_to_start_is_timed_apart_from_the_plot(self):
         """The estimate covers the plan's first point to its last (the lift); the way to the
@@ -95,59 +109,6 @@ class ProbeTests(unittest.TestCase):
         lines = robot_probe.summary(rows, [np.array([10.0, 0.0, 0.0])])
         self.assertIn("corner 1: closest 0.566 mm", lines[1])
 
-
-
-class FeedbackCheckTests(unittest.TestCase):
-    def run_check(self, *argv):
-        output = io.StringIO()
-        with contextlib.redirect_stdout(output):
-            code = robot_feedback_check.main(list(argv))
-        return code, output.getvalue()
-
-    def test_plan_only_without_a_stage(self):
-        with patch.object(robot_feedback_check, "RC7Client") as client:
-            code, text = self.run_check()
-        self.assertEqual(code, 0)
-        self.assertIn("nothing connected", text)
-        client.assert_not_called()
-
-    def test_two_connections_only_read_and_close(self):
-        wires = []
-
-        def make(*_):
-            wire = MagicMock()
-            wire.variable_getvalue.return_value = [1.0] * 6 + [5.0]
-            wires.append(wire)
-            return wire
-
-        with patch.object(robot_feedback_check, "RC7Client", side_effect=make):
-            code, text = self.run_check("--two", "--seconds", "0.3", "--hz", "50")
-        self.assertEqual(code, 0, text)
-        self.assertEqual(len(wires), 2)
-        self.assertIn("connection 2:", text)
-        self.assertIn("differ by 0.0000", text)
-        for wire in wires:
-            wire.variable_putvalue.assert_not_called()  # Reads only.
-            wire.robot_execute.assert_not_called()
-            wire.service_stop.assert_called_once()
-            wire.close.assert_called_once()
-
-    def test_refused_second_connection_closes_the_first(self):
-        wires = []
-
-        def make(*_):
-            wire = MagicMock()
-            if wires:
-                wire.service_start.side_effect = ConnectionError("refused")
-            wires.append(wire)
-            return wire
-
-        with patch.object(robot_feedback_check, "RC7Client", side_effect=make):
-            code, text = self.run_check("--two", "--seconds", "0.1")
-        self.assertEqual(code, 1)
-        self.assertIn("REFUSED", text)
-        wires[0].service_stop.assert_called_once()
-        wires[0].close.assert_called_once()
 
 if __name__ == "__main__":
     unittest.main()

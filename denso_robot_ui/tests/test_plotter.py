@@ -20,9 +20,10 @@ from PySide6.QtWidgets import QApplication
 
 from denso_robot_ui import config
 from denso_robot_ui.plotter.drawing import DrawingError, load_drawing, parse_dxf, parse_svg
-from denso_robot_ui.plotter.track import (Placement, TrackSolution, build_track, order_strokes, place,
-                                          robot_moves, simplify)
+from denso_robot_ui.plotter.track import Placement, build_track, order_strokes, place, robot_moves, simplify
+from denso_robot_ui.plotter.solve import TrackSolution, pen_angle_deg
 from denso_robot_ui.robot.mock_client import MockRobotClient
+from denso_robot_ui.ui.plotter_tab import TrackBuilder, TrackWorker
 from denso_robot_ui.ui.ultra_window import UltraWindow
 from denso_robot_ui.ui.view_panel import default_styles
 
@@ -186,6 +187,12 @@ class TrackTests(unittest.TestCase):
         # Stops at pen changes send the next move ahead; the corner on the paper does not.
         self.assertEqual([m.ahead for m in moves],
                          [False, True, True, False, True, False, False, True, True, True, False])
+        # Blend pen down and up (against ink dots): the pen lands and lifts with @1, no stop.
+        moves = robot_moves(track, solution, pen_pass=1)
+        self.assertEqual([type(m.blend) is int and m.blend for m in moves],
+                         [False, False, 1, False, 1, False, False, False, 1, 1, False])
+        self.assertEqual([m.ahead for m in moves],
+                         [False, True, False, False, False, False, False, True, False, False, False])
 
     def test_continuous_blends_only_gentle_bends_inside_a_line(self):
         angles = np.radians([0, 10, 20, 30])
@@ -240,6 +247,7 @@ class PlotterTabTests(unittest.TestCase):
             "PLOTTER_CORNER_ROUNDING": False,
             "PLOTTER_CORNER_PASS_N": 3,
             "PLOTTER_CORNER_PASS_ALL": False,
+            "PLOTTER_BLEND_PEN_CHANGES": False,
             "PLOTTER_SHARP_CORNER_DEG": 40.0,
             "PLOTTER_DRAW_SPEED_MM_S": 800.0,
             "PLOTTER_SAME_SPEED": False,
@@ -248,6 +256,7 @@ class PlotterTabTests(unittest.TestCase):
             "PLOTTER_ARC_MOVES": True,
             "PLOTTER_LINE_MOVES": True,
             "PLOTTER_TURN_PEN": False,
+            "PLOTTER_ROTATE_ALONG_LINE": False,
             "PLOTTER_SKIP_UNREACHABLE": False,
             "PLOTTER_TRAVEL_SPEED_MM_S": 800.0,
             "PLOTTER_ACCELERATION_MM_S2": 2500.0,
@@ -318,7 +327,7 @@ class PlotterTabTests(unittest.TestCase):
         points = plotter.track.points.copy()
         with patch.object(config, "PLOTTER_TOOLPATH", saved, create=True):
             plotter.generate_track()
-            self.assertIsNone(plotter.worker)
+            self.wait_for(lambda: plotter.worker is None, timeout=30)
         self.assertIn("restored", plotter.track_status.text())
         np.testing.assert_allclose(plotter.track.points, points)
         self.assertTrue(view.plotter_items["skipped"].visible())
@@ -377,6 +386,15 @@ class PlotterTabTests(unittest.TestCase):
         self.window.execute.click()
         self.assertIsNotNone(plotter.sim)
         self.assertEqual(self.window.execute.text(), "Stop")
+        # While it plays the targets show its pose: no mode change and no move may send it
+        # (review 2026-12-14: Execute sent a running simulation's pose).
+        self.assertFalse(self.window.execute_mode.isEnabled() or self.window.simulate_mode.isEnabled())
+        self.assertTrue(self.window.simulating())
+        self.assertFalse(self.window._robot_can_take("Jog step"))
+        sent = []
+        self.window.move_requested.connect(lambda *args: sent.append(args))
+        self.window.execute_target()
+        self.assertEqual(sent, [])
         # Progress over the bottom of the 3D view: percent and time remaining.
         self.wait_for(lambda: not plotter.progress.isHidden(), timeout=5)
         self.assertRegex(plotter.progress.label.text(), r"^Simulation \d+ % · \d+:\d\d remaining$")
@@ -485,7 +503,8 @@ class PlotterTabTests(unittest.TestCase):
             plotter.place_spins["x"].setValue(300)
             self.assertIsNone(plotter.solution)
             plotter.generate_track()
-            self.assertIsNone(plotter.worker)  # Nothing solved.
+            self.assertIsInstance(plotter.worker, TrackBuilder)  # Built off the UI thread.
+            self.wait_for(lambda: plotter.worker is None, timeout=30)  # Nothing solved.
             self.assertIn("restored from settings", plotter.track_status.text())
             np.testing.assert_array_equal(plotter.solution.joints, solved.joints)
             self.assertEqual(plotter.solution.pen_angle_deg, solved.pen_angle_deg)
@@ -493,10 +512,11 @@ class PlotterTabTests(unittest.TestCase):
             # Another placement solves again; at startup (saved only) nothing is solved.
             plotter.place_spins["x"].setValue(310)
             plotter.generate_track(saved_only=True)
-            self.assertIsNone(plotter.worker)
+            self.wait_for(lambda: plotter.worker is None, timeout=30)
             self.assertIsNone(plotter.solution)
+            self.assertIsNone(plotter.track)
             plotter.generate_track()
-            self.assertIsNotNone(plotter.worker)
+            self.wait_for(lambda: isinstance(plotter.worker, TrackWorker), timeout=30)
             plotter.generate_or_cancel()
             self.wait_for(lambda: plotter.worker is None, timeout=30)
         self.assertIsNone(plotter.settings()["PLOTTER_TOOLPATH"])  # No current toolpath: none saved.
@@ -550,8 +570,58 @@ class PlotterTabTests(unittest.TestCase):
         with patch.object(config, "PLOTTER_TOOLPATH", saved["PLOTTER_TOOLPATH"], create=True):
             plotter.invalidate_track()
             plotter.generate_track(saved_only=True)  # Restored at startup, not solved again.
-        self.assertIsNone(plotter.worker)
+            self.wait_for(lambda: plotter.worker is None, timeout=30)
         self.assertTrue(plotter.solution.reachable and plotter.solution.lines_only)
+        self.assertEqual(len(plotter.solution.joints), len(plotter.track.points))
+
+    def test_rotate_pen_along_line_keeps_one_angle_to_the_line(self):
+        plotter, window = self.plotter, self.window
+        window.self_collision_guard.setChecked(False)
+        plotter.load_file(str(self.svg))  # A 20 x 10 mm rectangle: four 90 degree corners.
+        self.assertFalse(plotter.rotate_along.isChecked())  # Off by default.
+        plotter.generate_track()
+        self.wait_for(lambda: plotter.worker is None, timeout=120)
+        fixed_key, fixed_s = plotter._solution_key, plotter.timeline.total_s
+        plotter.rotate_along.setChecked(True)
+        self.assertIsNone(plotter.solution)  # The option changes the toolpath.
+        plotter.generate_track()
+        self.wait_for(lambda: plotter.worker is None, timeout=300)
+        solution, track = plotter.solution, plotter.track
+        self.assertTrue(solution.reachable, plotter.track_status.text())
+        self.assertTrue(solution.along_line and solution.lines_only)
+        self.assertNotEqual(plotter._solution_key, fixed_key)
+        self.assertIn("The pen follows the line", plotter.track_status.text())
+        self.assertEqual({move.path for move in plotter.robot_moves(solution)[1:]}, {"linear"})
+        # The pen's angle minus the line's direction is the same at every waypoint.
+        poses = window.robot_view.model.kinematics.forward(np.radians(solution.joints), None)
+        axis, direction = plotter.pen_axis.currentData(), -plotter.placement().normal()
+        pen = np.array([pen_angle_deg(pose[:3, :3], axis, direction) for pose in poses])
+        relative = (pen - track.pen_angle - solution.pen_angle_deg + 180.0) % 360.0 - 180.0
+        np.testing.assert_allclose(relative, 0.0, atol=0.2)
+        # At each sharp corner the pen turns on the spot (waypoints at the same place), at most 10 degrees a step.
+        on_spot = np.flatnonzero(np.linalg.norm(np.diff(track.points, axis=0), axis=1) < 1e-9) + 1
+        self.assertGreaterEqual(len(on_spot), 3 * 9)  # Three inner corners, 90 degrees each.
+        self.assertTrue(track.key[on_spot].all())
+        self.assertLessEqual(np.abs(np.diff(track.pen_angle)).max(), 10.0 + 1e-6)
+        # With Blend moves on, the steps of a turn flow into each other; the arm stops only
+        # before and after it.
+        plotter.continuous.setChecked(True)
+        moves = plotter.robot_moves(solution)
+        same = lambda a, b: np.allclose(track.points[a.point_index], track.points[b.point_index])
+        inner = [m for p, m, n in zip(moves, moves[1:], moves[2:]) if same(p, m) and same(m, n)]
+        self.assertGreaterEqual(len(inner), 3 * 8)
+        self.assertTrue(all(m.blend for m in inner))
+        # The estimate waits for the pen's turns (robot T25: about 3 °/s per % of speed).
+        self.assertGreater(plotter.timeline.total_s, fixed_s + 1.0)
+        saved = plotter.settings()
+        self.assertTrue(saved["PLOTTER_ROTATE_ALONG_LINE"])
+        self.assertTrue(saved["PLOTTER_TOOLPATH"]["along_line"])
+        with patch.object(config, "PLOTTER_TOOLPATH", saved["PLOTTER_TOOLPATH"], create=True):
+            plotter.invalidate_track()
+            plotter.generate_track()  # Restored, not solved again.
+            self.wait_for(lambda: plotter.worker is None, timeout=30)
+        self.assertIn("restored", plotter.track_status.text())
+        self.assertTrue(plotter.solution.along_line)
         self.assertEqual(len(plotter.solution.joints), len(plotter.track.points))
 
     def test_unreachable_track_is_reported(self):
@@ -622,6 +692,7 @@ class PlotterTabTests(unittest.TestCase):
         with patch("denso_robot_ui.ui.plotter_tab.build_track", wraps=build_track) as build:
             plotter.tolerance.setValue(0.5)
             plotter.generate_track()
+            self.wait_for(lambda: build.called, timeout=30)
             self.assertEqual(build.call_args.kwargs["tolerance"], 0.5)
         self.wait_for(lambda: plotter.worker is None)
         # The square's 90 degree corners: passed through without corner stops, stopped at with them.
@@ -749,7 +820,12 @@ class PlotterTabTests(unittest.TestCase):
         to_start = list(paths)
         self.assertIn("joint", to_start)
         self.assertLessEqual(set(to_start), {"joint", "linear"})
-        np.testing.assert_allclose(window.snapshot.joints, plotter.solution.joints[0], atol=0.1)
+        # The same flange pose: the run may turn J6 or flip the wrist to stay near the arm (nearest_wrist).
+        from denso_robot_ui.plotter.start_path import NAMES
+        model = window.robot_view.model
+        reached, planned = (model.tcp_pose(dict(zip(NAMES, [float(v) for v in q[:6]])))
+                            for q in (window.snapshot.joints, plotter.solution.joints[0]))
+        np.testing.assert_allclose(reached, planned, atol=2e-3)
         view = self.window.robot_view
         view.set_view_mode("2d")  # Straight down at the paper, fitted to the drawing.
         self.assertTrue(view.view.top_down and view.mode_buttons["2d"].isChecked())
@@ -783,7 +859,8 @@ class PlotterTabTests(unittest.TestCase):
         # rectangle's four sides and the final lift. The square ends above its start, so
         # there is no move back to the start.
         self.assertEqual(paths, to_start + ["linear"] * 7)
-        np.testing.assert_allclose(window.snapshot.joints, plotter.solution.joints[0], atol=0.1)
+        reached = model.tcp_pose(dict(zip(NAMES, [float(v) for v in window.snapshot.joints[:6]])))
+        np.testing.assert_allclose(reached, planned, atol=2e-3)  # Back above the start, same pose.
         self.assertTrue(plotter.setup_boxes[1].isEnabled())
         self.assertTrue(self.window.robot_view.plotter_items["sim_trail"].visible())
         # The pen tip's actual track from feedback, along the drawn square.
@@ -797,8 +874,8 @@ class PlotterTabTests(unittest.TestCase):
         plotter = self.plotter
         plotter.load_file(str(self.svg))
         plotter.generate_track()
+        self.wait_for(lambda: isinstance(plotter.worker, TrackWorker), timeout=30)
         worker = plotter.worker
-        self.assertIsNotNone(worker)
         plotter.invalidate_track("Settings changed")  # E.g. the placement edited while solving.
         errors = []
         with patch.object(sys, "excepthook", lambda *args: errors.append(args)):
@@ -806,6 +883,22 @@ class PlotterTabTests(unittest.TestCase):
             self.app.processEvents()
         self.assertEqual(errors, [])
         self.wait_for(lambda: plotter.worker is None)
+
+    def test_cancel_or_settings_change_while_the_track_builds(self):
+        plotter = self.plotter
+        plotter.load_file(str(self.svg))
+        plotter.generate_track()  # Returns at once: the track builds off the UI thread.
+        self.assertIsInstance(plotter.worker, TrackBuilder)
+        self.assertEqual(plotter.generate_button.text(), "Cancel")
+        plotter.generate_or_cancel()
+        self.wait_for(lambda: plotter.worker is None, timeout=30)
+        self.assertIsNone(plotter.track)
+        self.assertEqual(plotter.track_status.text(), "Toolpath generation cancelled.")
+        plotter.generate_track()
+        plotter.invalidate_track("Settings changed")  # E.g. the placement edited while building.
+        self.wait_for(lambda: plotter.worker is None, timeout=30)
+        self.assertIsNone(plotter.track)
+        self.assertEqual(plotter.track_status.text(), "Settings changed")
 
     def test_go_to_start_in_simulate_mode_sets_the_target(self):
         window, plotter = self.window, self.plotter
@@ -819,7 +912,15 @@ class PlotterTabTests(unittest.TestCase):
         window.move_requested.connect(lambda *args: sent.append(args))
         window.preview_rate = 20.0  # Play the travel quickly.
         previous = [s.value() for s in window.joint_spins]
+        # Draw faster than Travel: as on the robot, joint legs run at the plot's external speed
+        # (the faster one), linear legs at Travel (review 2026-12-14).
+        plotter.draw_speed.setValue(240.0); plotter.travel_speed.setValue(80.0)  # 30% and 10%.
+        calls = []
+        original = window._start_preview
+        window._start_preview = lambda *args, **kwargs: (calls.append(kwargs), original(*args, **kwargs))[1]
         plotter.start_button.click()
+        del window._start_preview
+        self.assertEqual((calls[0]["speed"], calls[0]["joint_speed"]), (10.0, 30.0))
         start = plotter.robot_moves(plotter.solution)[0].joints
         np.testing.assert_allclose(window._simulated_target, start, atol=0.01)  # The target is set...
         # ...and the target robot travels there (up, across, down), as the arm would; no jump:
@@ -877,7 +978,7 @@ class PlotterTabTests(unittest.TestCase):
         plotter.generate_track()
         self.wait_for(lambda: plotter.worker is None, timeout=60)
         root = Path(self.directory.name) / "logs"
-        with patch("denso_robot_ui.ui.plotter_tab.LOG_DIR", root):
+        with patch("denso_robot_ui.ui.plot_run.LOG_DIR", root):
             window.mock = False  # Only plots on the real robot are recorded.
             try:
                 plotter.plot_or_stop()
@@ -968,6 +1069,7 @@ class PlotterTabTests(unittest.TestCase):
         plotter.plot_or_stop()
         self.wait_for(lambda: window.sequence is None, timeout=120)
         self.assertRegex(plotter.track_status.text(), r"^Plot complete in ")
+        self.assertEqual(client.runs_begun, 1)  # The plot cleared any Stop and restarted the curve numbers.
         self.assertEqual(set(speeds), {80.0})
         self.assertEqual(set(accelerations), {60.0})
         expected = [None if m.path == "joint" else (50.0 if m.drawing else 100.0) for m in moves]
@@ -1160,8 +1262,49 @@ class PlotterTabTests(unittest.TestCase):
         arcs = [via for path, via in sent if path == "arc"]
         self.assertEqual(len(arcs), 2)
         expected = [m.via for m in moves if m.path == "arc"]
-        np.testing.assert_allclose(np.array(arcs, float), np.array(expected), atol=1e-9)
-        np.testing.assert_allclose(window.snapshot.joints, plotter.solution.joints[-1], atol=0.1)
+
+        def same_pose(actual, wanted, atol):  # The run may turn J6 by a whole turn (nearest_wrist).
+            difference = np.subtract(np.array(actual, float), np.array(wanted, float))
+            difference[..., 5] = (difference[..., 5] + 180.0) % 360.0 - 180.0
+            np.testing.assert_allclose(difference, 0.0, atol=atol)
+        same_pose(arcs, expected, 1e-9)
+        same_pose(window.snapshot.joints[:6], plotter.solution.joints[-1], 0.1)
+
+    def test_plot_keeps_the_arms_flipped_wrist_and_checks_it_first(self):
+        """Robot 2026-12-15: with the arm's wrist on the other side, the plot flips its wrist
+        (same poses) instead of swinging round; the guard then refused its free curve because
+        the flipped plot was not checked in advance. Now it is checked and runs."""
+        window, plotter = self.window, self.plotter
+        client = window.client
+        window.self_collision_guard.setChecked(True)
+        window.speed.setValue(100)
+        circle = Path(self.directory.name) / "round.svg"
+        circle.write_bytes(b'<svg xmlns="http://www.w3.org/2000/svg" width="40mm" height="40mm" '
+                           b'viewBox="0 0 40 40"><circle cx="20" cy="20" r="15"/></svg>')
+        plotter.load_file(str(circle))
+        set_curve_mode(plotter, "spline")
+        window.connection_button.click()
+        self.wait_for(lambda: window.have_state, timeout=10)
+        plotter.generate_track()
+        self.wait_for(lambda: plotter.worker is None, timeout=60)
+        self.assertTrue(plotter.solution.collision_checked, plotter.track_status.text())
+        start = [float(v) for v in plotter.solution.joints[0]]
+        offset = -180.0 if start[3] > 0 else 180.0
+        flipped = start[:3] + [start[3] + offset, -start[4], start[5] + offset]
+        if not (-160.0 <= flipped[3] <= 160.0 and -360.0 <= flipped[5] <= 360.0):
+            self.skipTest("this toolpath cannot flip its wrist within the limits")
+        client._joints = list(flipped)  # The arm waits with its wrist on the other side.
+        self.wait_for(lambda: abs(window.snapshot.joints[4] - flipped[4]) < 0.01, timeout=10)
+        sent = []
+        original = client.move_joints
+        client.move_joints = lambda *args, **kwargs: (sent.append(list(args[0])), original(*args, **kwargs))[1]
+        with self.assertLogs("denso_robot_ui.ui.plotter_tab", "INFO") as logs:
+            plotter.plot_or_stop()
+            self.wait_for(lambda: window.sequence is None, timeout=120)
+        self.assertRegex(plotter.track_status.text(), r"^Plot complete in \d+\.\d s$")
+        self.assertTrue(any("Flipped wrist checked for self-collision" in line and "clear" in line
+                            for line in logs.output), logs.output)
+        self.assertLess(sent[0][4] * start[4], 0)  # Sent with the arm's (flipped) J5 sign.
 
     def test_stop_ends_plot(self):
         window, plotter = self.window, self.plotter

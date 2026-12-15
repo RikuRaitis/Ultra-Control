@@ -61,7 +61,7 @@ class WorkerFeedbackTests(unittest.TestCase):
 
     def test_free_curves_are_defined_in_order_in_parts_with_other_requests_between(self):
         calls = []
-        def prepare(points, cancelled=None, budget_s=None):
+        def prepare(points, cancelled=None, budget_s=None, in_turn=False):
             calls.append(points)
             return None if calls.count(points) == 1 else 1  # Each curve takes two parts.
         self.client.prepare_spline = prepare

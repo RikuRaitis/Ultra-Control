@@ -9,7 +9,7 @@ import time
 
 from PySide6.QtCore import QCoreApplication
 
-from denso_robot_ui.ui.run_engine import QUEUE_HOLD_MARGIN_S, RunEngineMixin, SPLINE_SLOTS
+from denso_robot_ui.ui.run_engine import QUEUE_HOLD_MARGIN_S, STOP_QUEUE_AHEAD_S, RunEngineMixin, SPLINE_SLOTS
 
 
 class SplineRequestTests(unittest.TestCase):
@@ -69,10 +69,16 @@ class QueueHoldTests(unittest.TestCase):
     def hold(self):
         return RunEngineMixin._hold_queue(self.engine, self.seq)
 
-    def test_holds_only_while_a_curve_is_being_defined(self):
-        self.assertFalse(self.hold())
-        self.engine._curve_requests += 1  # Asked for; the worker has not even received it yet.
+    def test_a_long_move_holds_the_next_so_stop_stays_quick(self):
+        """Robot 2026-12-15 (10.1 #20): a waiting move makes RobSlave refuse MotionSkip."""
         self.assertTrue(self.hold())
+        self.seq["started_at"][1] = time.monotonic() - (2.0 - STOP_QUEUE_AHEAD_S) - 0.01
+        self.assertFalse(self.hold())
+
+    def test_a_curve_being_defined_holds_until_shortly_before_the_end(self):
+        self.engine._curve_requests += 1  # Asked for; the worker has not even received it yet.
+        self.seq["started_at"][1] = time.monotonic() - (2.0 - STOP_QUEUE_AHEAD_S) - 0.01
+        self.assertTrue(self.hold())  # Points still go in while the arm moves.
         self.engine.worker.curves_handled += 1
         self.assertFalse(self.hold())
 

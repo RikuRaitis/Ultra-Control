@@ -1,9 +1,6 @@
 """Plotter tab: load an SVG/DXF drawing, place it, generate a pen track, simulate it and plot it."""
 from __future__ import annotations
 
-import base64
-import hashlib
-import json
 import logging
 import math
 import time
@@ -11,39 +8,33 @@ from pathlib import Path
 
 import numpy as np
 from PySide6.QtCore import QThread, QTimer, Qt, Signal, QSignalBlocker
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QGridLayout,
-                               QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton, QSpinBox,
-                               QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QGridLayout, QGroupBox,
+                               QHBoxLayout, QLabel, QLineEdit, QPushButton, QVBoxLayout, QWidget)
 
-from ..robot.denso_client import CORNER_PASS_MM_PER_N, MAX_PASS_N, pass_text
+from ..robot.denso_client import CORNER_PASS_MM_PER_N, MAX_PASS_N
 from .form_grid import align_columns
 from .. import config
 from .axis_row import JOG_STEPS, AxisRow
 from .plot_progress import PlotProgressOverlay
+from .plot_run import PlotRunMixin, _runs
+from .toolpath_store import ToolpathStoreMixin
 from ..plotter.drawing import DrawingError, parse_drawing
-from ..robot.command_list import controller_commands
-from ..logging_setup import LOG_DIR
-from ..plotter.recording import recording_folder, save_recording
-from ..plotter.start_path import NoSafeStart, start_moves
-from ..plotter.timing import (accel_mm_s2, accel_percent, path_acceleration, plot_timeline,
-                              run_acceleration_mm_s2, speed_mm_s, speed_percent)
-from ..plotter.track import (place_paths, MAX_BLEND_CORNER_DEG, SIMPLIFY_MM, Placement, build_track, outline, place,
-                             robot_moves, solve_track_best, pen_turn_indices, check_track_collisions, display_path, smooth_points,
-                             MIN_MOVE_DEG, RobotMove, TrackSolution, line_ends, matches_ends, path_ends,
-                             stroke_ends, without_lines)
+from ..plotter.start_path import NoSafeStart
+from ..plotter.timing import (accel_mm_s2, move_turns, path_acceleration, plot_timeline, run_acceleration_mm_s2,
+                              speed_mm_s)
+from ..plotter.track import (place_paths, MAX_BLEND_CORNER_DEG, SIMPLIFY_MM, Placement, build_track, outline,
+                             place, robot_moves, nearest_wrist, shift_wrist, display_path, smooth_points, MIN_MOVE_DEG, line_ends,
+                             matches_ends, path_ends, stroke_ends, without_lines)
+from ..plotter.solve import along_line_track, solve_track_best, pen_turn_indices, check_track_collisions
 
 LOG = logging.getLogger(__name__)
 PEN_AXES = (("Tool Z", 2), ("Tool X", 0), ("Tool Y", 1))
 PEN_AXIS_MATCH_DEG = 30.0  # Calibrate picks the tool axis within this of straight into the paper.
 PAPER_HEIGHT_MM = 0.0      # Default paper height (the pen tip's Z on the paper), given by hand.
+PEN_CHANGE_PASS_N = 1  # Blend pen down and up: numeric pass @1 (0.35 mm, the smallest the RC7 takes).
 SIM_FRAME_MS = 30
-# A saved toolpath (PLOTTER_TOOLPATH) is reused only while these source files are unchanged:
-# a change to the solver, the robot model or the self-collision check means solving again.
-SOLVER_SOURCES = tuple(Path(__file__).resolve().parents[1] / name for name in
-                       ("plotter/track.py", "ui/robot_model.py", "robot/collision.py"))
 WHEEL_SCALE_STEP = 1.05  # Per wheel notch with Shift.
 MAX_STORED_BYTES = 5_000_000  # Larger drawings are not copied into settings.json.
-PLOT_KINDS = ("Plot", "Move to plot start")
 # Show search: the worker pauses so each step of the pen-angle search can be seen.
 SEARCH_FRAME_S = 0.04          # At most one 3D update per frame while solving.
 SEARCH_SCREEN_POINT_S = 0.004  # Pause per move target in the quick check of an angle.
@@ -71,12 +62,13 @@ class TrackWorker(QThread):
     skipping = Signal(int)  # Skip unreachable lines: solving again without this many lines.
 
     def __init__(self, model, track, tool_offset_m, pen_axis, pen_direction, parent=None,
-                 collision_checker=None, show_search=False, turn_track=None, rebuild=None):
+                 collision_checker=None, show_search=False, turn_track=None, rebuild=None, along=False):
         super().__init__(parent)
         self.model = model
         self.common = (np.array(tool_offset_m), pen_axis, np.array(pen_direction), dict(config.JOINT_LIMITS))
         self.track = track
         self.turn_track = turn_track  # Let the pen angle change: the lines-only track.
+        self.along = along  # Rotate pen along line: solve only turn_track, its pen angles following the line.
         # Skip unreachable lines: rebuild(ends) gives (track, turn_track) without the lines whose
         # (start, end) are in `ends`, or (None, None) when no line is left.
         self.rebuild = rebuild
@@ -114,6 +106,10 @@ class TrackWorker(QThread):
                                           solution, cancelled=self.isInterruptionRequested,
                                           progress=self.progress.emit)
         check = check_collisions if self.collision_checker is not None else None
+        if self.along and turn_track is not None:
+            return solve_track_best(self.model, turn_track, *self.common, cancelled=self.isInterruptionRequested,
+                                    progress=self.progress.emit, check=check, trying=self.trying.emit,
+                                    watch=self._watch if self.show_search else None, along=turn_track.pen_angle)
         return solve_track_best(self.model, track, *self.common, cancelled=self.isInterruptionRequested,
                                 progress=self.progress.emit, check=check, trying=self.trying.emit,
                                 watch=self._watch if self.show_search else None, turn_track=turn_track)
@@ -148,6 +144,31 @@ class TrackWorker(QThread):
             self.failed.emit(str(exc))
 
 
+class TrackBuilder(QThread):
+    """Builds the tracks off the UI thread (Generate's first step, about 1 s on a large
+    drawing): tracks() and, when the saved toolpath skipped lines, tracks(skipped) for its
+    restore. Read `built`, `rebuilt` and `error` once it has finished."""
+
+    def __init__(self, tracks, skipped, parent=None):
+        super().__init__(parent)
+        self.tracks, self.skipped = tracks, skipped
+        self.built = self.rebuilt = self.error = None
+        self.dropped = False  # Cancelled or settings changed: also after run() returned, which Qt's flag misses.
+
+    def requestInterruption(self):
+        self.dropped = True
+        super().requestInterruption()
+
+    def run(self):
+        try:
+            self.built = self.tracks()
+            if self.skipped and not self.isInterruptionRequested():
+                self.rebuilt = self.tracks(self.skipped)
+        except Exception as exc:  # Reported to the user; never crash the UI thread.
+            LOG.exception("Track build failed")
+            self.error = str(exc)
+
+
 class StatusLine(QLabel):
     """A plotter message line that is not shown on the tab: each new text goes to the
     window's status bar and the log file (`report`, UltraWindow.message). text() keeps
@@ -178,21 +199,7 @@ class StatusLine(QLabel):
         super().setStyleSheet(style)
 
 
-def _runs(points, down, want_down):
-    """Polylines of consecutive track segments that draw (want_down) or travel."""
-    runs, current = [], None
-    for i in range(1, len(points)):
-        if bool(down[i]) == want_down:
-            if current is None:
-                current = [points[i - 1]]
-                runs.append(current)
-            current.append(points[i])
-        else:
-            current = None
-    return [np.array(r) for r in runs]
-
-
-class PlotterTab(QWidget):
+class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
     def __init__(self, window):
         super().__init__()
         self.window = window
@@ -221,6 +228,7 @@ class PlotterTab(QWidget):
         self._restored = False
         self._solution_key = None
         self._turn_track = None  # Let the pen angle change: the lines-only track of the solve.
+        self._rebuilt = ([], None)  # (skipped, tracks without them) from TrackBuilder, for the restore.
         self._skipped_strokes = []  # Skip unreachable lines: the placed lines left out of the toolpath.
         # Plot progress over the bottom of the 3D view (robot runs and Simulate).
         self.progress = PlotProgressOverlay(self.view.view)
@@ -252,7 +260,7 @@ class PlotterTab(QWidget):
         return spin
 
     def _pairs(self, grid, pairs, start_row=0):
-        """Two label + widget pairs per row (a compact settings grid)."""
+        """Two label + widget pairs per row (a compact settings grid). Returns the next free row."""
         for index, item in enumerate(pairs):
             row, column = start_row + index // 2, (index % 2) * 2
             if item is None:
@@ -263,6 +271,7 @@ class PlotterTab(QWidget):
             else:
                 grid.addWidget(QLabel(label), row, column); grid.addWidget(widget, row, column + 1)
         grid.setColumnStretch(1, 1); grid.setColumnStretch(3, 1)
+        return start_row + (len(pairs) + 1) // 2
 
     def _build(self):
         layout = QVBoxLayout(self)
@@ -532,6 +541,23 @@ class PlotterTab(QWidget):
             "single angle reaches every waypoint, Generate solves again letting the pen turn about its axis "
             "where it must (as jogging does). That toolpath draws with lines (Move L) only: arcs and free "
             "curves keep the pen on the line only at one angle."))
+        # Ink dots (logo, robot 2026-12-15): the pen rested on the paper while the arm stopped at
+        # every pen down and pen up. Off until a robot test with the pen on the paper confirms it.
+        self.pen_change_blend = QCheckBox(self.tr("Blend pen down and up"))
+        self.pen_change_blend.setChecked(bool(getattr(config, "PLOTTER_BLEND_PEN_CHANGES", False)))
+        self.pen_change_blend.setToolTip(self.tr(
+            "Off (normal): the arm stops when the pen touches the paper and again before it lifts. On: the pen "
+            "lands and lifts while it moves (DENSO numeric pass @1, about 0.35 mm), so it does not rest on the "
+            "paper and leave an ink dot. Used with Blend moves."))
+        self.rotate_along = QCheckBox(self.tr("Rotate pen along line"))
+        self.rotate_along.setChecked(bool(getattr(config, "PLOTTER_ROTATE_ALONG_LINE", False)))
+        self.rotate_along.setToolTip(self.tr(
+            "Off (normal): the pen keeps one angle about its own axis. On, for a pen whose tip is not round: "
+            "the pen turns about its own axis so it keeps the same angle to the line being drawn (a line drawn "
+            "either way gives the same angle). Gentle bends turn it while it moves; at sharp corners (Sharp corner) "
+            "the arm stops and turns the pen on the spot. Generate picks the pen's angle to the line. Lines "
+            "(Move L) only. Not yet tested on the robot: a fast-turning wrist may slow the pen down, which the "
+            "estimate and Simulate do not show."))
         self.skip_unreachable = QCheckBox(self.tr("Skip unreachable lines"))
         self.skip_unreachable.setChecked(bool(getattr(config, "PLOTTER_SKIP_UNREACHABLE", False)))
         self.skip_unreachable.setToolTip(self.tr(
@@ -545,15 +571,16 @@ class PlotterTab(QWidget):
             "On (normal): after the last line the arm makes a joint move back to the start position, at the "
             "safe height above the first line. Not in the estimated plot time; Simulate plays it after the plot at "
             "Travel speed."))
-        self._pairs(a, ((self.tr("Pen-up height"), self.travel_lift), (self.tr("Safe height"), self.start_lift),
+        row = self._pairs(a, ((self.tr("Pen-up height"), self.travel_lift), (self.tr("Safe height"), self.start_lift),
                         (self.tr("Tilt X"), self.place_spins["rx"]), (self.tr("Tilt Y"), self.place_spins["ry"]),
                         (self.tr("Sharp corner"), self.sharp_corner), (None, self.corner_stops),
                         (None, self.corner_rounding), (self.tr("Corner distance"), self.corner_pass_box),
-                        (self.tr("Apply at"), self.corner_pass_scope), None,
+                        (self.tr("Apply at"), self.corner_pass_scope), (None, self.pen_change_blend),
                         (None, self.continuous), (None, self.return_to_start),
-                        (None, self.show_search), (None, self.turn_pen), (None, self.skip_unreachable),
+                        (None, self.show_search), (None, self.turn_pen), (None, self.rotate_along),
+                        (None, self.skip_unreachable),
                         (None, self.commands_button)))
-        a.addWidget(QLabel(self.tr("Move types")), 8, 0); a.addWidget(self.curves, 8, 1, 1, 3)
+        a.addWidget(QLabel(self.tr("Move types")), row, 0); a.addWidget(self.curves, row, 1, 1, 3)
         layout.addWidget(self.advanced)
         self.continuous.toggled.connect(lambda *_: self._update_buttons())
         for widget in (self.draw_speed, self.travel_speed, self.plot_acceleration):
@@ -563,7 +590,7 @@ class PlotterTab(QWidget):
         self.sharp_corner.valueChanged.connect(
             lambda *_: self.invalidate_track() if self.curve_mode() == "spline"
             else self.show_moves() if self.solution is not None else None)
-        for box in (self.continuous, self.corner_stops, self.corner_rounding):
+        for box in (self.continuous, self.corner_stops, self.corner_rounding, self.pen_change_blend):
             box.toggled.connect(lambda *_: self.show_moves() if self.solution is not None else None)
             box.toggled.connect(lambda *_: self._update_buttons())
         self.corner_pass.valueChanged.connect(lambda *_: self._show_corner_pass())
@@ -587,6 +614,7 @@ class PlotterTab(QWidget):
             widget.valueChanged.connect(lambda *_: self.invalidate_track())
         self.pen_axis.currentIndexChanged.connect(lambda *_: self.invalidate_track())
         self.turn_pen.toggled.connect(lambda *_: self.invalidate_track())
+        self.rotate_along.toggled.connect(lambda *_: self.invalidate_track())
         self.skip_unreachable.toggled.connect(lambda *_: self.invalidate_track())
         self.free_curves.toggled.connect(self._line_moves_state)
         self._line_moves_state()
@@ -647,14 +675,31 @@ class PlotterTab(QWidget):
     def _show_corner_pass(self):
         self.corner_pass_n.setText(f"@{self.corner_pass_n_value()}")
 
-    def robot_moves(self, solution):
+    def robot_moves(self, solution, from_joints=None):
+        """The plot's moves. With `from_joints` (where the arm or the Simulate target is), the
+        wrist is set to the equivalent configuration that starts nearest the arm: J6 turned by
+        whole turns and the wrist flipped where that is nearer and every pose stays within the
+        limits (nearest_wrist). `self._wrist_flipped` says whether it was flipped."""
         # Moves still split at sharp corners (build_track); without corner stops they all blend.
         # Corner rounding sends @n at sharp corners (or every join) instead.
         n, every_join = self.corner_pass_value()
         sharp = not every_join if n is not None else self.corner_stops.isChecked()  # Rounding replaces stops.
         corner = self.sharp_corner.value() if sharp else 180.0
-        return robot_moves(self.track, solution, continuous=self.continuous.isChecked(), max_corner_deg=corner,
-                           corner_pass=n, pass_all=every_join)
+        blending = self.continuous.isChecked()
+        pen_pass = PEN_CHANGE_PASS_N if blending and self.pen_change_blend.isChecked() else None
+        moves = robot_moves(self.track, solution, continuous=blending, max_corner_deg=corner,
+                            corner_pass=n, pass_all=every_join, pen_pass=pen_pass)
+        if from_joints is not None and moves:  # Only a run's plan sets _wrist_flipped (run_plan).
+            self._wrist_flipped = False
+            flip, j4_offset, j6_offset = nearest_wrist(moves, from_joints, config.JOINT_LIMITS,
+                                                       allow_flip=getattr(self, "_allow_flip", True))
+            self._wrist_offsets = (flip, j4_offset, j6_offset)
+            if flip or j6_offset:
+                LOG.info("Plot wrist set near the arm (J4 %.1f°, J5 %.1f°, J6 %.1f°): %sJ4 %+g°, J6 %+g°",
+                         *from_joints[3:6], "flipped, " if flip else "", j4_offset, j6_offset)
+                shift_wrist(moves, flip, j4_offset, j6_offset)
+                self._wrist_flipped = flip
+        return moves
 
     # ----- Drawing and placement -----
     def placement(self):
@@ -923,14 +968,16 @@ class PlotterTab(QWidget):
     def generate_or_cancel(self):
         if self.worker is not None:
             self.worker.requestInterruption()
+            self.worker.user_cancelled = True
             self.track_status.setText("Cancelling track generation…")
             return
         self.generate_track()
 
     def generate_track(self, saved_only=False):
-        """Build the track and solve it. A toolpath saved in settings for the same track and
-        solver inputs is used at once instead of solving again. With `saved_only` (at startup),
-        nothing is solved when there is no matching saved toolpath."""
+        """Build the track and solve it, both off the UI thread (self.worker is busy until the
+        toolpath is ready). A toolpath saved in settings for the same track and solver inputs
+        is used instead of solving again. With `saved_only` (at startup), nothing is solved
+        when there is no matching saved toolpath."""
         if saved_only and (self.worker is not None or self.track is not None or self.plotting):
             return  # Never replaces a toolpath or a solve already started.
         if self.drawing is None:
@@ -942,7 +989,34 @@ class PlotterTab(QWidget):
         self.invalidate_track()
         placement = self.placement()
         tracks = self._tracks = self._track_builder(placement)
-        self.track, self._turn_track = tracks()
+        skipped = self._saved_skipped()
+        builder = self.worker = TrackBuilder(tracks, skipped, self)
+        builder.finished.connect(lambda: self._track_built(builder, placement, saved_only))
+        if not saved_only:
+            self.track_status.setText("Building the toolpath…")
+        builder.start()
+        self._update_buttons()
+
+    def _track_built(self, builder, placement, saved_only):
+        """Generate, once the tracks are built: restore the saved toolpath or start the solve."""
+        if builder is self.worker:
+            self.worker = None
+        builder.deleteLater()
+        if builder.dropped or builder.built is None:
+            if builder.error is not None:
+                self.window.message(f"Track generation failed: {builder.error}")
+            elif getattr(builder, "user_cancelled", False):
+                self.track_status.setText("Toolpath generation cancelled.")
+            self._update_buttons()
+            if self.window.closing:
+                self.window.close()
+            return
+        tracks = self._tracks
+        self.track, self._turn_track = builder.built
+        if self.track is None:  # No line to draw.
+            self._update_buttons()
+            return
+        self._rebuilt = (builder.skipped, builder.rebuilt)
         guard = self.window.self_collision_guard.isChecked()
         # Keys of the whole drawing's tracks: a toolpath with skipped lines is saved under them too.
         self._solution_key = self._solve_key(self.track, placement, guard)
@@ -959,17 +1033,20 @@ class PlotterTab(QWidget):
             return
         if saved_only:
             self.track = None
+            self._update_buttons()
             return
         self.view.set_plotter_layer("track_up", _runs(self.track.points, self.track.down, False))
         checker = self.window.collision_checker() if guard else None
         if guard and checker is None:
             self.track_status.setText("Self-collision guard unavailable; switch it off to generate.")
+            self._update_buttons()
             return
         self.worker = TrackWorker(self.view.model, self.track, self.view.tool_offset,
                                   self.pen_axis.currentData(), -placement.normal(), self,
                                   collision_checker=checker, show_search=self.show_search.isChecked(),
                                   turn_track=self._turn_track,
-                                  rebuild=tracks if self.skip_unreachable.isChecked() else None)
+                                  rebuild=tracks if self.skip_unreachable.isChecked() else None,
+                                  along=self.rotate_along.isChecked())
         worker = self.worker
         self.worker.skipping.connect(lambda count: self.track_status.setText(
             f"Some lines are not reachable: solving again without {count} line{'s' if count != 1 else ''}…"))
@@ -997,7 +1074,9 @@ class PlotterTab(QWidget):
         paths = self._placed_paths(placement)
         normal, start_lift, travel_lift = placement.normal(), self.start_lift.value(), self.travel_lift.value()
         tolerance, corner, mode = self.tolerance.value(), self.sharp_corner.value(), self.curve_mode()
-        arc_moves, line_moves, turn = self.arc_moves.isChecked(), self.line_moves.isChecked(), self.turn_pen.isChecked()
+        arc_moves, line_moves = self.arc_moves.isChecked(), self.line_moves.isChecked()
+        along, pen_axis = self.rotate_along.isChecked(), self.pen_axis.currentData()
+        turn = self.turn_pen.isChecked() or along
 
         def tracks(ends=()):
             kept = without_lines(strokes, ends, stroke_ends) if len(ends) else strokes
@@ -1011,82 +1090,11 @@ class PlotterTab(QWidget):
             if turn:  # Lines only (Move L): the pen may turn along every move.
                 turn_track = track if mode == "line" else build_track(
                     kept, normal, start_lift, travel_lift, tolerance=tolerance, corner_deg=corner)
+                if along:  # Rotate pen along line: the pen angle of every waypoint, turns at sharp corners.
+                    turn_track = along_line_track(turn_track, pen_axis, -normal, corner)
             return track, turn_track
         tracks.strokes = strokes  # The whole drawing's lines: the skipped ones are drawn from these.
         return tracks
-
-    def _restore_saved(self, key, tracks, lines_only):
-        """The toolpath saved in settings for `key`, its tracks rebuilt without the lines it
-        skipped; None when there is none (or it no longer fits)."""
-        saved = getattr(config, "PLOTTER_TOOLPATH", None)
-        if not isinstance(saved, dict) or saved.get("key") != key or bool(saved.get("lines_only")) != lines_only:
-            return None
-        try:
-            skipped = [(np.array(s, float), np.array(e, float)) for s, e in saved.get("skipped") or []]
-        except (TypeError, ValueError):
-            return None
-        track, turn_track = tracks(skipped) if skipped else (self.track, self._turn_track)
-        target = turn_track if lines_only else track
-        if target is None:
-            return None
-        solution = self._saved_solution(key, len(target.points))
-        if solution is not None:
-            self.track, self._turn_track = target, turn_track
-            solution.skipped = skipped
-            self._skipped_strokes = [s for s in tracks.strokes if matches_ends(*stroke_ends(s), skipped)]
-        return solution
-
-    def _solve_key(self, track, placement, guard, lines_only=False):
-        """Fingerprint of everything the solve depends on (the solve does not depend on
-        the arm's current pose): the built track, tool, pen axis and direction, joint
-        limits, the self-collision guard and the solver's source files."""
-        digest = hashlib.sha256()
-        for values in (track.points, track.down, track.key, track.stroke, track.via, track.curve):
-            digest.update(b"none" if values is None else np.ascontiguousarray(values).tobytes())
-        inputs = [track.stroke_count, np.asarray(self.view.tool_offset, float).tolist(), self.pen_axis.currentData(),
-                  (-placement.normal()).tolist(), repr(sorted(dict(config.JOINT_LIMITS).items(), key=repr)),
-                  bool(guard), self.window.tool_key()]
-        if lines_only:  # Let the pen angle change: a toolpath solved with the pen turning.
-            inputs.append("lines only, pen turns")
-        if self.skip_unreachable.isChecked():
-            inputs.append("skip unreachable lines")
-        digest.update(json.dumps(inputs).encode())
-        for source in SOLVER_SOURCES:
-            digest.update(source.read_bytes() if source.is_file() else b"missing")
-        return digest.hexdigest()
-
-    @staticmethod
-    def _saved_solution(key, count):
-        saved = getattr(config, "PLOTTER_TOOLPATH", None)
-        if not isinstance(saved, dict) or saved.get("key") != key:
-            return None
-        try:
-            joints = np.frombuffer(base64.b64decode(saved["joints"]), dtype="<f8").reshape(-1, 6).copy()
-        except (KeyError, TypeError, ValueError) as exc:
-            LOG.warning("Saved plotter toolpath ignored: %s", exc)
-            return None
-        if len(joints) != count or not np.isfinite(joints).all():
-            return None
-        return TrackSolution(joints, np.ones(count, bool), np.zeros(count, bool), [],
-                             collision_checked=bool(saved.get("collision_checked")),
-                             pen_angle_deg=saved.get("pen_angle_deg"), wrist_travel_deg=saved.get("wrist_travel_deg"),
-                             lines_only=bool(saved.get("lines_only")),
-                             pen_angle_change_deg=saved.get("pen_angle_change_deg"),
-                             extra_keys=np.asarray(saved.get("extra_keys") or [], dtype=int))
-
-    def _toolpath_setting(self):
-        """The current reachable toolpath for settings.json, or None."""
-        solution, key = self.solution, getattr(self, "_solution_key", None)
-        if solution is None or key is None or not solution.reachable:
-            return None
-        return {"key": key,
-                "joints": base64.b64encode(np.asarray(solution.joints, dtype="<f8").tobytes()).decode("ascii"),
-                "collision_checked": bool(solution.collision_checked),
-                "pen_angle_deg": solution.pen_angle_deg, "wrist_travel_deg": solution.wrist_travel_deg,
-                "lines_only": bool(solution.lines_only), "pen_angle_change_deg": solution.pen_angle_change_deg,
-                "extra_keys": [] if solution.extra_keys is None else [int(i) for i in solution.extra_keys],
-                "skipped": [[np.round(s, 6).tolist(), np.round(e, 6).tolist()]
-                            for s, e in getattr(solution, "skipped", None) or []]}
 
     def _worker_finished(self):
         worker, self.worker = self.worker, None
@@ -1128,7 +1136,10 @@ class PlotterTab(QWidget):
         summary = (f"{track.stroke_count} lines, {len(kinds)} robot moves ({counted or 'none'}), "
                    f"{len(track.points)} waypoints, "
                    f"{track.draw_length_mm / 1000:.2f} m drawing + {track.travel_length_mm / 1000:.2f} m pen-up.")
-        if solution.reachable and solution.lines_only:
+        if solution.reachable and solution.along_line:
+            summary += (f" The pen follows the line at {solution.pen_angle_deg:.0f}° to it and turns "
+                        f"{solution.pen_angle_change_deg or 0:.0f}° in all; lines (Move L) only.")
+        elif solution.reachable and solution.lines_only:
             summary += (f" No single pen angle reaches the whole drawing: the pen angle changes by "
                         f"{solution.pen_angle_change_deg or 0:.0f}° along it, starting at {solution.pen_angle_deg:.0f}°; "
                         "lines (Move L) only.")
@@ -1257,7 +1268,8 @@ class PlotterTab(QWidget):
         turns = pen_turn_indices(self.view.model, solution.joints, self.pen_axis.currentData(),
                                  -self.placement().normal()) if solution.lines_only else []
         self.view.set_plotter_layer("pen_turns", track.points[turns] if len(turns) else None)
-        self.timeline = plot_timeline(track, moves, *self.speed_percents())
+        tool_turns = move_turns(lambda q: self.view.model.kinematics.forward(q, None), moves)
+        self.timeline = plot_timeline(track, moves, *self.speed_percents(), turns=tool_turns)
         on_paper = [i for i in self.timeline.stops if track.down[i] or (i + 1 < len(track.down) and track.down[i + 1])]
         self.view.set_plotter_layer("stops", track.points[on_paper] if on_paper else None)
         # Moves that flow into the next one on the paper (blended joins, split free curves).
@@ -1269,8 +1281,10 @@ class PlotterTab(QWidget):
         draw, travel, accel = self.speed_percents()
         full = run_acceleration_mm_s2(accel, max(draw, travel))
         self.view.set_plotter_gradient(self.display, self.acceleration, full)
+        defining = (f" (+{self.timeline.define_s:.1f} s defining free curves before the start)"
+                    if self.timeline.define_s >= 0.05 else "")
         self.estimate_label.setText(
-            f"Estimated plot time {self.timeline.total_s:.1f} s at these Plot settings; "
+            f"Estimated plot time {self.timeline.total_s:.1f} s{defining} at these Plot settings; "
             f"{len(self.timeline.stops)} full stops, {len(on_paper)} of them with the pen on the paper.")
 
     def start_simulation(self):
@@ -1333,8 +1347,11 @@ class PlotterTab(QWidget):
             self.window.message(f"No safe way back to the start position: {exc}")
             return
         self.window._copy_joint_targets(start.joints)
-        self.window._start_preview([(m.joints, m.path) for m in legs], end, speed=self.speed_percents()[1],
-                                   what="the return to start")
+        draw, travel, _ = self.speed_percents()
+        # As on the robot (run_plan): joint legs at the external speed max(Draw, Travel), linear
+        # legs at Travel (review 2026-12-14).
+        self.window._start_preview([(m.joints, m.path) for m in legs], end, speed=travel,
+                                   joint_speed=max(draw, travel), what="the return to start")
 
     def stop_simulation(self, text=None, keep=False):
         """`keep`: Stop pressed, the target stays where the simulation stopped, as the real arm does."""
@@ -1350,371 +1367,6 @@ class PlotterTab(QWidget):
         if text:
             self.track_status.setText(text)
         self._update_buttons()
-
-    # ----- Robot -----
-    @property
-    def plotting(self):
-        sequence = self.window.sequence
-        return sequence is not None and sequence["kind"] in PLOT_KINDS
-
-    def plot_or_stop(self):
-        if self.plotting:
-            self.window.stop()
-        else:
-            self.run_on_robot()
-
-    def go_to_start(self):
-        """Execute mode: move the robot to the toolpath start. Simulate mode: the target robot
-        travels from the previous target to the start on the same path; nothing is sent."""
-        if not self.window.simulate_mode.isChecked():
-            self.run_on_robot(start_only=True)
-            return
-        if not self.can_simulate():
-            self.window.message("Generate a reachable toolpath first")
-            return
-        self.stop_simulation()
-        window = self.window
-        previous = [spin.value() for spin in window.joint_spins]
-        start = self.robot_moves(self.solution)[0]
-        try:  # The same way as on the robot: up, across at a safe height, down.
-            legs = self._start_legs(previous, start)
-        except NoSafeStart as exc:
-            window.message(f"No safe way to the start position: {exc}")
-            return
-        if window._preview_move is not None:
-            window._stop_preview()
-        window._copy_joint_targets(start.joints)
-        self.track_status.setStyleSheet("")
-        self.track_status.setText(self.tr("Target set to the plot start (Simulate: nothing sent to the robot)."))
-        window._start_preview([(m.joints, m.path) for m in legs], previous, speed=self.speed_percents()[1],
-                              what="the move to the plot start")
-
-    def _set_units(self):
-        """Show the speed fields in the chosen units, converting their values."""
-        units = self.speed_units.currentData()
-        draw, travel, accel = self.speeds_mm_s()
-        same = self._travel_at_draw if not hasattr(self, "_units_set") else self.travel_at_draw_speed()
-        self._units_set = True
-        self._units = units
-        percent = units == "%"
-        spins = (self.draw_speed, self.travel_speed, self.plot_acceleration)
-        for spin in spins:
-            spin.blockSignals(True)
-        for spin, value in ((self.draw_speed, draw), (self.travel_speed, travel)):
-            # Travel speed goes one step lower than draw speed: that value is "Draw speed".
-            below = 0.1 if spin is self.travel_speed else 0.0
-            if percent:
-                spin.setDecimals(1); spin.setRange(1 - below, 100); spin.setSingleStep(5); spin.setSuffix(" %")
-                spin.setValue(speed_percent(value))
-            else:
-                spin.setDecimals(0); spin.setRange(speed_mm_s(1) - 10 * below, speed_mm_s(100))
-                spin.setSingleStep(10); spin.setSuffix(" mm/s"); spin.setValue(value)
-        if same:
-            self.travel_speed.setValue(self.travel_speed.minimum())
-        spin = self.plot_acceleration
-        if percent:
-            spin.setDecimals(0); spin.setRange(0, 100); spin.setSingleStep(5); spin.setSuffix(" %")
-            spin.setValue(accel_percent(accel) if accel else 0)
-        else:
-            spin.setDecimals(0); spin.setRange(0, accel_mm_s2(100)); spin.setSingleStep(250)
-            spin.setSuffix(" mm/s²"); spin.setValue(accel)
-        for spin in spins:
-            spin.blockSignals(False)
-
-    def travel_at_draw_speed(self):
-        """True when the Travel speed field shows "Draw speed" (turned below its lowest speed)."""
-        return self.travel_speed.value() <= self.travel_speed.minimum()
-
-    def _lowest_speed(self):
-        return 1.0 if self._units == "%" else speed_mm_s(1)
-
-    def speeds_mm_s(self):
-        """(draw mm/s, travel mm/s, acceleration mm/s², 0 = Auto) from the fields in either units."""
-        draw, travel, accel = (self.draw_speed.value(), self.travel_speed.value(),
-                               self.plot_acceleration.value())
-        if self.travel_at_draw_speed():
-            travel = draw
-        if self._units == "%":
-            draw, travel = speed_mm_s(draw), speed_mm_s(travel)
-            accel = accel_mm_s2(accel) if accel else 0
-        return draw, travel, accel
-
-    def speed_percents(self):
-        """(draw %, travel %, acceleration %) for the controller; acceleration 0 is Auto."""
-        draw, travel, accel = self.speeds_mm_s()
-        return speed_percent(draw), speed_percent(travel), accel_percent(accel) if accel else 0
-
-    def _start_legs(self, from_joints, start, last_label="start position"):
-        """Moves from `from_joints` to the start move `start`: straight up, across at a safe
-        height, straight down (plotter/start_path.py), so the pen never sweeps below the
-        paper as one joint move can. Raises NoSafeStart."""
-        placement = self.placement()
-        legs = start_moves(self.view.model, self.view.tool_offset, from_joints, start.joints, placement.normal(),
-                           (placement.x, placement.y, placement.z), dict(config.JOINT_LIMITS),
-                           self.start_lift.value(), self.window.tool_points_mm())
-        moves = [RobotMove(list(joints), path, label, start.point_index) for joints, path, label in legs]
-        moves[-1].label = last_label
-        return moves
-
-    def _arm_joints(self):
-        """The arm's pose from controller feedback (mock included), None without it."""
-        snapshot = getattr(self.window, "snapshot", None)
-        return list(snapshot.joints[:6]) if snapshot is not None else None
-
-    def run_plan(self, start_only=False, from_joints=None):
-        """The moves a plot (or Go to start) sends: `(moves, shares, speed)`. The external
-        speed is set once per run; shares[i] is move i's % of it (None: all at full speed).
-        With `from_joints` (the arm's pose) the way to the start goes up, across and down;
-        the return to the start always does. Raises NoSafeStart."""
-        planned = self.robot_moves(self.solution)
-        start, rest = planned[0], planned[1:]
-        lead = [start] if from_joints is None else self._start_legs(from_joints, start)
-        self._plan_lead = len(lead)  # Run move lead + k - 1 is the plot's move k (plot_durations).
-        if start_only:
-            moves = lead
-            for move in moves:
-                move.blend = False
-        else:
-            moves = lead + rest
-            if self.return_to_start.isChecked() and \
-                    np.abs(np.subtract(start.joints, moves[-1].joints)).max() >= MIN_MOVE_DEG:
-                # Back to the start pose (safe height above the first line) after the final lift.
-                # Its path is not in the precheck, so the worker checks it for self-collision.
-                moves[-1].blend = moves[-1].ahead = False
-                end = moves[-1]
-                back = self._start_legs(end.joints, start, "return to start")
-                for move in back:
-                    move.point_index = end.point_index
-                moves += back
-        draw, travel, _ = self.speed_percents()
-        speed = max(draw, travel)
-        if draw == travel:
-            shares = None
-        else:
-            shares = [None if move.path == "joint" else round((draw if move.drawing else travel) / speed * 100, 3)
-                      for move in moves]
-        return moves, shares, speed
-
-    def plot_durations(self, moves):
-        """Planned duration (s) of each move of a run_plan() just made, from the plot's
-        timeline; None for the way to the start and back, and without a timeline."""
-        durations = [None] * len(moves)
-        if self.timeline is None or not self.timeline.durations:
-            return durations
-        lead = getattr(self, "_plan_lead", 1)
-        for number, duration in enumerate(self.timeline.durations[1:], 1):
-            if lead + number - 1 < len(moves):
-                durations[lead + number - 1] = duration
-        return durations
-
-    def show_commands(self):
-        """Command list: every controller request the plot will send, in order, as a table."""
-        if self.solution is None or not self.solution.reachable:
-            self.window.message("Generate a reachable toolpath first")
-            return
-        try:
-            moves, shares, speed = self.run_plan(from_joints=self._arm_joints())
-        except NoSafeStart as exc:
-            self.window.message(f"No safe way to the start position: {exc}")
-            return
-        rows = controller_commands([m.label for m in moves], [m.joints for m in moves], [m.path for m in moves],
-                                   blends=[m.blend for m in moves],
-                                   vias=[m.points if m.path == "spline" else m.via for m in moves],
-                                   shares=shares, speed=speed, acceleration=self.speed_percents()[2])
-        dialog = QDialog(self)
-        dialog.setWindowTitle(self.tr("Command list"))
-        dialog.setAttribute(Qt.WA_DeleteOnClose)
-        layout = QVBoxLayout(dialog)
-        address = f"{getattr(config, 'CONTROLLER_IP', '?')}:{getattr(config, 'CONTROLLER_PORT', '?')}"
-        intro = QLabel(self.tr(
-            "{count} requests for {moves} moves, sent in this order over b-CAP (DENSO's binary protocol on TCP) "
-            "to the RC7 at {address}. Robot_Move moves the arm directly. Variable_PutValue writes poses into "
-            "J2–J4 and a command into T0; the RobSlave program on the controller runs it as Move L, Move C or "
-            "Move S. Not known in advance: moves to where the arm already is are skipped, a free curve "
-            "already defined is not defined again, and curve numbers 1–20 continue from the last run.").format(
-                count=len(rows), moves=len(moves), address=address))
-        intro.setWordWrap(True)
-        layout.addWidget(intro)
-        headers = (self.tr("Move"), self.tr("Name"), self.tr("b-CAP request"), self.tr("Target"),
-                   self.tr("Meaning"), self.tr("Value sent"))
-        table = QTableWidget(len(rows), len(headers))
-        table.setHorizontalHeaderLabels(headers)
-        table.setEditTriggers(QTableWidget.NoEditTriggers)
-        table.verticalHeader().setVisible(False)
-        for row, command in enumerate(rows):
-            cells = (str(command.move) if command.move else "", command.label, command.request, command.name,
-                     command.meaning, command.value)
-            for column, text in enumerate(cells):
-                table.setItem(row, column, QTableWidgetItem(text))
-        table.resizeColumnsToContents()
-        table.setColumnWidth(4, min(table.columnWidth(4), 360))  # Meaning wraps; the values stay on one line.
-        table.setWordWrap(True)
-        table.resizeRowsToContents()
-        table.horizontalHeader().setStretchLastSection(True)
-        layout.addWidget(table)
-        dialog.resize(1200, 600)
-        dialog.show()
-
-    def run_on_robot(self, start_only=False):
-        if self.solution is None or not self.solution.reachable:
-            self.window.message("Generate a reachable toolpath first")
-            return
-        try:
-            moves, shares, speed = self.run_plan(start_only, self._arm_joints())
-        except NoSafeStart as exc:
-            self.window.message(f"No safe way to the start position: {exc}")
-            return
-        self.stop_simulation()
-        self.view.clear_plotter_layers("sim_trail", "sim_pen", "actual_trail")
-        self.actual_trail = []
-        self._run_moves = moves
-        kind = PLOT_KINDS[1] if start_only else PLOT_KINDS[0]
-        self.track_status.setStyleSheet("")
-        if not self.window.start_moves(kind, [m.label for m in moves], [m.joints for m in moves],
-                                [m.path for m in moves], self.track_status, self._robot_move_sent,
-                                blends=[m.blend for m in moves], aheads=[m.ahead for m in moves], vias=[m.points if m.path == "spline" else m.via for m in moves],
-                                prechecked=self.solution.collision_checked, trust_motion_complete=True,
-                                speed=speed, acceleration=self.speed_percents()[2], shares=shares,
-                                durations=None if start_only else self.plot_durations(moves)):
-            return  # Rejected (the window says why): no progress, no recording.
-        self._plot_started = time.monotonic()
-        self._start_progress(None if start_only else moves)
-        self._recording = None
-        worker = getattr(self.window, "worker", None)
-        live = not getattr(self.window, "mock", True)
-        if not start_only and live and worker is not None and hasattr(worker, "start_recording"):
-            worker.start_recording()  # Feedback of every real plot is saved for robot tests.
-            self._recording = (self._plot_started, moves, shares, speed)
-
-    def record_actual(self, joints):
-        """Feedback while plotting: extend the pen tip's actual track."""
-        if not self.plotting:
-            return
-        names = (f"joint{i}" for i in range(1, 7))
-        tip = self.view.model.tcp_pose(dict(zip(names, joints[:6])), self.view.tool_offset)[:3, 3] * 1000.0
-        if self.actual_trail and np.linalg.norm(tip - self.actual_trail[-1]) < 0.05:
-            return
-        self.actual_trail.append(tip)
-        if len(self.actual_trail) >= 2:
-            self.view.set_plotter_layer("actual_trail", np.array(self.actual_trail))
-
-    def run_ended(self, kind, text, problem):
-        """A run ended. A plot that stopped on a problem (not the user's Stop) is shown
-        in red and in a dialog, so it does not look like a freeze."""
-        if kind not in PLOT_KINDS:
-            return
-        if kind == PLOT_KINDS[0] and self._plot_started is not None and text.endswith("complete"):
-            self.track_status.setText(f"{text} in {time.monotonic() - self._plot_started:.1f} s")
-        if kind == PLOT_KINDS[0]:
-            self._save_recording(text)
-        self._plot_started = None
-        self._start_progress(None)
-        self.track_status.setStyleSheet("color: #e45b4a; font-weight: bold" if problem else "")
-        if problem:
-            box = QMessageBox(QMessageBox.Warning, kind, text, QMessageBox.Ok, self)
-            box.setInformativeText("The robot stopped. Check the message, then start again.")
-            box.setModal(False)
-            box.open()
-            self._stop_box = box
-
-    def _save_recording(self, result):
-        """Save the plot's feedback with its plan (plotter/recording.py) under logs/plots."""
-        recording, self._recording = getattr(self, "_recording", None), None
-        worker = getattr(self.window, "worker", None)
-        if recording is None or worker is None:
-            return
-        samples = worker.stop_recording()
-        if not samples or self.track is None or self.timeline is None:
-            return
-        started, moves, shares, speed = recording
-        try:
-            track, index = self.track, self.display_index
-            low = np.floor(index).astype(int)
-            high = np.minimum(low + 1, len(track.down) - 1)
-            down = track.down[low] & track.down[high]
-            planned = np.interp(index, self.timeline.index, self.timeline.times)
-            names = [f"joint{i}" for i in range(1, 7)]
-            model, offset = self.view.model, self.view.tool_offset
-
-            def tip_of(joints):
-                return model.tcp_pose(dict(zip(names, joints[:6])), offset)[:3, 3] * 1000.0
-
-            draw, travel, accel = self.speeds_mm_s()
-            info = {
-                "result": result, "drawing": self.file_path, "started": time.strftime("%Y-%m-%d %H:%M:%S"),
-                "measured_wall_s": round(time.monotonic() - started, 3),
-                "estimate_s": round(self.timeline.total_s, 3),
-                "note": "estimate_s excludes the move to the start position; feedback t starts at Plot.",
-                "draw_speed_mm_s": draw, "travel_speed_mm_s": travel, "acceleration_mm_s2": accel,
-                "percents": dict(zip(("draw", "travel", "acceleration"), self.speed_percents())),
-                "external_speed_percent": speed, "move_types": self.curve_mode(),
-                "free_curves": self.free_curves.isChecked(), "arc_moves": self.arc_moves.isChecked(),
-                "line_moves": self.line_moves.isChecked(), "blend_moves": self.continuous.isChecked(),
-                "stop_at_sharp_corners": self.corner_stops.isChecked(),
-                "corner_rounding_n": self.corner_pass_value()[0],
-                "corner_rounding_every_join": self.corner_pass_value()[1],
-                "sharp_corner_deg": self.sharp_corner.value(),
-                "placement": self.placement().as_dict(),
-                "pen_angle_deg": getattr(self.solution, "pen_angle_deg", None),
-                "moves": [{"label": m.label, "path": m.path, "blend": bool(m.blend), "pass": pass_text(m.blend),
-                           "share": None if shares is None else shares[i]} for i, m in enumerate(moves)],
-            }
-            folder = save_recording(recording_folder(LOG_DIR / "plots", self.file_path), samples, started,
-                                    tip_of, self.display, down, planned, info)
-            LOG.info("Plot feedback saved: %s (%d samples)", folder, len(samples))
-        except Exception:
-            LOG.exception("Saving the plot feedback failed")
-
-    def _robot_move_sent(self, index):
-        """Draw the lines finished so far while the robot runs the track."""
-        if self._progress_plan is not None:
-            self._progress_move = (index, time.monotonic())
-            self._update_progress()
-        if index == 0 or self.track is None:
-            return
-        done = self._run_moves[index - 1].point_index
-        self.view.set_plotter_layer("sim_trail", self._drawn_until(float(done)))
-
-    def _start_progress(self, moves):
-        """Show plot progress for a run of `moves` (None hides it). Planned times come from
-        the plot time estimate; the move to the start position and the return to the start
-        are not in it."""
-        self.progress_timer.stop()
-        self.progress.hide()
-        self._progress_plan = self._progress_move = None
-        timeline = self.timeline
-        if moves is None or timeline is None or len(timeline.times) == 0:
-            return
-        reached = np.searchsorted(timeline.index, [m.point_index - 1e-9 for m in moves])
-        ends = np.asarray(timeline.times, float)[np.minimum(reached, len(timeline.times) - 1)]
-        ends[0] = 0.0
-        ends = np.maximum.accumulate(ends)  # The return to start ends with the plot.
-        self._progress_plan = (ends, float(timeline.total_s))
-        self._progress_move = (0, time.monotonic())
-        self._update_progress()
-        self.progress_timer.start()
-
-    def _update_progress(self):
-        """Planned time reached: the start of the running move plus the time since it
-        started, at most its planned end (when the robot is slower than the estimate)."""
-        if self._progress_plan is None or self._progress_move is None:
-            return
-        ends, total = self._progress_plan
-        index, started = self._progress_move
-        index = min(index, len(ends) - 1)
-        begin = ends[index - 1] if index > 0 else 0.0
-        reached = min(begin + time.monotonic() - started, ends[index], total)
-        self.progress.set_progress(self.tr("Plot"), reached / max(total, 1e-9), total - reached)
-
-    def _drawn_until(self, at, pen=None):
-        """Pen-down polylines of the track as drawn, up to fractional waypoint index `at`."""
-        shown = self.display_index <= at + 1e-9
-        points, index = self.display[shown], self.display_index[shown]
-        if pen is not None:
-            points, index = np.vstack([points, pen]), np.append(index, at)
-        # A point is drawn when the segment ending at its next waypoint has the pen down.
-        down = self.track.down[np.minimum(np.ceil(index - 1e-9).astype(int), len(self.track.down) - 1)]
-        return _runs(points, down, True)
 
     def _update_buttons(self):
         """Refresh this tab's buttons and, through the window, the Motion box button."""
@@ -1734,6 +1386,7 @@ class PlotterTab(QWidget):
         blending = not plotting and self.continuous.isChecked()  # Without blending all stop.
         rounding = blending and self.corner_rounding.isChecked()
         self.corner_rounding.setEnabled(blending)
+        self.pen_change_blend.setEnabled(blending)
         self.corner_stops.setEnabled(blending and not rounding)  # Corner rounding replaces the stops.
         self.corner_pass.setEnabled(rounding); self.corner_pass_scope.setEnabled(rounding)
         # Used by free curves (where they end) and, with corner stops or rounding, by blending.
@@ -1788,10 +1441,12 @@ class PlotterTab(QWidget):
                 "PLOTTER_ARC_MOVES": self.arc_moves.isChecked(),
                 "PLOTTER_LINE_MOVES": self.line_moves.isChecked(),
                 "PLOTTER_STOP_AT_CORNERS": self.corner_stops.isChecked(),
+                "PLOTTER_BLEND_PEN_CHANGES": self.pen_change_blend.isChecked(),
                 "PLOTTER_CORNER_ROUNDING": self.corner_rounding.isChecked(),
                 "PLOTTER_CORNER_PASS_N": self.corner_pass_n_value(),
                 "PLOTTER_CORNER_PASS_ALL": bool(self.corner_pass_scope.currentData()),
                 "PLOTTER_SHARP_CORNER_DEG": self.sharp_corner.value(),
                 "PLOTTER_TURN_PEN": self.turn_pen.isChecked(),
+                "PLOTTER_ROTATE_ALONG_LINE": self.rotate_along.isChecked(),
                 "PLOTTER_SKIP_UNREACHABLE": self.skip_unreachable.isChecked(),
                 "PLOTTER_TOOLPATH": self._toolpath_setting()}

@@ -48,6 +48,7 @@ class RobotWorker(QObject):
         # Curves defined or dropped since the start; the window compares it with the curves it
         # asked for (RunEngineMixin._definitions_pending). Grows only.
         self.curves_handled = 0
+        self._curves_lock = Lock()  # _curves and curves_handled (Stop drops them from the GUI thread).
         # Long client loops (free-curve definition, queued sends) call this between steps,
         # so feedback keeps flowing while they run on this thread.
         if hasattr(client, "between_steps"):
@@ -78,7 +79,19 @@ class RobotWorker(QObject):
 
     @Slot()
     def prepare_move(self):
+        """A new request (direct call on the GUI thread, when it is made): an earlier Stop no
+        longer applies."""
         self._move_cancelled.clear()
+        clear_stop = getattr(self.client, "clear_stop", None)
+        if clear_stop is not None:
+            clear_stop()
+
+    @Slot()
+    def begin_run(self):
+        """A plot starts (queued, before its free curves): curve numbers rotate from 1."""
+        begin_run = getattr(self.client, "begin_run", None)
+        if begin_run is not None and self.client.is_connected():
+            begin_run()
 
     @Slot()
     def cancel_pending_move(self):
@@ -365,9 +378,13 @@ class RobotWorker(QObject):
             self.request_finished.emit()
 
     def _drop_curves(self):
-        dropped = len(self._curves)
-        self._curves.clear()
-        self.curves_handled += dropped
+        # Also called from the GUI thread (Stop): the queue and its count change together
+        # under the lock, or a lost update would leave a definition counted as pending for
+        # good (review 2026-12-14).
+        with self._curves_lock:
+            dropped = len(self._curves)
+            self._curves.clear()
+            self.curves_handled += dropped
 
     @Slot(object)
     def prepare_spline(self, points):
@@ -375,8 +392,10 @@ class RobotWorker(QObject):
         order, in parts of SPLINE_PART_S, and other requests waiting for the worker (queued
         moves, feedback) run between the parts. A failure here is reported; the move itself
         then defines the curve or is rejected."""
-        self._curves.append(points)
-        if len(self._curves) == 1:
+        with self._curves_lock:
+            self._curves.append(points)
+            first = len(self._curves) == 1
+        if first:
             self._define_part()
 
     def _define_part(self):
@@ -392,7 +411,7 @@ class RobotWorker(QObject):
             budget = SPLINE_PART_S - (time.monotonic() - started)
             try:
                 if self.client.prepare_spline(points, cancelled=self._move_cancelled.is_set,
-                                              budget_s=budget) is None:
+                                              budget_s=budget, in_turn=True) is None:
                     break  # Part done; the rest after the waiting requests.
             except (ValueError, MotionRejected) as exc:
                 self._drop_curves()
@@ -406,11 +425,11 @@ class RobotWorker(QObject):
                 self._drop_curves()
                 self.fail("Defining a free curve failed", exc)
                 return
-            try:
+            with self._curves_lock:
+                if not self._curves or self._curves[0] is not points:
+                    return  # Dropped by a Stop meanwhile (already counted).
                 self._curves.popleft()
-            except IndexError:
-                return
-            self.curves_handled += 1
+                self.curves_handled += 1
         if self._curves:
             QTimer.singleShot(0, self._define_part)
 

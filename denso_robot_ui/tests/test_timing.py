@@ -7,7 +7,8 @@ import numpy as np
 
 from denso_robot_ui.plotter import timing
 from denso_robot_ui.plotter.timing import _profile, path_acceleration, plot_timeline
-from denso_robot_ui.plotter.track import TrackSolution, build_track, robot_moves
+from denso_robot_ui.plotter.track import build_track, robot_moves
+from denso_robot_ui.plotter.solve import TrackSolution
 
 
 def solved(track):
@@ -140,12 +141,13 @@ class TimelineTests(unittest.TestCase):
         finally:
             timing.SPLINE_POINT_DEFINE_S, timing.SPLINE_SLOTS = original, slots
         self.assertGreaterEqual(timing.SPLINE_SLOTS, 4)
-        # All four curves (253 points) before the first move, nothing later.
-        self.assertAlmostEqual(upfront.total_s - free, 2.53, places=6)
-        self.assertAlmostEqual(upfront.times[1], 2.53, places=6)
+        # All four curves (253 points) before the first move (before the way to the start),
+        # so not in the plot's time but reported apart; nothing later.
+        self.assertAlmostEqual(upfront.define_s, 2.53, places=6)
+        self.assertAlmostEqual(upfront.total_s, free, places=6)
         # With three numbers, curve 4 (1.5 s) is defined only once curve 1 has ended (about
-        # 3.8 s), so the arm, there about 1 s after that, waits for it.
-        self.assertGreater(three - free - 0.53, 0.2)
+        # 3.8 s), so the arm, there soon after, waits for it.
+        self.assertGreater(three - free, 0.2)
 
 if __name__ == "__main__":
     unittest.main()

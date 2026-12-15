@@ -529,7 +529,6 @@ class StyleEditor(QWidget):
 class ViewPanel(QFrame):
     """Collapsible groups of view items over the view; drag the header to move, it snaps to corners."""
     style_changed = Signal(str)  # Item key.
-    panel_changed = Signal()     # Corner or collapsing changed.
 
     def __init__(self, parent, top_right_offset=0):
         super().__init__(parent)
@@ -636,7 +635,6 @@ class ViewPanel(QFrame):
     def set_collapsed(self, collapsed):
         self.state["collapsed"] = bool(collapsed)
         self._show_state()
-        self.panel_changed.emit()
 
     def set_group_collapsed(self, group, collapsed):
         groups = [g for g in self.state["collapsed_groups"] if g != group]
@@ -644,7 +642,6 @@ class ViewPanel(QFrame):
             groups.append(group)
         self.state["collapsed_groups"] = groups
         self._show_state()
-        self.panel_changed.emit()
 
     def opacity_field(self, key):
         return "opacity_2d" if ITEMS[key].kind == "robot" and self.mode == "2d" else "opacity"
@@ -708,7 +705,6 @@ class ViewPanel(QFrame):
         else:
             for key in self.state["group_restore"].pop(group, None) or GROUP_ITEMS[group]:
                 self.show(key, True)
-        self.panel_changed.emit()
 
     def _refresh_eye(self, group):
         eye = self.group_eyes.get(group)
@@ -769,7 +765,6 @@ class ViewPanel(QFrame):
         top = centre.y() < parent.height() / 2
         self.state["corner"] = ("top" if top else "bottom") + ("_left" if left else "_right")
         self.place()
-        self.panel_changed.emit()
 
     def eventFilter(self, watched, event):
         if watched is self.parentWidget() and event.type() == QEvent.Resize:

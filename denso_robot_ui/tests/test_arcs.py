@@ -9,8 +9,9 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
 
-from denso_robot_ui.plotter.track import (_circle, arc_point, smooth_points, arc_tangents, build_track, fit_segments, robot_moves,
-                                          TrackSolution)
+from denso_robot_ui.plotter.track import (_circle, arc_point, smooth_points, arc_tangents, build_track,
+                                          fit_segments, robot_moves)
+from denso_robot_ui.plotter.solve import TrackSolution
 from denso_robot_ui.robot.denso_client import DensoRobotClient
 from denso_robot_ui.robot.motion import MotionRejected, MotionUncertain
 from denso_robot_ui.robot.robot_worker import RobotWorker
@@ -256,6 +257,30 @@ class ArcClientTests(unittest.TestCase):
                                cancelled=lambda: False)
         self.assertEqual(reads, [self.client.RBS_MOVE_C] * 3)  # Read while the command waited in T0.
         self.assertFalse(self.client._motion_uncertain)
+
+    def test_feedback_poll_while_a_move_waits_in_t0_keeps_the_motion_active(self):
+        # Review 2026-12-14 (Project_status 10.1 #12): a status poll in that wait saw MotionComp 1
+        # for the move before and ended the motion, so Stop no longer skipped the queued move.
+        self.client.move_joints(self.end, 10., path="arc", via=self.via, blend=True)
+        self.comp = 0
+        self.robslave.hold = True
+        polled = []
+
+        def feedback():
+            self.comp = 1  # The move before has ended; RobSlave has not yet taken the next.
+            polled.append(self.client.motion_status().moving)
+            self.assertTrue(self.client._motion_active)
+            self.values["T0"] = [0.0] * 9 + [-1.0]
+            self.values["I0"] = 2
+
+        self.client.between_steps = feedback
+        following = list(self.end); following[0] += 1.0
+        middle = list(self.end); middle[0] += 0.5; middle[1] += 0.2
+        self.client.queue_move(following, self.end, 10., path="arc", via=middle, blend=True,
+                               cancelled=lambda: False)
+        self.assertEqual(polled, [True])
+        self.assertTrue(self.client._motion_active)  # The taken move runs.
+        self.assertFalse(self.client._sending)
 
     def test_robslave_error_is_uncertain(self):
         def refuse(handle, value):

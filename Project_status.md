@@ -3,6 +3,13 @@
 
 ## 1. Questions & ToDo (user only, Claude does not edit)
 
+Mechanical
+- Pen holder for other position (to make rotatin easier)
+- Model screw + handle (flat preferrably)
+
+When current task is done. Prepare clear step by step test plan for next robot/controller session. Target is to close all items in chapter 10.1, 10.2, 11.2, 11.3 and 11.4. Do as much testing by yourself as possible. Since feedback is now quite reliable you can rely into that, but if doubts I can take photos of the drawings (with ruler). 
+
+Speculate also this. I, pen plotter the rotation of pen doesn´t make difference when pen tip is round, but if the pen tip is square or other shape is would be beneficial to change pen rotation to be same relative to line that is beeing drawn. Meaning that pen angle (around it own vertical axis) would constantly change according the line direction. Would this be doable, and same time maintain the constant speed and avoid stops/pauses.
 
 ## 2. Issues (user only, Claude does not edit)
 
@@ -60,13 +67,15 @@ Safety stays as it is today: every path is checked before it is sent, Stop works
 - **How b-CAP moves reach the arm:** the b-CAP server writes the target into `P2` and a command into `T0`. The PAC task **RobSlave** (`ROBSLAVE 1.300`) polls `T0`, runs the motion, clears `T0` and sets its state in `I0` (1 doing, 2 done, 3 value in `T1`, −1 error).
 - **The app writes RobSlave's variables directly** for what the b-CAP server doesn't translate: Move C (1002, via `J2`, end `J3`), Move S (1003, with `ClrSplinePoint` 10007 and `SetSplinePoint` 10008, points through `J4`), Move L (1001) with a speed share per move, High path accuracy 10086 / 10087.
 - **`T0` layout:** X command, Y pose type (0 P, 2 J), Z path (0 `@0`, −1 `@P`, −2 `@E`, n `@n`), Ox via index, Oz end path, Ax end index, Ay completion (0 wait, else NEXT), Az speed (0 keep).
-- **Queue:** RobSlave holds one move waiting behind the running one and replies busy (`0x80010004`) to more. Every free-curve point also needs `T0`, so definitions are slow (about 46 ms per point) while a queued move holds it.
+- **Queue:** RobSlave holds one move waiting behind the running one and replies busy (`0x80010004`) to more, MotionSkip included, until the waiting move starts. So the app queues the next move only shortly before the running one ends (`run_engine`: 0.5 s, 0.15 s while a free curve is defined). Every free-curve point also needs `T0`, so definitions are slow (about 46 ms per point) while a queued move holds it.
+- **MotionComp:** reports complete only after the last queued move (probe, 2026-12-15: no race between queued moves).
 - **Free curves:** the RC7 keeps curves 1–20, at most 200 points each. A plot defines its first 20 curves before the first move (arm still), later ones in the background when a number is free again.
 - **Free variables:** RobSlave's own `P2`–`P5` / `J2`–`J5`. `P100` and up don't exist. The site's own programs also use `I0`–`I4`, `S0`, `F1`.
 - **Controller facts:** `@CURRENT_TOOL` and `@CURRENT_WORK` 0 (poses are flange poses in the base frame); about 40 PAC tasks. Name lists and help aren't available over b-CAP (`0x80004001`).
 - **One b-CAP client at a time:** a second connection, even read-only, times out at Service_Start, and the pendant then shows 601F (level 1). So feedback must stay on the moving connection, and the app must be closed while Claude's scripts run.
 - **Not available:** b-CAP slave mode (error 30718, option not enabled; ask DENSO before trying again); Move C / S through `Robot_Move` (`0x80070057`); a speed option inside a move (`0x80070057`); fractional numeric pass such as `@0.5` (`0x80070057`).
 - **Speed and acceleration:** the app always sends `ExtSpeed [speed, accel, accel]` (one value alone gives speed² / 100 acceleration). Speed: 8 mm/s per % (confirmed). Acceleration about 55 mm/s² per % (fitted, 10.1 #4).
+- **Turning the tool:** a Move L that changes the flange's orientation runs no faster than the controller's rotation speed, and the line waits for it: move time = the longer of the line and the turn. Measured (T25, 2026-12-15, two poses): a 45° turn takes 1.57 s at 10% and 0.91 s at 20% (acceleration 20%), with or without a 30 mm line; fitted as about 3 °/s per % of speed and 18 °/s² per % of acceleration (`plotter/timing.py`).
 - **Feedback:** reads take about 1.4 ms; at the 50 Hz setting the app gets about 32 Hz. Feedback is also read while RobSlave waits, so gaps are now short (longest about 0.16 s). `MotionComp` reports complete about 70 ms before the final pose arrives.
 - **Connecting starts RobSlave;** motors are unchanged. Execute connects, starts RobSlave and turns the motors on; Simulate turns the motors off and stops RobSlave.
 
@@ -78,15 +87,22 @@ Safety stays as it is today: every path is checked before it is sent, Stop works
 - Each smooth stretch becomes moves by type: straight line → Move L; circular arc → Move C; other curves → Move S (free curve) through points placed so the app's stand-in spline stays within 0.05 mm of the drawing (section 8).
 - Moves split at sharp corners (default 40°). With Blend moves on, joins are passed with `@P`.
 - Every waypoint is solved with the app's arm model and checked for reach, joint limits and joint jumps. Generate picks the pen angle (about the pen's axis) with the least wrist travel. *Let the pen angle change* (Advanced) lets the pen turn where no single angle reaches (lines only).
+- *Rotate pen along line* (Advanced, off by default, `PLOTTER_ROTATE_ALONG_LINE`): for a pen tip that is not round. The pen turns about its own axis so it keeps one angle to the line (`solve.along_line_track`, `solve_track(pen_angles=…)`). Lines only (Move L). Each straight piece keeps one angle; where pieces meet at less than Sharp corner (curves drawn as short lines) the pen turns while it moves on; at sharper corners the arm stops, turns the pen on the spot in steps of at most 10° that flow into each other (`@P`, with Blend moves), and stops again. A line drawn either way gives the same angle (180° period, as for a flat nib), and round a closed outline the pen turns either way at 90° corners, whichever stays nearer its first angle (`_balanced_unwrap`). Pen up, the angle changes evenly to the next line's. Generate picks the pen's angle to the line (least wrist travel).
+  - **On the robot (2026-12-15, pen lifted):** T14 corners and the T15 wave ran without error, but slowly: the pen turns at about 29 °/s at 10% (see 7.2), so T14 took 10.6 s and T15 16.4 s (lines alone about 3 s). The estimate and Simulate now include the turn time.
+  - **The holder limits it:** the pen is 70 mm off J6 (Tool X), so a pen turn needs J1–J5 too. Drawings whose lines turn 180° or more along a curve (circles, the logo, TestVectorImage's arcs) are out of reach at any placement; only straight lines and gentle curves work. A holder with the pen along J6's axis would turn with J6 alone, much faster: user's choice (section 1).
+  - ⏳ J6 range (±360° in settings): a long spiral or repeated circles can run out of J6; Generate then reports the waypoints as not reachable. No unwinding in the air yet.
+  - ⏳ The pen's angle to the line is chosen by Generate; a setting for it (for example "nib across the line") if needed.
 - *Skip unreachable lines* (Advanced, off by default): drops lines with unreachable waypoints and solves the rest again; skipped lines show red in the 3D view.
 - The whole toolpath is checked for self-collision at Generate.
-- Pen changes: lift and travel in the air (`@P`); the pen stops 1 mm above the paper and goes straight down. The way to the start rises straight up, crosses at a safe height and comes straight down (`plotter/start_path.py`).
+- Pen changes: lift and travel in the air (`@P`); the pen stops 1 mm above the paper and goes straight down. The arm stops when the pen touches and before it lifts, which leaves a small ink dot (logo, 2026-12-15). *Blend pen down and up* (Advanced, off by default, `PLOTTER_BLEND_PEN_CHANGES`, ⏳ not yet on the robot) lands and lifts with numeric pass `@1` instead. The way to the start rises straight up, crosses at a safe height and comes straight down (`plotter/start_path.py`).
+- **Wrist at the start:** a plot's joints are turned to the configuration nearest the arm: J6 by whole turns, or the wrist flipped (J4 ∓ 180°, J5 → −J5, J6 ∓ 180°, the same flange pose), whichever starts nearest with every pose within the limits (`nearest_wrist` / `shift_wrist`); a flipped plot is checked for self-collision when Plot is pressed, otherwise the planned wrist is kept.
+- **Short lines:** three or more lines in a row under 2 mm each (a DXF curve as tiny lines) are drawn as part of a free curve: each queued move costs about 64 ms, so 0.46 mm lines held the pen to about 8 mm/s at any speed (gear, 2026-12-15; ⏳ the fix not yet on the robot).
 - **Corners:** plain blending (`@P`) cuts a 90° corner by about 1.4 mm at 10%, more at higher speed. Options:
   - *Stop at sharp corners*: turns above Sharp corner stop exactly (sharp, no visible ink dot).
-  - *Corner rounding* (Advanced, needs Blend moves): DENSO numeric pass `@n`; *Corner distance* in mm (0.354 mm per n, `@1`–`@100`, the `@n` shown beside it); *Apply at* Sharp corners or Every join. Confirmed on paper: `@3` ≈ 1.0 mm, `@10` ≈ 3.5 mm from a 90° corner, so `@1`–`@3` are sharper than plain blending without stopping. `@1` (0.35 mm) is the smallest. Works on Robot_Move J poses and RobSlave Move L/C/S.
+  - *Corner rounding* (Advanced, needs Blend moves, off by default): DENSO numeric pass `@n`; *Corner distance* in mm (0.354 mm per n, `@1`–`@100`, the `@n` shown beside it); *Apply at* Sharp corners or Every join. Confirmed on paper: `@3` ≈ 1.0 mm, `@10` ≈ 3.5 mm from a 90° corner. `@1` (0.35 mm) is the smallest. Works on Robot_Move J poses and RobSlave Move L/C/S. On the logo at 10% (2026-12-15, photo and close-up) `@1`–`@3` at every join looked the same as plain blending and took the same time.
   - Settings: `PLOTTER_CORNER_ROUNDING`, `PLOTTER_CORNER_PASS_N` (saved as n), `PLOTTER_CORNER_PASS_ALL`.
-- **Plot time estimate** (`plotter/timing.py`): trapezoidal speed per move, reduced speed through blended joins, and waits for free curves not yet defined. Constants fitted to robot runs (10.1 #4).
-- **Pauses:** with up to 20 free curves a plot has no definition pauses. With more, a pause is still possible where many short curves come in quick succession and a long one follows (not yet seen on the robot; T24, 11.2 #2).
+- **Plot time estimate** (`plotter/timing.py`): trapezoidal speed per move, reduced speed through blended joins, waits for free curves not yet defined, at least 64 ms per move, and moves that turn the tool last at least as long as the turn (7.2). Constants fitted to robot runs (10.1 #4); on 2026-12-15 every plot without pen turning was within 6% of it. Simulate plays the same timeline.
+- **Pauses:** with up to 20 free curves a plot has no definition pauses. With more, a pause is possible where many short curves come in quick succession and a long one follows; not seen on the robot (T24, 2026-12-15: 25 curves, no pause).
 
 **Speed at move joins (what the controller does)**
 
@@ -96,7 +112,7 @@ Safety stays as it is today: every path is checked before it is sent, Stop works
 | L → L (`@P`), turns 5–40° | No slowdown |
 | L → C / C → L, L → S / S → L, tangent | No stop; slows briefly only at radii around 10 mm or less |
 | S → S (queued) | About half speed |
-| L → S at a 15–19° turn (logo) | ⏳ Nearly stops (seen once in feedback; not explained) |
+| L ↔ S at 15–22° turns (logo, TestVectorImage) | Slows to 0.3–0.5 of cruise, twice nearly to a stop (feedback, 2026-12-15); under 12° no slowdown |
 | Full stop (sharp corner, pen down / up) | Stop, then the next move |
 
 **Practical:** avoid CPU-heavy jobs on the PC while plotting.
@@ -122,10 +138,10 @@ Safety stays as it is today: every path is checked before it is sent, Stop works
 - **The app's feedback is not the real pen track.** Use it for timing, stops and rough speed only. Judge accuracy from ink on paper (photo from straight above with a ruler) or the probe's `record` (a read every ~2 ms).
 - `app.log` has every move sent, with times.
 - **Scripts** (app closed; dry run unless `--go`; each needs the user's yes):
-  - `python -X utf8 -m denso_robot_ui.tools.robot_plot_check [--drawing FILE] [--scale %] [--runs 10/10,30/50] [--lift MM] [--lines-only] [--corner-rounding N] [--go]`: plots through the app's window code with the pen lifted; reports estimate vs measured, pauses, joins, way to the start and return vs Simulate. Results in `logs/plots/plot_check_*.json`.
+  - `python -X utf8 -m denso_robot_ui.tools.robot_plot_check [--drawing FILE] [--scale %] [--runs 10/10,30/50] [--lift MM] [--lines-only] [--no-arcs] [--rotate-along] [--corner-rounding N] [--blend-pen-changes] [--shift DX,DY] [--stop-after S] [--mock] [--go]`: plots through the app's window code with the pen lifted; reports estimate vs measured, pauses, joins, way to the start and return vs Simulate. Results in `logs/plots/plot_check_*.json`.
   - `python -m denso_robot_ui.tools.robot_probe` `info`, `chain`, `rbs`, `record`: speed limited to 25%, moves to 60 mm; Ctrl+C sends MotionSkip.
   - `python -X utf8 -m denso_robot_ui.tools.robot_tool_check [--tool N] [--static | --go] [--offline J1,…,J6]`: T16, the pen as the controller's tool.
-  - `robot_feedback_check`: second-connection test; answered (❌, 7.2).
+  - `python -X utf8 -m denso_robot_ui.tools.robot_pen_turn_check [--speed 1–20] [--direction x,y,z] [--go] [--offline J1,…,J6]`: T25, the pen's turn rate (three Move L from the arm's pose; the pen at least 30 mm above the paper).
 - **Tools:** a tool is a folder under `tools/` with `tool.json` (TCP, mounting, parts, tool box, parameters, formulas; format in `robot/tool.py`) and optional 3D files in mm (STL, OBJ, PLY). The Tool tab loads one and saves every edit to its `tool.json`. Each part with *Collision* on is a convex envelope for the self-collision guard and the way to the start; a tool without parts is its tool box. Formulas are plain arithmetic, never run as Python (`robot/tool.py` `evaluate`).
   - `tools/PenPlotter`: QuickAdapter, PenHolder and Pen (Fusion 360 STL). The Pen part follows `pen_length` and `pen_diameter` by formulas (resting in the holder's 90° V-slot), the TCP is on the Pen.stl tip, and Calibrate moves the Pen part along the flange X. Current values: `tool.json`.
   - `tools/TestTool`: no 3D files; a 40 × 40 × 100 mm tool box, TCP (0, 0, 100) mm.
@@ -134,7 +150,7 @@ Safety stays as it is today: every path is checked before it is sent, Stop works
 
 - **The app does inverse kinematics on the PC** (`ArmKinematics` in `ui/robot_model.py`). Every waypoint, jog step, pose target and Self-motion step is solved to joint angles there; the app needs them for reach, limits, joint jumps, self-collision and the 3D view.
 - **The app sends joint poses** (`J(...)`) for every move. The controller solves only between the points: for Move L and C it keeps the flange (tool 0) on the line or arc. How it interpolates a free curve is unknown (section 8.2).
-- **Tool on the controller (not used):** would make Move L and C keep the pen tip on the line. Today the tip leaves the line only while the pen angle changes during a Move L. Test ready: 11.2 #4 (T16).
+- **Tool on the controller (not used):** would make Move L and C keep the pen tip on the line. Today the tip leaves the line only while the pen angle changes during a Move L. Its robot test (T16, `robot_tool_check`) is left out of the test plan (user, 2026-12-15).
 
 ## 8. Curves
 
@@ -169,7 +185,7 @@ A drawing curve can only be approximated with Move S, not converted exactly.
 
 - Only drawing curves become Move S; straight lines stay Move L and circular arcs Move C. A circle is drawn with arcs; an ellipse is a free curve.
 - Points go on the drawing curve, at least every 40 mm and 45° of turn, plus more wherever the stand-in and the drawing differ by more than 0.05 mm (`SPLINE_TOLERANCE_MM`). Neighbouring gaps differ at most 3×. Curves over 200 points are split.
-- The gap between the stand-in and the real controller curve can't be computed; T2 measures it (11.3 #1).
+- The gap between the stand-in and the real controller curve can't be computed. On paper (T2, 2026-12-15, ruler) the controller's curves match the drawing: S-curve and ellipse as drawn, no kinks at the points.
 
 ## 9. UI terms
 
@@ -219,7 +235,9 @@ Terms follow industrial-robot (DENSO) and CNC / plotter usage. **Rule:** use the
 | Tolerance | How far a simplified toolpath may deviate from the drawing. |
 | Sharp corner | The turn angle where moves split; *Stop at sharp corners* decides whether the arm stops there. |
 | Corner rounding | DENSO numeric pass `@n`: the arm blends near the corner without stopping. *Corner distance* sets it in mm (0.354 mm per n). |
+| Blend pen down and up | The pen lands and lifts while the arm moves (numeric pass `@1`), instead of stopping on the paper. |
 | Pen angle | The pen's turn about its own axis. *Let the pen angle change*: the pen may turn where it must. |
+| Rotate pen along line | The pen turns with the line's direction, keeping one angle to the line (CNC: tangential tool control, as a tangential knife). For a flat or square pen tip. |
 | Skip unreachable lines | Plot only the reachable lines; the rest are *Skipped lines* (red in the 3D view). |
 | Command list | Every request a plot sends to the controller, in order, with its values. |
 | Self-motion | Joint motion that keeps the tool point in place (null-space motion). |
@@ -250,26 +268,16 @@ Marked so far: Motion, Connection and status, Angles & target, View settings and
 
 | # | Item | Status |
 |---|---|---|
-| 1 | **MotionComp race (unverified):** MotionComp might briefly report complete between a move that ended and a queued one that hasn't started. Comment in `motion_status`. | ⏳ Robot (11.2 #5) |
-| 2 | **`plot_report` maximum speed:** absurd values when two samples have almost the same time stamp. Skip pairs closer than a few ms. | ⏳ Offline fix |
-| 3 | **Wrist flip on the way to the start:** a joint move to the start pose can flip the wrist and swing the tool low. The way to the start now checks the tool model's lowest point and raises the crossing (up to 250 mm). Still open: prefer a start pose with the current wrist configuration, and confirm the tool model against the real holder (11.2 #6). | ⏳ Robot check |
-| 4 | **Timing model fit (2026-12-14 runs), applied:** `ACCEL_MM_S2_PER_PERCENT` 55, `STOP_PAUSE_S` 0.0, `BLEND_SPEED_FACTOR` 0.7, `SPEED_MM_S_PER_PERCENT` 8.0 (estimate error on the fit runs: mean +1%, RMS 5.3%; worst T23 at 30%/50%, −14%). Simulate joint speeds `PREVIEW_JOINT_SPEED_DEG_S` J1–J5 180, J6 300 °/s at 100% (per joint in `motion_preview.plan`). Still open: one blend factor for every join kind (L → S may need less, 11.2 #3); check on drawings outside the fit (11.2 #1). | ⏳ Robot check |
+| 4 | **Timing model.** Fitted 2026-12-14: `ACCEL_MM_S2_PER_PERCENT` 55, `STOP_PAUSE_S` 0, `BLEND_SPEED_FACTOR` 0.7, `SPEED_MM_S_PER_PERCENT` 8; Simulate joint speeds `PREVIEW_JOINT_SPEED_DEG_S` J1–J5 180, J6 300 °/s at 100%. **Robot 2026-12-15:** plots within 6% of the estimate (TestVectorImage +3.9%, T24 −2.5%, logo ±1.5%, T1 −6% / +2.5%, T7 +3.3%, T2 −5%, T8 −8%). **Added 2026-12-15:** the tool's turn (7.2: `TURN_DEG_S_PER_PERCENT` 3.03, `TURN_DEG_S2_PER_PERCENT` 18, from T25), at least `MIN_MOVE_S` 0.064 s per move (gear), free-curve definition 15 ms per point (was 10.5; measured 17.6 and 13.1). Offline against the robot runs (mock, final code): T14 with stopping steps 10.2 s (measured 10.6, estimate was 2.7), T15 14.6 s (16.4, was 4.5), gear as 412 Move L 29.8 s (28.0, was 5.5); unchanged plots still match: logo 12.2 s (12.07), TestVectorImage 10.9 s (10.91), T24 22.7 s (22.11), T1 4.2 / 2.2 s (3.90 / 2.27). Predictions for the next session: T14 with blended steps 8.0 s, gear with short lines as free curves 8.9 s (+2.7 s defining), logo with Blend pen down and up 11.0 s. **Still open:** (a) blended joins slow with the turn (7.3 table), but the model has one factor 0.7; totals are unaffected, so left as is. (b) Simulate's joint moves: too slow where the wrist turns a lot (T14 / T15 way to the start and return 35–40% faster on the robot, TestVectorImage −16%), too fast on T24's lift and return (+24%); refit the joint speeds per joint from these runs. | ⏳ (b) |
 | 5 | `test_points` `connect_with_motors` timed out twice in full runs (two different tests; both passed on rerun). Its wait is now 30 s. | Watch |
-| 6 | App exit: a rare freeze on close was fixed (2026-12-10); not proven with a native stack. | Watch |
-| 7 | **Safety: Execute can send a running plot simulation's pose** (review 2026-12-14, reproduced with the mock). Simulate / Execute stay enabled during a plot simulation or a Simulate preview, and the simulation keeps writing its pose into the targets. Simulate on the Plotter, switch to Execute, press the move button: the arm goes (PTP) to the simulation's pose, possibly pen-on-paper. Same cause in Simulate: a pose button pressed during a plot simulation loses its target when it ends. Fix: stop `plotter.sim` and `_preview_move` on a mode change, and lock the mode buttons and `_robot_can_take` while either runs (`ultra_window.py` ~621, 1016, 1148). | ⏳ Fix first |
-| 8 | **Stop leaves `_stop_requested` set, so the next plot's curves aren't predefined** (review, reproduced on the RobSlave fake). Only a move, `test_prepare` or a disconnect clears it, but a plot defines its first 20 curves before its first move: all are refused, and each Move S then defines its curve when sent (arm still up to seconds: ink dots). The mock ignores the flag, so tests miss it. Fix: a queued worker slot `begin_run` that clears the flag and `_move_cancelled` before `_prepare_splines`; drop the reset in `move_joints` (it can also overwrite a Stop pressed during a send, `denso_client.py:865`). | ⏳ Fix |
-| 9 | **Safety: identical free curves share a curve number** (review, mechanism shown on the fake). A curve already defined returns its old number without advancing the rotation; with more than 20 curves, curve k + 20 can then rewrite a number whose Move S is still queued or running, so the arm follows the wrong points. Needs a duplicate path within 20 curves (no de-duplication in the plotter). Fix: the client refuses to clear a number that belongs to a sent, unfinished Move S (or no cache hits within a run). | ⏳ Fix |
-| 10 | **`curves_handled` changed from two threads** (`robot_worker.py:370` GUI, `:413` worker): a lost update keeps `_definitions_pending()` true, so every later run waits forever at "defining free curves". Fix: only the worker changes it. | ⏳ Fix |
-| 11 | **X / Y / Z jog in Execute sends an IK solution that didn't converge** (traced, not run): near the edge of reach the arm moves at once to the closest pose found, possibly mm off or tilted. Fix: `jog_step` refuses in Execute when the IK didn't converge (`ultra_window.py` ~886, 960). | ⏳ Fix |
-| 12 | **Feedback polls inside `_send_arc` can clear `_motion_active`** while a command is still in T0: after Stop, a queued move is then not skipped again (adds to #1). Fix: don't clear it in `motion_status` during a send. | ⏳ Fix |
-| 13 | **Estimate and Simulate include the first 20 curve definitions** (about 5 s on the logo), which the robot does before the way to the start; Simulate shows a pause above line 1 that doesn't happen. Fix: leave it out of `total_s` and the simulation; show it apart ("+5 s defining curves"). | ⏳ Fix |
-| 14 | **Simulate plays the joint legs of the way to the start at Travel speed**; the robot runs them at max(Draw, Travel). Differs when Draw > Travel. Fix: max(draw, travel) for joint legs in the preview (`plotter_tab.py` ~1489). | ⏳ Fix |
-| 15 | **Last robot pose lost after Disconnect:** `clear_state` drops the snapshot, so the next start shows the pose from the shutdown before. Fix: keep the last joints. | ⏳ Fix |
-| 16 | **Performance:** Generate builds the track on the UI thread; most of it is `directed_hausdorff` in `_gap_errors` (frog 3.8 s freeze, logo 0.7 s): vectorise or `cKDTree`, and move `tracks()` into `TrackWorker`. Startup: about 1 s parsing the full robot meshes; cache them in the `.npz` like the simplified ones. One read less per curve point in `prepare_spline` (about 15%). | ⏳ |
-| 17 | **Dead code:** `PlotterTab._lowest_speed`, `SelfCollisionChecker.pairs`, `denso_client._rbs_variable`, `timing.run_acceleration_mm_s2`, `ViewPanel.panel_changed` and `RobotView.view_mode_changed` (never connected), `setDepthValue` stubs, the `ultra_window.py` alias attributes (`points_view_timer`, `add_point`, …, `poses_page`); wrappers used only by tests (`robot_view.py` "Older calls", `ultra_window.py` Points wrappers, `tool_box_mm`, `drawing.load_drawing`). One-off scripts `robot_feedback_check.py`, `robot_curve_check.py`: keep or delete (user). | ⏳ Cleanup |
-| 18 | **Refactor:** split `track.py` (solver into `plotter/solve.py`: then an edit to `robot_moves` no longer re-solves every saved toolpath, `SOLVER_SOURCES` hashes the whole file); split `plotter_tab.py` (toolpath persistence; run and recording); `ultra_window.py` Poses box into its own widget; `robot_view.py` layer classes into a module; one helper for the four "wait while busy" loops in `denso_client.py`. | Later |
+| 6 | App exit: a rare freeze on close was fixed (2026-12-10); not proven with a native stack. Step D1 (connect, disconnect, close twice) was not run on 2026-12-15. | ⏳ D1 |
+| 16 | **Performance:** Startup: about 1 s parsing the full robot meshes; cache them in the `.npz` like the simplified ones. One read less per curve point in `prepare_spline` (about 15%; check on the robot). | ⏳ |
+| 19 | **Short moves are send-limited** (gear DXF at 70%, 412 Move L of 0.46 mm: one move every 64 ms, so 28.0 s at 10% and 28.2 s at 5%). **Fixed 2026-12-15:** three or more lines in a row under 2 mm (inside one stretch) are part of a free curve (`track.runs`, `SHORT_LINE_MM`, `SHORT_LINE_RUN`; test_exact_paths), and the estimate has a least time per move. | ⏳ Robot (11.4 B2) |
+| 20 | **Stop latency.** The disconnect on Stop during a free curve is fixed (2026-12-15, robot re-run passed). But RobSlave refuses MotionSkip while a move waits behind the running one, so Stop took effect only when the running move ended (2.0 s into a free curve). **Fixed 2026-12-15:** the next move is queued only `STOP_QUEUE_AHEAD_S` 0.5 s before the running move's planned end (`run_engine._hold_queue`; test_run_engine); shorter moves still queue at once. Risk: a move that runs over 0.5 s longer than planned stops at its end before the next. `robot_plot_check --stop-after` now counts the arm still only over fresh feedback samples. | ⏳ Robot (11.4 B1) |
+| 21 | **Ink dots at pen down and pen up** (logo close-up, 2026-12-15; the T8 circles showed a small tick there too): the pen rests on the paper while the arm stops. **Built:** *Blend pen down and up* (off by default; `PEN_CHANGE_PASS_N` 1): the pen-down move and the last move before the lift are sent with `@1`; `robot_plot_check --blend-pen-changes`. Test in test_plotter. | ⏳ Robot + photo (11.4 C2) |
+| 22 | **Rotate pen along line, corners** (T14, 2026-12-15): every 10° step of a turn on the spot stopped (19 standstills, the user saw the wrist stop). **Fixed:** the steps flow into each other (`_turns_on_the_spot` in `_mark_blends`, with Blend moves); the arm still stops before and after the turn. The T15 wave's speed swings with the turn rate (9–21 mm/s at 10%) stay: that is the holder (7.3). | ⏳ Robot (11.4 B3) |
 
-**Fit data (motion time in s, measured; plan start to plan end, pen lifted, travel at draw speed; recordings `logs/plots/plot_check_20261214-1130*`–`1132*`, `-1157*`).** Scratch script: `fit_timing.py` rebuilds each run offscreen (mock client) and re-times it.
+**Fit data (2026-12-14, motion time in s, measured; pen lifted, travel at draw speed; recordings `logs/plots/plot_check_20261214-1130*`–`1132*`, `-1157*`).**
 
 | Drawing | Settings | 10%/10% | 30%/20% | 30%/50% |
 |---|---|---|---|---|
@@ -279,11 +287,11 @@ Marked so far: Motion, Connection and status, Angles & target, View settings and
 | T23 100% | defaults | 15.02 | 10.74 | 7.51 |
 | T15 line 100% | defaults | 3.13 | 1.41 | 1.19 |
 
-Way to the start (joint move, J6 about 360°): 12.9 s measured at 10%, Simulate 20.4 s. Cruise on the 200 mm line: 80.4 mm/s at 10%, 237 mm/s at 30%.
+2026-12-15 runs: `logs/plots/plot_check_20261215-*.json`; pen-turn runs `logs/probes/20261215-1310*`, `-1412*`, `-1413*` (`_T25_summary.json`).
 
 ### 10.2 Fixed, not yet committed
 
-- Code review 2026-12-14, trivial fixes: Command list and docstrings say curve numbers 1–20 (were 1–3); `SPLINE_SLOTS` defined once (`plotter/timing.py`); `timing.py` docstring updated to the 2026-12-14 fit.
+None.
 
 ## 11. Robot tests
 
@@ -315,31 +323,41 @@ Prepared in advance so a session with the controller can start straight away. Dr
 | `T23_dashes.svg` | 20 dashes of 5 mm | 20 short Move L with lifts |
 | `T24_many_curves.svg` | 24 short S-curves, then a 100 mm wave | 25 Move S (more than the 20 the RC7 keeps) |
 
-### 11.2 Open, on the robot, no photo
+### 11.2 Session 2026-12-15: results
 
-Each runs from Claude's scripts with the user's yes. Plotting speeds of 2–10% are what matters (section 2), so tests stay at 10%, with 30% only where a speed effect needs a second point.
+All steps of the plan ran (B1–B9, C2–C4); C5 (flat nib) and D1 were not run. Findings are in sections 7, 10, 13, 14 and 16; in short:
 
-1. ⏳ **Timing model check on drawings outside the fit (10.1 #4):** after the new constants, `robot_plot_check --drawing <gear or TestVectorImage> --runs 10/10` (dry run, then `--go`): estimate and Simulate's way to the start against measured. Expect within about 5%.
-2. ⏳ **More than 20 free curves (T24):** `robot_plot_check --drawing testdata/robot_tests/T24_many_curves.svg --scale 100 --runs 10/10` (dry run, then `--go`). 25 free curves; the long wave (curve 25) follows many short ones. Expect no pause over 0.15 s before it; otherwise define curves earlier.
-3. ⏳ **L → S joins nearly stop** (logo, 15–19° turns, seen in feedback 2026-12-14; T22 showed none for L → L): `robot_plot_check --drawing testdata/robot_tests/T1_joins.svg --scale 100 --runs 10/10,30/20` and the logo; per join the lowest speed against cruise. Decides whether the timing model needs a blend factor per join kind. Feedback only, so also by eye.
-4. ⏳ **T16 the pen as the controller's tool (7.7):** `robot_tool_check` (dry run), `--static` (define tool 9, compare poses, no motion), `--go` (Move L 30 mm with a 30° tilt, tool 0 then 9). Check on the pendant that tool 9 is free first.
-5. ⏳ **T6 queued `@0` Move L stops exactly**, and MotionComp around the stop (10.1 #1, probe `record`).
-6. ⏳ **Tool model against the real holder:** `robot_plot_check --lift 100` (dry run) reports the lowest tool point; measure the holder's lowest point at the start pose with a ruler. Decides whether the safety rule in section 13 can go.
+- ✅ Tool model matches the real holder (13). ✅ No MotionComp race; `@0` stops exact (0.02 mm). ✅ More than 20 free curves: no pauses, a re-plot reuses the curves still defined. ✅ Free curves and circles match the drawing on paper; Arcs stay on; Corner rounding stays off (16).
+- Fixed during the session and passed on the robot: Stop no longer disconnects; J6 and wrist configuration nearest the arm at the start (no more full pen turns or wrist flips on the way to the start).
+- Fixed after the session, ⏳ on the robot: 10.1 #19–#22.
+- Timing within 6% except where the tool turns (now in the model) and short moves (now in the model).
 
-### 11.3 Open, on the robot, with a photo of the drawing
+### 11.3 Open, no controller
 
-Pen on paper, 10%; photo from straight above with a ruler.
+- Before the next session, Claude checks every step of 11.4 offline (`--mock`) at the placement it will use. The scripts use the saved placement; the 2026-12-15 runs used x 173.3, y 42.3, rz 90° (now saved: x 284, y 58.9, scale 20%). **You:** say which placement to test at.
 
-1. ⏳ **T2 free curve against the drawing:** does the stand-in spline (section 8) match the controller's curve?
-2. ⏳ **T8 circle, Move C vs one Move S (Arcs off):** decides the Arcs (C) default.
-3. ⏳ **Corner rounding on a real drawing:** the logo with Corner rounding `@1`–`@3` at every join against plain blending. Decides the Corner rounding default.
+Dropped: T16 the pen as the controller's tool (2026-12-15; the script `robot_tool_check` stays); tests at 50–100% speed, T3, T5, T7 L → L dips, T13 (2026-12-14).
 
-### 11.4 Open, no controller
+### 11.4 Next session, step by step
 
-- ⏳ Fix the `plot_report` maximum speed (10.1 #2).
-- ⏳ Re-check the test drawings generate after any placement change.
+Target: close 10.1 #6, #19–#22, and check the timing model (#4) on the robot. About 1 hour. Claude runs every step from a script and shows the exact command first; nothing starts without your yes. `PC` = `py -3 -X utf8 -m denso_robot_ui.tools.robot_plot_check`.
 
-Dropped on 2026-12-14 as no longer useful: tests at 50–100% speed (T9 arc accuracy per speed, T14 at 50%, T15 at 100%, T7 at 100% acceleration; plotting runs at 2–10%), T3 Command list vs `app.log` (the Command list is the code's own record), T5 speed share per move (travel speed equals draw speed in plots), T7 L → L dips (T22: none), T13 High path accuracy on curves (small effect, 5.79 → 5.31 mm on a corner).
+**A. Setup (You):** controller on, no error, pendant in hand; paper fixed, pen in the holder; app closed.
+
+**B. Pen lifted 5 mm, feedback only**
+1. **Stop latency (#20).** `PC --drawing testdata/robot_tests/T7_long_curve_and_chain.svg --scale 100 --runs 10/10,10/10 --stop-after 9 --go`. Pass: arm still under 1 s after Stop, 0 moves sent after Stop; run 2 within 5% of its estimate with no pause over 0.15 s (the held queue must not cost blends).
+2. **Short lines (#19, #4).** `PC --drawing testdata/involute-gear-20-teeth.dxf --scale 70 --runs 10/10,5/10 --go`. Pass: within 10% of the estimate, and much faster than 28 s at 10%.
+3. **Rotate along corners (#22, #4).** `PC --drawing testdata/robot_tests/T14_corners.svg --scale 100 --runs 10/10 --rotate-along --go`, then `T15_wave_200mm.svg` the same. **You:** watch the wrist: one stop before and after each corner turn, no stops in between. Pass: within 10% of the estimate.
+4. **Timing regression (#4).** `PC --runs 10/10 --scale 70 --go` (logo) and `PC --drawing testdata/TestVectorImage_v1.dxf --scale 70 --runs 10/10 --go`. Pass: within 5%; way to the start and return against Simulate recorded for the joint-speed refit (#4 b).
+
+**C. Pen on paper, 10%, photo with the ruler**
+1. **You:** set the pen down to touch the paper (Plotter tab, Calibrate), then close the app.
+2. **Ink dots (#21).** The logo twice side by side: `PC --runs 10/10 --scale 70 --lift 0 --go --shift 0,0`, then `--blend-pen-changes --shift 35,0`. **You:** close-up photo of the pen-down and pen-up points (S tail, N tops, O top). Pass: no dot and no gap on the second copy; decides the default.
+3. Optional, only with a flat or square pen tip: `PC --drawing testdata/robot_tests/T14_corners.svg --scale 100 --runs 10/10 --rotate-along --lift 0 --shift 0,-60 --go`. **You:** photo: the line width should be the same on every line.
+
+**D. End**
+1. The last script turns the motors off, stops RobSlave and disconnects. **You:** open the app, connect, disconnect, close it; twice. Pass: no freeze on close (#6).
+2. Claude records the results and closes the items that passed.
 
 ## 12. Agents
 
@@ -370,7 +388,7 @@ Working rules for Claude (and other coding agents). AGENTS.md points here.
 - Don't open a second b-CAP connection (refused; pendant error 601F).
 - Avoid heavy jobs on the PC while plotting.
 - End of session: motors off, RobSlave stopped, disconnect.
-- The PenPlotter tool model's placement isn't yet confirmed against the real holder (11.2 #6). Until it is, the collision check is only as good as the model; read the dry run's lowest pen tip, flange and tool heights before `--go`.
+- The PenPlotter tool model was checked with a ruler (2026-12-15): the pen tip matches; the holder reaches about 5 mm further down than its model, still about 30 mm above the pen tip. Read the dry run's lowest heights before `--go` when the tool or the pose changes a lot (tilted pen).
 
 ## 14. Controller errors seen
 
@@ -390,11 +408,11 @@ The app shows a status read refused with an error code as "controller error (HRE
 
 | Question | How to settle it |
 |---|---|
+| Pen holder with the pen along J6's axis, for Rotate pen along line? | User's choice (7.3) |
 | What do 600C, 601F, 607D and 0x685B mean? | RC7M error list in the controller manual |
-| Does MotionComp briefly report complete between a move and a queued one? | 11.2 #5 |
-| How does the controller's free curve bend between points? | 11.3 #1 |
 | What does enabling b-CAP slave mode take (option, licence, cost)? | Ask DENSO |
 | Change J5 of the saved Logo pose (J5 = 0°, so Self-motion refuses from it)? | User's choice |
+| Move PenHolder.stl about 5 mm towards the pen in `tool.json` (the real holder reaches about 5 mm lower than its model, 13)? | User's choice |
 
 ## 16. Decisions
 
@@ -412,3 +430,7 @@ The app shows a status read refused with an error code as "controller error (HRE
 | 2026-12-11 | One project document (this file); AGENTS.md points here. |
 | 2026-12-14 | Corner rounding set in mm; `@1` (0.35 mm) is the smallest (fractions refused). |
 | 2026-12-14 | Live feedback stays on the single b-CAP connection (a second one is refused). |
+| 2026-12-15 | Arcs (C) stay on by default (the circle as Move C is slightly rounder than as one free curve; same time). |
+| 2026-12-15 | Corner rounding stays off by default (no visible or time difference on the logo at 10%). |
+| 2026-12-15 | T16 (the pen as the controller's tool) dropped from the test plan. |
+| 2026-12-15 | A plot starts in the wrist configuration nearest the arm (J6 by whole turns or the wrist flipped). |

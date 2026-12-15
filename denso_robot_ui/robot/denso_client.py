@@ -55,6 +55,9 @@ class DensoRobotClient:
         # should stop.
         self.between_steps = None
         self._motion_active = False
+        # A move written to T0 and not yet taken by RobSlave (_send_arc): feedback polls in that
+        # wait must not end the motion on a MotionComp of the move before it (review 2026-12-14).
+        self._sending = False
         self._motion_uncertain = False
         self._stop_requested = False
         self._continuous = False  # A move was sent while another was running.
@@ -379,6 +382,9 @@ class DensoRobotClient:
             complete = self._client.robot_execute(self._robot, "MotionComp")
             if complete not in (0, 1):
                 raise MotionUncertain(f"Unexpected MotionComp response: {complete!r}")
+            if complete == 1 and self._sending:
+                # The move before ended; the one in T0 is about to start. Still moving.
+                return status(False, "Stopping…" if self._stop_requested else "Moving…", True)
             if complete == 1:
                 self._motion_active = self._continuous = False
                 LOG.info("Controller reports motion complete%s", " after MotionSkip" if self._stop_requested else "")
@@ -458,9 +464,22 @@ class DensoRobotClient:
         if self._skips >= self.MAX_SKIPS:
             raise MotionUncertain("Robot still moving after repeated MotionSkip; use physical stop")
         LOG.warning("Robot still moving after MotionSkip; repeating MotionSkip (queued continuous move)")
-        self._motion_skip(self.SKIP_WAIT_S)
-        self._skips += 1
+        # A command waiting in T0 makes RobSlave refuse MotionSkip (busy) until it takes it.
+        # Withdraw it first. Robot, 2026-12-15 (10.1 #20): a Stop during a free curve, read
+        # from inside a send loop, was refused busy for SKIP_WAIT_S, the read failed and
+        # the app disconnected with the motors on.
+        try:
+            self._withdraw_arc()
+        except Exception:
+            LOG.exception("Could not check for a command waiting in RobSlave")
+        self._skips += 1  # Busy attempts count too: MAX_SKIPS still bounds the stop.
         self._last_skip = time.monotonic()
+        try:
+            self._motion_skip(self.SKIP_REPEAT_S)
+        except Exception as exc:
+            if not self._is_busy(exc):
+                raise
+            LOG.info("MotionSkip refused busy; the next read tries again")
 
     @staticmethod
     def _pose_text(targets, blend):
@@ -563,21 +582,31 @@ class DensoRobotClient:
     def _spline_key(points):
         return tuple(round(float(v), 4) for point in points for v in point[:6])
 
+    def _wait_rbs_free(self, check, timed_out):
+        """Wait while RobSlave's T0 still holds a command. `check()` runs on every round and
+        raises to end the wait (Stop, cancel). The QUEUE_WAIT_S limit counts only once the
+        arm has stopped: a long running move is busy, not stuck. Then `timed_out()` gives
+        the exception raised."""
+        deadline = time.monotonic() + self.QUEUE_WAIT_S
+        moving = {}
+        while self._rbs_command_pending():
+            check()
+            if self._still_moving(moving):
+                deadline = time.monotonic() + self.QUEUE_WAIT_S
+            elif time.monotonic() >= deadline:
+                raise timed_out()
+            self._yield_to_feedback()  # Reads only (2026-12-14, 10.1 #2): the wait can last a whole move.
+            time.sleep(self.BUSY_RETRY_S)
+
     def _rbs_run(self, command, cancelled):
         """One RobSlave command that does not move the arm: wait while RobSlave is busy,
         write it, wait until it is taken and done. A command not taken in QUEUE_WAIT_S
         means RobSlave stopped (for example on a controller error)."""
-        deadline = time.monotonic() + self.QUEUE_WAIT_S
-        moving = {}
-        while self._rbs_command_pending():
+        def check():
             if cancelled() or self._stop_requested:
                 raise MotionRejected("Stopped while defining a free curve")
-            if self._still_moving(moving):
-                deadline = time.monotonic() + self.QUEUE_WAIT_S  # Busy with a long move, not stuck.
-            elif time.monotonic() >= deadline:
-                raise MotionUncertain("RobSlave stayed busy; free curve not defined. Check the controller")
-            self._yield_to_feedback()  # Reads only (2026-12-14, 10.1 #2): the wait can last a whole move.
-            time.sleep(self.BUSY_RETRY_S)
+        self._wait_rbs_free(check, lambda: MotionUncertain(
+            "RobSlave stayed busy; free curve not defined. Check the controller"))
         self._rbs_put("T0", command)
         deadline = time.monotonic() + self.QUEUE_WAIT_S
         while self._rbs_command_pending():
@@ -588,7 +617,21 @@ class DensoRobotClient:
         if self._rbs_result() == -1:
             raise MotionRejected(f"RobSlave refused free curve command {int(command[0])}")
 
-    def prepare_spline(self, points, cancelled=lambda: False, budget_s=None):
+    def clear_stop(self):
+        """A new request from the user (a move, a plot): a Stop pressed before it no longer
+        applies. Called on the GUI thread when the request is made, never later on the worker
+        thread, so a Stop pressed while the request is on its way is kept (review 2026-12-14)."""
+        self._stop_requested = False
+
+    def begin_run(self):
+        """A plot starts (worker thread, before its free curves): curve numbers rotate from 1
+        again, so curve k of the run gets number k (mod 20) and curve k + 20 reuses curve k's.
+        The run engine relies on that to know when a number is free; a curve left half
+        defined by an earlier run is dropped."""
+        self._spline_turn = 0
+        self._partial.clear()
+
+    def prepare_spline(self, points, cancelled=lambda: False, budget_s=None, in_turn=False):
         """Define a free curve through joint `points` (the first is where it starts) and
         return its curve number. Already defined: returned at once. Safe while another
         curve runs (the Plotter defines the next curves during the current one).
@@ -596,11 +639,22 @@ class DensoRobotClient:
         With `budget_s`, stop after about that long and return None if points are left;
         the next call with the same points carries on (the worker sends queued moves in
         between, so a long definition no longer holds them up). A call without a budget
-        finishes it."""
+        finishes it.
+
+        `in_turn` (curves defined ahead by the Plotter, in order): the curve gets the next
+        number in the rotation even when the same points are already defined under another
+        number, unless they are on exactly that number. Two identical curves in a plot would
+        otherwise share a number, and a curve 20 later could redefine it while the first one's
+        Move S still waits or runs (review 2026-12-14)."""
         points = [[float(v) for v in point[:6]] for point in points]
         key = self._spline_key(points)
-        if key in self._splines:
-            return self._splines[key]
+        if key in self._splines and key not in self._partial:
+            if not in_turn:
+                return self._splines[key]
+            curve = self.SPLINE_CURVES[self._spline_turn % len(self.SPLINE_CURVES)]
+            if self._splines[key] == curve:
+                self._spline_turn += 1  # Already on its number (the same plot again).
+                return curve
         self._require_connection()
         if self._motion_uncertain or self._stop_requested:
             self._partial.pop(key, None)
@@ -692,21 +746,16 @@ class DensoRobotClient:
         rejects the move. Stop or QUEUE_WAIT_S withdraws a command not yet taken."""
         cancelled = cancelled or (lambda: False)
         speed = self._check_share(share)
-        deadline = time.monotonic() + self.QUEUE_WAIT_S
-        moving = {}
+
+        def check():
+            if not self._motion_active:
+                raise MotionRejected("RobSlave is busy with another command; no move sent")
+            if cancelled():
+                raise MotionRejected("Move cancelled while the controller was busy; no move sent")
         try:
-            while self._rbs_command_pending():
-                if not self._motion_active:
-                    raise MotionRejected("RobSlave is busy with another command; no move sent")
-                if cancelled():
-                    raise MotionRejected("Move cancelled while the controller was busy; no move sent")
-                if self._still_moving(moving):
-                    deadline = time.monotonic() + self.QUEUE_WAIT_S  # A long move is still running.
-                elif time.monotonic() >= deadline:
-                    raise MotionRejected(f"Controller stayed busy for {self.QUEUE_WAIT_S:g} s after the arm "
-                                         "stopped; continuous move not sent")
-                self._yield_to_feedback()  # Reads only (2026-12-14, 10.1 #2).
-                time.sleep(self.BUSY_RETRY_S)
+            self._wait_rbs_free(check, lambda: MotionRejected(
+                f"Controller stayed busy for {self.QUEUE_WAIT_S:g} s after the arm stopped; "
+                "continuous move not sent"))
         except (MotionRejected, MotionUncertain):
             raise
         except Exception as exc:
@@ -738,6 +787,7 @@ class DensoRobotClient:
             deadline = time.monotonic() + self.QUEUE_WAIT_S
             moving = {}
             withdrawn = None
+            self._sending = True
             while self._rbs_command_pending():
                 stop = cancelled() or self._stop_requested
                 if not stop and self._still_moving(moving):
@@ -758,6 +808,7 @@ class DensoRobotClient:
                     # move starts its blend, so this wait can last a whole move.
                     self._yield_to_feedback()
                 time.sleep(self.BUSY_RETRY_S)
+            self._sending = False
             state = self._rbs_result()
         except MotionRejected:
             if not self._continuous:
@@ -769,6 +820,8 @@ class DensoRobotClient:
             self._motion_uncertain = True
             raise MotionUncertain("RobSlave move write failed; outcome unknown. Do not retry; "
                                   "use Stop/physical controls.") from exc
+        finally:
+            self._sending = False
         if state == -1:
             self._motion_uncertain = True
             raise MotionUncertain("RobSlave refused the move (I0 = -1); use Stop/physical controls")
@@ -860,9 +913,9 @@ class DensoRobotClient:
         status = self.motion_status()
         if not status.ready:
             raise MotionRejected(status.reason)
-        # Reset before the speed set-up: it runs RobSlave commands that a Stop left over
-        # from the last run would otherwise refuse ("Stopped while defining a free curve").
-        self._stop_requested = self._continuous = False
+        # A Stop from an earlier request was cleared when this one was made (clear_stop, GUI
+        # thread); clearing it here could drop a Stop pressed while this request was on its way.
+        self._continuous = False
         self._skips = 0
         actual_speed = self._set_run_speed(speed)
         # Recheck after prerequisite reads/speed update.

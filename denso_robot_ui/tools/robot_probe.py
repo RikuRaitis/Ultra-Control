@@ -16,6 +16,11 @@ option (--pass, default @P), the last with @0. --suffix is added after each P(..
 --option is Robot_Move's option text, so other syntaxes can be tried. The feedback is
 saved as a CSV under logs/probes, with the closest approach to each corner.
 
+--motioncomp (Project_status.md 11.2 #5, 10.1 #1): instead of the pose, poll MotionComp as fast
+as the link allows while the moves run (the pose every 20th read), and report every change of
+it. A 1 followed by more motion is the race: the controller said complete between a move and
+the queued one. Use --pass @0 so each move stops exactly (T6).
+
 rbs: one RobSlave command written to T0 (as the plotter writes Move L/C/S), for
 example SetHighPathAccuracy (10086). Values after the command number fill T0 in order;
 the rest are 0 and the last is -1. Its arguments are in userextension.pac (WINCAPS backup).
@@ -66,6 +71,40 @@ def record(client, until, rows, started):
             checked = now
             if until():
                 return rows
+
+
+def record_motioncomp(client, started, settle_s=0.5, limit_s=60.0):
+    """Poll MotionComp (raw) until it is 1 and the pose has not changed for `settle_s`.
+    Returns [(t, complete, xyz or None)] and the changes of MotionComp with what followed."""
+    samples, last_xyz, still_since, reads = [], None, None, 0
+    end = time.perf_counter() + limit_s
+    while time.perf_counter() < end:
+        complete = client._client.robot_execute(client._robot, "MotionComp")
+        xyz = None
+        if reads % 20 == 0:
+            xyz = np.array(client.get_pose()[:3], float)
+        reads += 1
+        now = time.perf_counter() - started
+        samples.append((now, int(complete), xyz))
+        if xyz is not None:
+            if last_xyz is not None and np.linalg.norm(xyz - last_xyz) > 0.01:
+                still_since = None
+            elif complete == 1 and still_since is None:
+                still_since = now
+            last_xyz = xyz
+        if complete == 1 and still_since is not None and now - still_since >= settle_s:
+            break
+    poses = [(t, xyz) for t, _, xyz in samples if xyz is not None]
+    lines, previous = [], None
+    for t, complete, _ in samples:
+        if complete != previous:
+            after = [xyz for tt, xyz in poses if tt >= t]
+            moved = (float(np.linalg.norm(after[-1] - after[0])) if len(after) > 1 else 0.0)
+            lines.append(f"t {t:.4f} s: MotionComp {complete}; the tool moves {moved:.2f} mm after it")
+            previous = complete
+    reads_s = len(samples) / max(samples[-1][0] - samples[0][0], 1e-6) if len(samples) > 1 else 0.0
+    lines.insert(0, f"{len(samples)} MotionComp reads, {reads_s:.0f} per second")
+    return samples, lines
 
 
 def save(rows, name):
@@ -146,6 +185,11 @@ def chain(args):
                 client.test_move(args.comp, text, args.option, queued=index > 0)
                 pose, joints = client.get_pose(), client.get_joint_positions()
                 rows.append((time.perf_counter() - started, joints[:6], pose[:6]))
+            if args.motioncomp:
+                _, lines = record_motioncomp(client, started)
+                print("MotionComp changes (a 1 followed by motion over 0.1 mm before the last 1: the race):")
+                for line in lines:
+                    print("  " + line)
             record(client, lambda: not client.motion_status().moving, rows, started)
         except KeyboardInterrupt:
             client.halt()
@@ -241,6 +285,7 @@ def main(argv=None):
     c.add_argument("--accel", type=float, default=None, help="external acceleration %% (default Auto)")
     c.add_argument("--go", action="store_true", help="really move")
     c.add_argument("--motors", action="store_true", help="turn the motors on before the moves and off after")
+    c.add_argument("--motioncomp", action="store_true", help="poll MotionComp fast while moving (11.2 #5)")
     c.set_defaults(run=chain)
     r = commands.add_parser("rbs", help="write one RobSlave command to T0 (T13)")
     r.add_argument("--t0", required=True, help='command number and values, e.g. "10086,1"')

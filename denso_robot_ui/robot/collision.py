@@ -94,10 +94,6 @@ class SelfCollisionChecker:
         self.tool_wrist_check = False
         self._geometry = (self.boxes, self._pairs(self.boxes))
 
-    @property
-    def pairs(self):
-        return self._geometry[1]
-
     def _pairs(self, boxes, skip=()):
         skip = self._adjacent | set(skip)
         return [(a, b) for a, b in combinations(range(len(boxes)), 2)

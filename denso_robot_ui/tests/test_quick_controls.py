@@ -80,6 +80,25 @@ class QuickControlTests(unittest.TestCase):
         self.wait_for(lambda: not window.move_pending and abs(window.snapshot.joints[0] - (actual[0] + 1)) < 0.05)
         self.assertAlmostEqual(window.snapshot.joints[1], actual[1], places=1)
 
+    def test_xyz_jog_step_without_an_exact_pose_is_not_sent_in_execute(self):
+        """Review 2026-12-14: near the edge of reach the closest IK pose was sent at once."""
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        window = self.window
+        self.connect()
+        window.execute_mode.setChecked(True)
+        self.wait_for(lambda: window._can_run)
+        actual = list(window.snapshot.joints[:6])
+        off = SimpleNamespace(converged=False, position_error=0.004, orientation_error_deg=0.0)
+        sent = []
+        window.move_requested.connect(lambda *args: sent.append(args))
+        with patch.object(window.robot_view, "solve_target_xyz_mm",
+                          lambda xyz, axis=None: ([v + 2.0 for v in actual], off)):
+            window.xyz_rows[0].step_buttons[1].click()
+        self.assertEqual(sent, [])
+        np.testing.assert_allclose([s.value() for s in window.joint_spins], actual, atol=0.01)
+        self.assertTrue(any("jog step not sent" in m for m in window.recent_messages))
+
     def test_preset_poses(self):
         window = self.window
         self.assertEqual(window.pose_buttons[0].text(), "Home")

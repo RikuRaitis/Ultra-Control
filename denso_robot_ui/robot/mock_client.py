@@ -126,7 +126,13 @@ class MockRobotClient:
         if share is not None and (path == "joint" or not 1.0 <= share <= 100.0):
             raise MotionRejected(f"Invalid move speed share {share!r}")
 
-    def prepare_spline(self, points, cancelled=None, budget_s=None):
+    def clear_stop(self):
+        pass
+
+    def begin_run(self):
+        self.runs_begun = getattr(self, "runs_begun", 0) + 1
+
+    def prepare_spline(self, points, cancelled=None, budget_s=None, in_turn=False):
         if not self._connected:
             raise MotionRejected("Robot is not connected")
         self._check_path("spline", list(points))

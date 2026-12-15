@@ -28,8 +28,16 @@ mock client.
 Joins of the radius sweeps (Project_status.md 11.4): --drawing testdata/robot_tests/T17_line_arc_radii.svg
 and T18_line_curve_radii.svg.
 
+Stop (Project_status.md 11.5): --stop-after S presses Stop S seconds into the first run's plot and
+reports how long the arm took to stand still (feedback) and any move sent after Stop (app.log).
+The next run then shows whether its free curves were defined before its first move again.
+
+Pen on paper (11.3, photos): --lift 0. --shift DX,DY moves the drawing from its saved place (mm),
+so several plots fit side by side on one sheet; --no-arcs plots curves as free curves only.
+
 Corner rounding (numeric pass @n, Project_status.md 11.4 T20): --corner-rounding N sends @N at the
 sharp corners (--corner-scope all: at every join on the paper). 0 (default) leaves it off.
+--blend-pen-changes lands and lifts the pen with @1 instead of stopping (against ink dots).
 """
 import argparse
 import json
@@ -175,14 +183,32 @@ def parse_args():
                         help="Corner rounding: numeric pass @N (1-100) at sharp corners; 0 = off")
     parser.add_argument("--corner-scope", choices=("sharp", "all"), default="sharp",
                         help="Corner rounding at sharp corners only or at every join on the paper")
+    parser.add_argument("--stop-after", type=float, metavar="S",
+                        help="Press Stop this many seconds into the first run's plot (Stop checks)")
+    parser.add_argument("--blend-pen-changes", action="store_true",
+                        help="Blend pen down and up: land and lift the pen with @1, no stop")
+    parser.add_argument("--shift", default="0,0", metavar="DX,DY", help="Move the drawing by this much, mm")
+    parser.add_argument("--no-arcs", action="store_true", help="Arcs (C) off: curves as free curves (S)")
+    parser.add_argument("--rotate-along", action="store_true",
+                        help="Rotate pen along line (lines only; the pen turns with the line's direction)")
     return parser.parse_args()
+
+
+def log_lines(log_path):
+    """app.log's lines, with the rotated app.log.1 first: the log can rotate during a run
+    (2026-12-15, T24 run 2 read only the new file)."""
+    path = Path(log_path)
+    files = [path.with_name(path.name + ".1"), path]
+    return [line for f in files if f.exists()
+            for line in f.read_text(encoding="utf-8", errors="replace").splitlines()]
 
 
 def log_report(log_path, since, until=None):
     """Free-curve definitions and pauses in app.log between `since` and `until` (datetimes)."""
     stamp = lambda line: datetime.strptime(line[:23], "%Y-%m-%d %H:%M:%S,%f")  # noqa: E731
-    curves, pauses, complete = [], [], None
-    for line in Path(log_path).read_text(encoding="utf-8", errors="replace").splitlines():
+    curves, pauses, complete, sent = [], [], None, False
+    ahead = 0  # Free curves defined before the run's first move was sent.
+    for line in log_lines(log_path):
         if not line[:4].isdigit():
             continue
         try:
@@ -196,6 +222,9 @@ def log_report(log_path, since, until=None):
             points, seconds = int(found.group(2)), float(found.group(3))
             curves.append({"curve": int(found.group(1)), "points": points, "s": seconds,
                            "ms_per_point": round(1000 * seconds / points, 1)})
+            ahead += not sent
+        if "Sending RC7" in line:
+            sent = True
         if "Controller reports motion complete" in line:
             complete = when
         elif "Sending RC7" in line and complete is not None:
@@ -205,7 +234,22 @@ def log_report(log_path, since, until=None):
             complete = None
     points = sum(c["points"] for c in curves)
     return {"curves": curves, "ms_per_point": round(1000 * sum(c["s"] for c in curves) / points, 1) if points else None,
-            "pauses": pauses, "paused_s": round(sum(p["s"] for p in pauses), 2)}
+            "pauses": pauses, "paused_s": round(sum(p["s"] for p in pauses), 2), "defined_ahead": ahead}
+
+
+def sends_after(log_path, since):
+    """Moves sent (app.log "Sending RC7" lines) after `since` (a datetime)."""
+    sent = []
+    for line in log_lines(log_path):
+        if "Sending RC7" not in line or "MotionSkip" in line or not line[:4].isdigit():  # The stop itself.
+            continue
+        try:
+            when = datetime.strptime(line[:23], "%Y-%m-%d %H:%M:%S,%f")
+        except ValueError:
+            continue
+        if when > since:
+            sent.append(line[11:23] + " " + line.split("Sending RC7 ", 1)[1][:60])
+    return sent
 
 
 def main():
@@ -290,11 +334,15 @@ def main():
     window.tabs.setCurrentWidget(plotter)
     for box, value in ((plotter.free_curves, True), (plotter.arc_moves, True), (plotter.line_moves, True),
                        (plotter.continuous, True), (plotter.corner_stops, False), (plotter.turn_pen, False),
+                       (plotter.rotate_along, args.rotate_along),
+                       (plotter.pen_change_blend, args.blend_pen_changes),
                        (plotter.return_to_start, True)):
         box.setChecked(value)
     plotter.sharp_corner.setValue(40)
     if args.lines_only:
         plotter.free_curves.setChecked(False)
+        plotter.arc_moves.setChecked(False)
+    if args.no_arcs:
         plotter.arc_moves.setChecked(False)
     plotter.corner_rounding.setChecked(args.corner_rounding > 0)
     if args.corner_rounding > 0:
@@ -304,6 +352,9 @@ def main():
     paper = plotter.place_spins["z"].value()
     plotter.load_file(str(Path(args.drawing)), quiet=True)
     plotter.place_spins["z"].setValue(paper + args.lift)
+    shift = [float(v) for v in args.shift.split(",")]
+    for key, delta in zip(("x", "y"), shift):
+        plotter.place_spins[key].setValue(plotter.place_spins[key].value() + delta)
     if args.scale:
         plotter.scale.setValue(args.scale)
     plotter.generate_track()
@@ -314,12 +365,22 @@ def main():
     curves = [m for m in moves if m.path == "spline"]
     joins = blended_joins(plotter.track, moves)
     say(f"Placement {plotter.placement()}, scale {plotter.scale.value():g}%; paper {paper:.1f} mm + {args.lift:g} mm "
-        f"(pen lifted); guard {'on' if window.self_collision_guard.isChecked() else 'OFF'}; high path accuracy "
+        f"({'pen on the paper' if args.lift == 0 else 'pen lifted'}); "
+        + (f"pen follows the line at {plotter.solution.pen_angle_deg:.0f}° to it, turning "
+           f"{plotter.solution.pen_angle_change_deg:.0f}° in all; " if plotter.solution.along_line else "")
+        + f"guard {'on' if window.self_collision_guard.isChecked() else 'OFF'}; high path accuracy "
         f"{'on' if window.high_path_accuracy.isChecked() else 'off'}; {len(moves)} moves, {len(curves)} free "
         f"curves, {sum(len(m.points) for m in curves)} points; {len(joins)} blended joins on the paper "
         f"({', '.join(sorted({j['kind'] for j in joins})) or 'none'}); corner rounding "
         + (f"@{args.corner_rounding} ({args.corner_scope}) at {sum(1 for m in moves if pass_n(m.blend))} joins"
-           if args.corner_rounding > 0 else "off"))
+           if args.corner_rounding > 0 else "off")
+        + f"; pen down / up {'blended (@1)' if args.blend_pen_changes else 'stop'}")
+    here = list(window.snapshot.joints[:6])
+    now = lowest_points(window, [type("Pose", (), {"joints": here, "drawing": False, "label": "now",
+                                                   "path": "joint"})()], here)
+    say(f"at the current pose, above the paper height {paper:.1f} mm: pen tip {now['tip'] - paper:.1f} mm, "
+        f"flange {now['flange'] - paper:.1f} mm, tool's lowest point {now['box'] - paper:.1f} mm "
+        f"(measure these with a ruler to check the tool model)")
     if args.go:
         window.execute_mode.click()
         wait(lambda: window._can_run, 40, "Execute (RobSlave and motors)")
@@ -332,7 +393,8 @@ def main():
         plotter.plot_acceleration.setValue(accel)
         spin(0.2)
         estimate = plotter.timeline.total_s
-        say(f"--- Run {number}: speed {speed:g}%, acceleration {accel:g}%: estimate {estimate:.2f} s")
+        say(f"--- Run {number}: speed {speed:g}%, acceleration {accel:g}%: estimate {estimate:.2f} s, "
+            f"+{plotter.timeline.define_s:.2f} s defining free curves before the start")
         try:
             plan, _, _ = plotter.run_plan(False, list(window.snapshot.joints[:6]))
         except Exception as exc:  # NoSafeStart
@@ -358,8 +420,51 @@ def main():
         since = datetime.now()
         plotter.run_on_robot()
         wait(lambda: plotter.plotting, 10, f"run {number} to start")
+        stopped = None
+        if args.stop_after is not None and number == 1:
+            end = time.monotonic() + args.stop_after
+            while plotter.plotting and time.monotonic() < end:
+                app.processEvents(); time.sleep(0.01)
+            if plotter.plotting:
+                stopped = datetime.now()
+                pressed, joints = time.monotonic(), np.array(window.snapshot.joints[:6], float)
+                still_since, still_s, fresh, last = None, None, 0, window.snapshot
+                window.stop()
+                end = time.monotonic() + 15
+                # Standing still: no joint moves 0.01° for 0.3 s, over at least 3 new feedback
+                # samples (2026-12-15: while halt() waited, no feedback came and the arm looked still).
+                while time.monotonic() < end:
+                    app.processEvents(); time.sleep(0.01)
+                    if window.snapshot is last:
+                        continue
+                    last = window.snapshot
+                    now = np.array(last.joints[:6], float)
+                    if np.abs(now - joints).max() > 0.01:
+                        joints, still_since, fresh = now, None, 0
+                    elif still_since is None:
+                        still_since, fresh = time.monotonic(), 1
+                    else:
+                        fresh += 1
+                        if time.monotonic() - still_since >= 0.3 and fresh >= 3:
+                            still_s = still_since - pressed
+                            break
+                say(f"run {number}: Stop pressed {args.stop_after:g} s into the plot; arm still after "
+                    f"{'-' if still_s is None else f'{still_s:.2f}'} s (feedback)")
+            end = time.monotonic() + 30
+            while plotter.plotting and time.monotonic() < end:
+                app.processEvents(); time.sleep(0.01)
+            spin(1.0)
+            warnings[:] = [w for w in warnings if "stopped by user" not in w.lower()]  # The Stop pressed here.
         wait(lambda: not plotter.plotting, 600, f"run {number} to finish")
         spin(1.0)
+        if stopped is not None:
+            late = sends_after(log_path, stopped) if log_path else []
+            say(f"run {number}: {len(late)} moves sent after Stop" + "".join(f"\n    {m}" for m in late))
+            report = log_report(log_path, since, datetime.now()) if log_path else {}
+            say(f"run {number}: {report.get('defined_ahead')} free curves defined before its first move")
+            results.append({"run": number, "speed_percent": speed, "stopped_after_s": args.stop_after,
+                            "still_after_s": still_s, "sent_after_stop": late, **report})
+            continue
         new = sorted(set((REPO / "logs" / "plots").glob("*")) - before)
         if not new and args.mock:
             say(f"run {number}: {plotter.track_status.text()} (mock: no recording)")
@@ -367,14 +472,23 @@ def main():
         if not new:
             abort(f"run {number}: no recording saved ({plotter.track_status.text()})")
         summary = analyse(new[-1])
+        ended = json.loads((new[-1] / "run.json").read_text(encoding="utf-8")).get("result", "")
+        if "complete" not in str(ended).lower() or not summary["measured_s"] or summary["measured_s"] < 0:
+            # 2026-12-15 13:34: a refused move ended the plot, and the script reported exit 0
+            # with a negative plot time.
+            abort(f"run {number} did not complete: {ended} ({new[-1].name})")
         report = log_report(log_path, since, datetime.now()) if log_path else {}
-        result = {"run": number, "speed_percent": speed, "accel_percent": accel, "estimate_s": round(estimate, 2),
+        ahead_s = sum(c["s"] for c in report.get("curves", [])[:report.get("defined_ahead", 0)])
+        say(f"run {number}: defining the first free curves took {ahead_s:.2f} s, estimate "
+            f"{plotter.timeline.define_s:.2f} s")
+        result = {"define_s": round(ahead_s, 2), "define_estimate_s": round(plotter.timeline.define_s, 2), "run": number, "speed_percent": speed, "accel_percent": accel, "estimate_s": round(estimate, 2),
                   "measured_s": summary["measured_s"], "measured_to": summary.get("measured_to"),
                   "to_start_s": summary.get("to_start_s"), "return_s": summary.get("return_s"),
                   "simulated_to_start_s": round(sim_to_start, 2),
                   "simulated_return_s": None if sim_return is None else round(sim_return, 2),
                   **report, "recording": new[-1].name}
         results.append(result)
+        say(f"run {number}: {report.get('defined_ahead')} free curves defined before its first move")
         say(f"run {number}: measured {summary['measured_s']} s against {estimate:.2f} s; definition "
             f"{report.get('ms_per_point')} ms per point; {len(report.get('pauses', []))} pauses, "
             f"{report.get('paused_s')} s in all ({new[-1].name})")

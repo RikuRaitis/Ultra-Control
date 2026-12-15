@@ -8,7 +8,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import numpy as np
 
 from denso_robot_ui import logging_setup
-from denso_robot_ui.plotter.track import Track, TrackSolution, check_track_collisions
+from denso_robot_ui.plotter.track import Track
+from denso_robot_ui.plotter.solve import TrackSolution, check_track_collisions
 from denso_robot_ui.robot.robot_worker import RobotWorker
 
 
