@@ -130,9 +130,12 @@ def stretches(path, corner_deg):
 # Short lines into free curves (robot, 2026-12-15, 10.1 #19): a DXF gear of 412 lines of 0.46 mm
 # went out as 412 Move L, one every 64 ms, so the pen crawled at about 8 mm/s whatever the speed.
 # At least SHORT_LINE_RUN consecutive lines, each shorter than SHORT_LINE_MM and turning less than
-# Sharp corner (inside one stretch), are drawn as part of a free curve through their points.
+# Sharp corner (inside one stretch), are refitted with arcs (Move C) and lines within SHORT_LINE_FIT_MM.
+# Not free curves: the gear as free curves needed 41-79 of them, more than the 20 the RC7 keeps, and
+# defining the rest during the plot stopped the arm 53 times (robot, 2026-12-15 14:30).
 SHORT_LINE_MM = 2.0
 SHORT_LINE_RUN = 3
+SHORT_LINE_FIT_MM = 0.05
 
 
 def _short_line_run(group):
@@ -155,12 +158,15 @@ def runs(group, arcs=True, lines=True):
     """A stretch split by segment type: every straight line and every circular arc on its
     own (exact as Move L and Move C), consecutive other curves together (one Move S).
     Without `arcs`, circular arcs count as curves (part of the free curve); without
-    `lines`, straight lines do too. Runs of short lines are curves too (_short_line_run)."""
+    `lines`, straight lines do too. Runs of short lines (_short_line_run) are one "short"
+    run, refitted with arcs and lines (build_track)."""
     result = []
     for (kind, points), short in zip(group, _short_line_run(group)):
-        if (kind == "arc" and not arcs) or (kind == "line" and not lines) or short:
+        if (kind == "arc" and not arcs) or (kind == "line" and not lines):
             kind = "curve"
-        if kind == "curve" and result and result[-1][0][0] == "curve":
+        elif short:
+            kind = "short"
+        if kind in ("curve", "short") and result and result[-1][0][0] == kind:
             result[-1].append((kind, points))
         else:
             result.append([(kind, points)])
@@ -639,7 +645,14 @@ def build_track(strokes3d, normal, start_lift_mm, travel_lift_mm,
                       for run in runs(stretch, arc_moves, line_moves))
             for group in groups:
                 kind, piece = group[0]
-                if len(group) == 1 and kind == "line":
+                if kind == "short":  # Runs of tiny lines: arcs and lines within SHORT_LINE_FIT_MM.
+                    joined = np.vstack([group[0][1]] + [piece[1:] for _, piece in group[1:]])
+                    for end, middle in fit_segments(joined, SHORT_LINE_FIT_MM, arc_moves):
+                        if middle is None:
+                            go(end, draw_step, True, line)
+                        else:
+                            arc(middle, end, line)
+                elif len(group) == 1 and kind == "line":
                     go(piece[-1], draw_step, True, line)
                 elif len(group) == 1 and kind == "arc":
                     steps = np.diff(piece, axis=0)

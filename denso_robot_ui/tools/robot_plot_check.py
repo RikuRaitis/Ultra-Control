@@ -189,6 +189,9 @@ def parse_args():
                         help="Blend pen down and up: land and lift the pen with @1, no stop")
     parser.add_argument("--shift", default="0,0", metavar="DX,DY", help="Move the drawing by this much, mm")
     parser.add_argument("--no-arcs", action="store_true", help="Arcs (C) off: curves as free curves (S)")
+    parser.add_argument("--no-free-curves", action="store_true",
+                        help="Free curves (S) off: curves fitted with arcs and lines within the Tolerance")
+    parser.add_argument("--tolerance", type=float, metavar="MM", help="Tolerance (simplify), mm")
     parser.add_argument("--rotate-along", action="store_true",
                         help="Rotate pen along line (lines only; the pen turns with the line's direction)")
     return parser.parse_args()
@@ -344,6 +347,10 @@ def main():
         plotter.arc_moves.setChecked(False)
     if args.no_arcs:
         plotter.arc_moves.setChecked(False)
+    if args.no_free_curves:
+        plotter.free_curves.setChecked(False)
+    if args.tolerance is not None:
+        plotter.tolerance.setValue(args.tolerance)
     plotter.corner_rounding.setChecked(args.corner_rounding > 0)
     if args.corner_rounding > 0:
         plotter.corner_pass.setValue(args.corner_rounding * CORNER_PASS_MM_PER_N)
