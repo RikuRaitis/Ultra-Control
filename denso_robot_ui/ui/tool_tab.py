@@ -1,4 +1,4 @@
-"""Tool tab: the tool on the J6 flange, loaded from a tool folder (robot/tool.py).
+"""Tool tab: the tool on the J6 flange, chosen from the tool folders under tools/ (robot/tool.py).
 
 Every edit here is written to the loaded tool's tool.json (0.5 s after the last change, and
 on exit); settings.json keeps only which tool was loaded (TOOL_PATH).
@@ -8,18 +8,21 @@ Calibrate (Plotter tab) can move one part with the TCP (Moved by Calibrate); rob
 """
 import hashlib
 import logging
+from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QSignalBlocker, QTimer
-from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog,
-                               QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget,
-                               QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
+from PySide6.QtCore import QSignalBlocker, Qt, QTimer
+from PySide6.QtGui import QColor, QPainter, QPalette
+from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDoubleSpinBox,
+                               QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
+                               QPushButton, QTabBar, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 from .. import config
 from ..robot.collision import tool_box_corners_mm
-from ..robot.tool import (CONSTANTS, DEFAULT_TOOL, FIELDS, FUNCTIONS, SCALE_RANGE, TOOLS_DIR, Parameter, Tool,
+from ..robot.tool import (CONSTANTS, DEFAULT_TOOL, FIELDS, FUNCTIONS, ORIENTATIONS, SCALE_RANGE, Parameter, Tool,
                           ToolError, anchor_tcp_mm, apply_formulas, box_volume, collision_shapes_mm, folder_from_setting,
-                          load_tool, parameter_name_error, path_setting, save_tool, tool_meshes)
+                          load_tool, parameter_name_error, path_setting, save_tool, tool_folders,
+                          tool_meshes)
 
 from .form_grid import align_columns
 
@@ -48,13 +51,63 @@ def _spin(low, high, decimals, suffix, name, tip):
     return spin
 
 
+class PartTabs(QTabBar):
+    """The parts as tabs, with scroll buttons when they do not fit. Tabs of adjusted parts are
+    tinted with the highlight colour."""
+
+    def __init__(self):
+        super().__init__()
+        self.setExpanding(False)
+        self.setUsesScrollButtons(True)
+        self.setElideMode(Qt.TextElideMode.ElideNone)
+        self.adjusted = set()  # Tab positions.
+
+    def set_adjusted(self, tabs):
+        self.adjusted = set(tabs)
+        self.update()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        painter = QPainter(self)
+        color = self.palette().color(QPalette.ColorRole.Highlight)
+        tint = QColor(color)
+        tint.setAlpha(70)
+        # Painted over the tab's text: blend so that the text keeps its contrast in both themes.
+        dark = self.palette().color(QPalette.ColorRole.Window).lightness() < 128
+        blend = QPainter.CompositionMode
+        tint_mode = blend.CompositionMode_Screen if dark else blend.CompositionMode_Multiply
+        for tab in self.adjusted:
+            area = self.tabRect(tab).adjusted(1, 1, -1, 0)
+            painter.setCompositionMode(tint_mode)
+            painter.fillRect(area, tint)
+            painter.setCompositionMode(blend.CompositionMode_SourceOver)
+            painter.fillRect(area.x(), area.y(), area.width(), 3, color)
+
+    def wheelEvent(self, event):
+        event.ignore()  # The page scrolls; the wheel does not change the part (wheel_guard.py).
+
+
+def short_names(files):
+    """Part names for tabs and lists: the last word of the file name (Assembly_Post_Pen.stl is
+    Pen), or the whole name where two parts would get the same."""
+    stems = [Path(file).stem for file in files]
+    last = [stem.rsplit("_", 1)[-1] or stem for stem in stems]
+    return [short if last.count(short) == 1 else stem for short, stem in zip(last, stems)]
+
+
+def _adjusted(part):
+    """The part has a formula in use or a value changed from the 3D file's own placement."""
+    return (any(formula.get("on") for formula in part.formulas.values())
+            or any(part.position_mm) or any(part.rotation_deg) or any(value != 1.0 for value in part.scale))
+
+
 def no_tool():
     """No tool on the flange: the TCP is the flange, nothing is drawn or checked."""
     return Tool(None, "No tool", [0.0, 0.0, 0.0])
 
 
 def _startup_tool():
-    """The tool loaded last (settings TOOL_PATH; "" is no tool), else tools/PenPlotter;
+    """The tool loaded last (settings TOOL_PATH; "" is no tool), else DEFAULT_TOOL;
     (tool, error text). A tool that cannot be loaded gives no tool and the reason."""
     saved = getattr(config, "TOOL_PATH", None)
     if saved == "":
@@ -90,19 +143,15 @@ class ToolTab(QWidget):
     # ----- UI -----
     def _build(self):
         header = QGridLayout(self)
-        header.setColumnStretch(3, 1)
-        self.name_label = QLabel()
-        self.name_label.setStyleSheet("font-weight: 600;")
-        self.load_button = QPushButton(self.tr("Load…"))
-        self.load_button.setToolTip(self.tr("Load a tool folder (tool.json and its 3D files). A folder "
-                                            "without tool.json gets one, with every 3D file in it as a part."))
-        self.load_button.clicked.connect(self.choose_tool)
-        self.none_button = QPushButton(self.tr("No tool"))
-        self.none_button.setToolTip(self.tr("Work without a tool: the TCP is the J6 flange (DENSO tool 0), "
-                                            "and no tool is drawn or checked for collisions."))
-        self.none_button.clicked.connect(self.select_none)
-        header.addWidget(self.name_label, 0, 0); header.addWidget(self.load_button, 0, 1)
-        header.addWidget(self.none_button, 0, 2)
+        # The tool folders and No tool (Load… and No tool buttons until 2026-12-15).
+        self.tool_select = QComboBox()
+        self.tool_select.setAccessibleName(self.tr("Tool"))
+        self.tool_select.setToolTip(self.tr("The folders under tools/, or No tool. A folder without tool.json gets "
+                                            "one when selected, with every 3D file in it as a part."))
+        self.tool_choices = []  # Tool folders in the list's order; None: No tool.
+        self.tool_select.currentIndexChanged.connect(lambda index: self.choose_tool(self.tool_choices[index]))
+        header.addWidget(QLabel(self.tr("Tool")), 0, 0); header.addWidget(self.tool_select, 0, 1, 1, 3)
+        header.setColumnStretch(1, 1)
         self.status = QLabel()
         self.status.setWordWrap(True)
         header.addWidget(self.status, 1, 0, 1, 4)
@@ -120,49 +169,69 @@ class ToolTab(QWidget):
             body.addWidget(box)
             return box, grid
 
-        # TCP: typed, or on a part (robot/tool.py tcp_anchor: a point in the part file's coordinates).
-        _, tg = group(self.tr("TCP"))
-        self.anchor_on = QCheckBox(self.tr("TCP on a part"))
-        self.anchor_on.setToolTip(self.tr(
-            "Put the TCP on a point of one of the tool's 3D parts (for example the pen tip). The TCP then "
-            "follows the part: its formulas, the mounting and Calibrate. Off: the TCP is typed (Tool X, Y, Z)."))
-        self.anchor_part = QComboBox()
-        self.anchor_part.setAccessibleName(self.tr("TCP part"))
-        self.anchor_part.setToolTip(self.tr("The part the TCP is on."))
-        tg.addWidget(self.anchor_on, 0, 0, 1, 2); tg.addWidget(self.anchor_part, 0, 2, 1, 2)
-        self.tcp, self.anchor_point, self.anchor_labels = [], [], []
+        # Parameters: the measurements the formulas use, 0 or more per tool.
+        # First, with the orientation and Calibrate: what is changed most often (2026-12-15).
+        _, ag = group(self.tr("Parameters and orientation"))
+        self.parameter_table = QTableWidget(0, len(PARAMETER_COLUMNS))
+        self.parameter_table.setHorizontalHeaderLabels([self.tr(text) for text in PARAMETER_COLUMNS])
+        self.parameter_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.parameter_table.verticalHeader().hide()
+        self.parameter_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.parameter_table.setAccessibleName(self.tr("Parameters"))
+        self.parameter_table.setToolTip(self.tr("The tool's measurements (for example the pen's length). Formulas "
+                                                "use them by name; the value stays between min and max."))
+        self.parameter_table.setMaximumHeight(130)
+        self.parameter_table.itemChanged.connect(self._parameter_edited)
+        ag.addWidget(self.parameter_table, 0, 0, 1, 4)
+        self.add_parameter_button = QPushButton(self.tr("Add parameter"))
+        self.add_parameter_button.clicked.connect(self.add_parameter)
+        self.remove_parameter_button = QPushButton(self.tr("Remove parameter"))
+        self.remove_parameter_button.setToolTip(self.tr("Remove the selected parameter."))
+        self.remove_parameter_button.clicked.connect(self.remove_parameter)
+        ag.addWidget(self.add_parameter_button, 1, 0, 1, 2); ag.addWidget(self.remove_parameter_button, 1, 2, 1, 2)
+        self.orientation = QComboBox()
+        self.orientation.addItem(self.tr("Free"), None)
+        for text in ORIENTATIONS:
+            self.orientation.addItem(self.tr(text), text)
+        self.orientation.setAccessibleName(self.tr("Tool orientation"))
+        self.orientation.setToolTip(self.tr(
+            "The tool axis that points down while this tool works (for a pen: into the paper). The Plotter "
+            "tab uses it as its pen axis, which is then locked. Free: the pen axis is chosen on the Plotter tab."))
+        ag.addWidget(QLabel(self.tr("Orientation")), 2, 0); ag.addWidget(self.orientation, 2, 1)
+        self.orientation.currentIndexChanged.connect(self._orientation_edited)
+
+        # Calibrate moves one part with the TCP; how far is the calibration shift (flange frame).
+        calibration_label = QLabel(self.tr("Moved by Calibrate"))
+        self.calibration_part = QComboBox()
+        self.calibration_part.setAccessibleName(self.tr("Moved by Calibrate"))
+        self.calibration_part.setToolTip(self.tr(
+            "The part that Calibrate (Plotter tab) moves with the TCP: when Calibrate changes the TCP along the "
+            "pen axis, this part moves the same distance (Shift X–Z, the calibration shift)."))
+        ag.addWidget(calibration_label, 2, 2); ag.addWidget(self.calibration_part, 2, 3)
+        self.calibration_shift = []
+        shift_labels = [calibration_label]
         for index, axis in enumerate("XYZ"):
-            spin = _spin(-500, 500, 1, " mm", f"Tool offset {axis}",
-                         f"Tool head position along the J6 flange {axis} axis.")
-            tg.addWidget(QLabel(f"Tool {axis}"), 1 + index, 0); tg.addWidget(spin, 1 + index, 1)
-            self.tcp.append(spin)
-            spin = _spin(-1000, 1000, 2, " mm", f"TCP point {axis}",
-                         f"The TCP's {axis} on the part, in the part file's own coordinates (as in the 3D file, "
-                         "before the part's scale, turn and position).")
-            label = QLabel(f"Point {axis}")
+            spin = _spin(-500, 500, 1, " mm", f"Calibration shift {axis}",
+                         f"Calibration shift: how far Calibrate has moved the part along the flange {axis} axis "
+                         "(added after the mounting and the part's own values).")
+            label = QLabel(f"Shift {axis}")
             label.setToolTip(spin.toolTip())
-            tg.addWidget(label, 1 + index, 2); tg.addWidget(spin, 1 + index, 3)
-            self.anchor_point.append(spin); self.anchor_labels.append(label)
-        hint = QLabel(self.tr("Tool X–Z: the tool head on the J6 flange (flange frame). Point X–Z: the TCP on "
-                              "the part, in the part file's coordinates."))
-        hint.setWordWrap(True); hint.setStyleSheet("color: #888;")
-        tg.addWidget(hint, 4, 0, 1, 4)
-
-        _, mg = group(self.tr("Mounting"))
-        self.mounting_position, self.mounting_rotation = self._placement_spins(
-            mg, "Mounting", "the whole tool on the flange")
-
+            ag.addWidget(label, 3 + index // 2, (index % 2) * 2); ag.addWidget(spin, 3 + index // 2, (index % 2) * 2 + 1)
+            self.calibration_shift.append(spin); shift_labels.append(label)
         # Parts: the selected part's values, each with ƒ and its formula.
         parts_box, pg = group(self.tr("Parts"))
-        self.part_labels = [parts_box]  # Shown only for a tool with parts.
-        self.parts = QListWidget()
+        self.part_labels = [parts_box, *shift_labels]  # Shown only for a tool with parts.
+        self.parts = PartTabs()  # One tab per part, adjusted parts first (part_order).
         self.parts.setAccessibleName(self.tr("Parts"))
-        self.parts.setToolTip(self.tr("The tool's 3D files. Select one to move, turn or scale it."))
-        self.parts.setMaximumHeight(90)
-        self.parts.currentRowChanged.connect(self._show_part)
+        self.part_order = []  # Tab position -> index in tool.parts.
+        self.parts.currentChanged.connect(lambda _tab: self._show_part(self.current_part()))
         pg.addWidget(self.parts, 0, 0, 1, 4)
+        self.part_collision = QCheckBox(self.tr("Collision"))
+        self.part_collision.setToolTip(self.tr("The self-collision guard checks this part against the arm "
+                                               "(as its convex envelope)."))
+        pg.addWidget(self.part_collision, 1, 0, 1, 4)
         self.part_position, self.part_rotation, self.part_scale = [], [], []
-        row = 1
+        row = 2
         for values, what, low, high, decimals, suffix in ((self.part_position, "Position", -1000, 1000, 1, " mm"),
                                                          (self.part_rotation, "Rotation", -360, 360, 1, "°"),
                                                          (self.part_scale, "Scale", *SCALE_RANGE, 3, "")):
@@ -198,63 +267,51 @@ class ToolTab(QWidget):
             check.toggled.connect(lambda on, key=key: self._formula_edited(key))
             edit.textEdited.connect(lambda _text, key=key: self._formula_edited(key))
             self.formula_checks[key], self.formula_edits[key] = check, edit
-        self.part_collision = QCheckBox(self.tr("Collision"))
-        self.part_collision.setToolTip(self.tr("The self-collision guard checks this part against the arm "
-                                               "(as its convex envelope)."))
-        pg.addWidget(self.part_collision, row, 0, 1, 2)
-        row += 1
         self.formula_status = QLabel()
         self.formula_status.setWordWrap(True)
         self.formula_status.setStyleSheet("color: #ef3340;")
         pg.addWidget(self.formula_status, row, 0, 1, 4)
         row += 1
-        # Calibrate moves one part with the TCP; how far is the calibration shift (flange frame).
-        cg = QGridLayout(); cg.setContentsMargins(0, 0, 0, 0)
-        pg.addLayout(cg, row, 0, 1, 4)
-        calibration_label = QLabel(self.tr("Moved by Calibrate"))
-        self.calibration_part = QComboBox()
-        self.calibration_part.setAccessibleName(self.tr("Moved by Calibrate"))
-        self.calibration_part.setToolTip(self.tr(
-            "The part that Calibrate (Plotter tab) moves with the TCP: when Calibrate changes the TCP along the "
-            "pen axis, this part moves the same distance (Shift X–Z, the calibration shift)."))
-        cg.addWidget(calibration_label, 0, 0, 1, 2); cg.addWidget(self.calibration_part, 0, 2, 1, 2)
-        self.calibration_shift = []
-        shift_labels = [calibration_label]
-        for index, axis in enumerate("XYZ"):
-            spin = _spin(-500, 500, 1, " mm", f"Calibration shift {axis}",
-                         f"Calibration shift: how far Calibrate has moved the part along the flange {axis} axis "
-                         "(added after the mounting and the part's own values).")
-            label = QLabel(f"Shift {axis}")
-            label.setToolTip(spin.toolTip())
-            cg.addWidget(label, 1 + index // 2, (index % 2) * 2); cg.addWidget(spin, 1 + index // 2, (index % 2) * 2 + 1)
-            self.calibration_shift.append(spin); shift_labels.append(label)
-        self.part_labels += shift_labels
         self.part_widgets = [self.parts, *self.part_position, *self.part_rotation, *self.part_scale,
                              self.part_collision, *self.formula_checks.values(), *self.formula_edits.values()]
 
-        # Parameters: the measurements the formulas use, 0 or more per tool.
-        self.parameter_title, ag = group(self.tr("Parameters"))
-        self.parameter_table = QTableWidget(0, len(PARAMETER_COLUMNS))
-        self.parameter_table.setHorizontalHeaderLabels([self.tr(text) for text in PARAMETER_COLUMNS])
-        self.parameter_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        self.parameter_table.verticalHeader().hide()
-        self.parameter_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.parameter_table.setAccessibleName(self.tr("Parameters"))
-        self.parameter_table.setToolTip(self.tr("The tool's measurements (for example the pen's length). Formulas "
-                                                "use them by name; the value stays between min and max."))
-        self.parameter_table.setMaximumHeight(130)
-        self.parameter_table.itemChanged.connect(self._parameter_edited)
-        ag.addWidget(self.parameter_table, 0, 0, 1, 4)
-        self.add_parameter_button = QPushButton(self.tr("Add parameter"))
-        self.add_parameter_button.clicked.connect(self.add_parameter)
-        self.remove_parameter_button = QPushButton(self.tr("Remove parameter"))
-        self.remove_parameter_button.setToolTip(self.tr("Remove the selected parameter."))
-        self.remove_parameter_button.clicked.connect(self.remove_parameter)
-        ag.addWidget(self.add_parameter_button, 1, 0, 1, 2); ag.addWidget(self.remove_parameter_button, 1, 2, 1, 2)
-        self.part_widgets += [self.parameter_title, self.parameter_table, self.add_parameter_button,
+        # TCP: typed, or on a part (robot/tool.py tcp_anchor: a point in the part file's coordinates).
+        _, tg = group(self.tr("TCP"))
+        self.anchor_on = QCheckBox(self.tr("TCP on a part"))
+        self.anchor_on.setToolTip(self.tr(
+            "Put the TCP on a point of one of the tool's 3D parts (for example the pen tip). The TCP then "
+            "follows the part: its formulas, the mounting and Calibrate. Off: the TCP is typed (Tool X, Y, Z)."))
+        self.anchor_part = QComboBox()
+        self.anchor_part.setAccessibleName(self.tr("TCP part"))
+        self.anchor_part.setToolTip(self.tr("The part the TCP is on."))
+        tg.addWidget(self.anchor_on, 0, 0, 1, 2); tg.addWidget(self.anchor_part, 0, 2, 1, 2)
+        self.tcp, self.anchor_point, self.anchor_labels = [], [], []
+        for index, axis in enumerate("XYZ"):
+            spin = _spin(-500, 500, 1, " mm", f"Tool offset {axis}",
+                         f"Tool head position along the J6 flange {axis} axis.")
+            tg.addWidget(QLabel(f"Tool {axis}"), 1 + index, 0); tg.addWidget(spin, 1 + index, 1)
+            self.tcp.append(spin)
+            spin = _spin(-1000, 1000, 2, " mm", f"TCP point {axis}",
+                         f"The TCP's {axis} on the part, in the part file's own coordinates (as in the 3D file, "
+                         "before the part's scale, turn and position).")
+            label = QLabel(f"Point {axis}")
+            label.setToolTip(spin.toolTip())
+            tg.addWidget(label, 1 + index, 2); tg.addWidget(spin, 1 + index, 3)
+            self.anchor_point.append(spin); self.anchor_labels.append(label)
+        hint = QLabel(self.tr("Tool X–Z: the tool head on the J6 flange (flange frame). Point X–Z: the TCP on "
+                              "the part, in the part file's coordinates."))
+        hint.setWordWrap(True); hint.setStyleSheet("color: #888;")
+        tg.addWidget(hint, 4, 0, 1, 4)
+
+        _, mg = group(self.tr("Mounting"))
+        self.mounting_position, self.mounting_rotation = self._placement_spins(
+            mg, "Mounting", "the whole tool on the flange")
+
+        self.part_widgets += [self.parameter_table, self.add_parameter_button,
                               self.remove_parameter_button, self.calibration_part, *self.calibration_shift,
                               self.anchor_on, self.anchor_part, *self.anchor_point]
         self.part_labels += self.anchor_labels
+
 
         self.box_title, bg = group(self.tr("Tool box"))
         self.box = {}
@@ -273,7 +330,7 @@ class ToolTab(QWidget):
         bg.addWidget(self.box_hint, 4, 0, 1, 4)
         self.box_widgets.append(self.box_hint)
         body.addStretch(1)
-        align_columns([tg, mg, pg, cg, bg])
+        align_columns([ag, pg, tg, mg, bg])
         for spin in self.tcp:
             spin.valueChanged.connect(self._tcp_edited)
         for spin in (*self.mounting_position, *self.mounting_rotation, *self.box.values()):
@@ -303,15 +360,47 @@ class ToolTab(QWidget):
             rotations.append(spin)
         return positions, rotations
 
+    # ----- Choosing a tool -----
+    def refresh_tools(self):
+        """List the tool folders and No tool (a loaded tool from elsewhere too); select the loaded one."""
+        loaded = self.tool.folder
+        folders = tool_folders()
+        if loaded is not None and loaded not in folders:
+            folders.append(loaded)
+        folders.append(None)
+        with QSignalBlocker(self.tool_select):
+            if folders != self.tool_choices:
+                self.tool_choices = folders
+                self.tool_select.clear()
+                for index, folder in enumerate(folders):
+                    self.tool_select.addItem(folder.name if folder else self.tr("No tool"))
+                    self.tool_select.setItemData(index, str(folder) if folder else self.tr(
+                        "Work without a tool: the TCP is the J6 flange (DENSO tool 0), and no tool is drawn "
+                        "or checked for collisions."), Qt.ItemDataRole.ToolTipRole)
+            self.tool_select.setCurrentIndex(folders.index(loaded))
+
+    def choose_tool(self, folder):
+        """Chosen in the list: load the tool folder, or None for no tool."""
+        if folder == self.tool.folder:
+            return
+        if folder is None:
+            self.select_none()
+        elif not self.load(folder):
+            self.refresh_tools()  # Back to the loaded tool; the status says why.
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.refresh_tools()  # Folders added while the app runs.
+
     # ----- Showing a tool -----
     def _show_tool(self):
         tool = self.tool
-        self.name_label.setText(tool.name)
-        self.name_label.setToolTip(str(tool.folder) if tool.folder else self.tr("The TCP is the J6 flange."))
+        self.refresh_tools()
+        with QSignalBlocker(self.orientation):
+            self.orientation.setCurrentIndex(max(0, self.orientation.findData(tool.orientation)))
         self.status.setText("" if tool.folder is not None else
                             self.tr("No tool: the TCP is the J6 flange; no tool is drawn or checked for collisions."))
         self.body.setVisible(tool.folder is not None)
-        self.none_button.setEnabled(tool.folder is not None)
         for spins, values in ((self.tcp, tool.tcp_mm), (self.mounting_position, tool.mounting_position_mm),
                               (self.mounting_rotation, tool.mounting_rotation_deg)):
             for spin, value in zip(spins, values):
@@ -321,14 +410,21 @@ class ToolTab(QWidget):
             with QSignalBlocker(spin):
                 spin.setValue(float(tool.box_mm[key]))
         with QSignalBlocker(self.parts):
-            self.parts.clear()
-            self.parts.addItems([part.file for part in tool.parts])
-            self.parts.setCurrentRow(0 if tool.parts else -1)
+            while self.parts.count():
+                self.parts.removeTab(0)
+            # Parts with a formula or an adjusted value first. Sorted when the tool is shown, not
+            # while it is edited, so a tab never moves under the pointer.
+            self.part_order = sorted(range(len(tool.parts)), key=lambda i: not _adjusted(tool.parts[i]))
+            names = short_names([part.file for part in tool.parts])
+            for tab, index in enumerate(self.part_order):
+                self.parts.addTab(names[index])
         with QSignalBlocker(self.calibration_part):
             self.calibration_part.clear()
             self.calibration_part.addItem(self.tr("None"), None)
-            for part in tool.parts:
-                self.calibration_part.addItem(part.file, part.file)
+            for part, name in zip(tool.parts, names):
+                self.calibration_part.addItem(name, part.file)
+                self.calibration_part.setItemData(self.calibration_part.count() - 1, part.file,
+                                                  Qt.ItemDataRole.ToolTipRole)
             self.calibration_part.setCurrentIndex(max(0, self.calibration_part.findData(tool.calibration_part)))
         for spin, value in zip(self.calibration_shift, tool.calibration_shift_mm):
             with QSignalBlocker(spin):
@@ -336,8 +432,9 @@ class ToolTab(QWidget):
         anchor = tool.tcp_anchor or {}
         with QSignalBlocker(self.anchor_part):
             self.anchor_part.clear()
-            for part in tool.parts:
-                self.anchor_part.addItem(part.file, part.file)
+            for part, name in zip(tool.parts, names):
+                self.anchor_part.addItem(name, part.file)
+                self.anchor_part.setItemData(self.anchor_part.count() - 1, part.file, Qt.ItemDataRole.ToolTipRole)
             self.anchor_part.setCurrentIndex(max(0, self.anchor_part.findData(anchor.get("part"))))
         with QSignalBlocker(self.anchor_on):
             self.anchor_on.setChecked(bool(anchor.get("on")))
@@ -346,10 +443,28 @@ class ToolTab(QWidget):
                 spin.setValue(float(value))
         self._show_parameters()
         self.formula_errors = apply_formulas(tool)
-        self._show_part(self.parts.currentRow())
+        self._show_part(self.current_part())
         self.apply_geometry()
 
+    def current_part(self):
+        """The selected part's index in tool.parts, or -1."""
+        tab = self.parts.currentIndex()
+        return self.part_order[tab] if 0 <= tab < len(self.part_order) else -1
+
+    def select_part(self, index):
+        """Select a part by its index in tool.parts."""
+        self.parts.setCurrentIndex(self.part_order.index(index))
+
+    def _mark_adjusted(self):
+        """Colour the tabs of the parts with a formula in use or an adjusted value."""
+        tabs = [tab for tab, index in enumerate(self.part_order) if _adjusted(self.tool.parts[index])]
+        self.parts.set_adjusted(tabs)
+        for tab, index in enumerate(self.part_order):
+            note = self.tr("\nHas a formula in use or adjusted values") if tab in tabs else ""
+            self.parts.setTabToolTip(tab, self.tool.parts[index].file + note)
+
     def _show_part(self, index):
+        self._mark_adjusted()
         part = self.tool.parts[index] if 0 <= index < len(self.tool.parts) else None
         for spins, values in ((self.part_position, part.position_mm if part else [0, 0, 0]),
                               (self.part_rotation, part.rotation_deg if part else [0, 0, 0]),
@@ -375,7 +490,7 @@ class ToolTab(QWidget):
         self._show_formula_errors()
 
     def _show_formula_errors(self):
-        index = self.parts.currentRow()
+        index = self.current_part()
         for key, edit in self.formula_edits.items():
             error = self.formula_errors.get((index, key))
             edit.setStyleSheet(ERROR_STYLE if error else "")
@@ -426,6 +541,12 @@ class ToolTab(QWidget):
             window.plotter.invalidate_track()
 
     # ----- Edits -----
+    def _orientation_edited(self, *_):
+        self.tool.orientation = self.orientation.currentData()
+        if hasattr(self.window, "plotter"):
+            self.window.plotter.apply_tool_orientation()
+        self._save_later()
+
     def _tcp_edited(self, *_):
         self.tool.tcp_mm = [spin.value() for spin in self.tcp]
         self._save_later()
@@ -439,7 +560,7 @@ class ToolTab(QWidget):
         self._save_later()
 
     def _part_edited(self, *_):
-        index = self.parts.currentRow()
+        index = self.current_part()
         if not 0 <= index < len(self.tool.parts):
             return
         part = self.tool.parts[index]
@@ -452,12 +573,12 @@ class ToolTab(QWidget):
     def _formulas_changed(self):
         """Recompute the formula values, show them and the tool, and save."""
         self.formula_errors = apply_formulas(self.tool)
-        self._show_part(self.parts.currentRow())
+        self._show_part(self.current_part())
         self.apply_geometry()
         self._save_later()
 
     def _formula_edited(self, key):
-        index = self.parts.currentRow()
+        index = self.current_part()
         if not 0 <= index < len(self.tool.parts):
             return
         part = self.tool.parts[index]
@@ -585,12 +706,6 @@ class ToolTab(QWidget):
             self.save_now()
 
     # ----- Loading -----
-    def choose_tool(self):
-        start = str(self.tool.folder.parent if self.tool.folder else TOOLS_DIR)
-        folder = QFileDialog.getExistingDirectory(self, self.tr("Load tool"), start)
-        if folder:
-            self.load(folder)
-
     def load(self, folder):
         """Load a tool folder; False (with the reason shown) when it cannot be used."""
         try:

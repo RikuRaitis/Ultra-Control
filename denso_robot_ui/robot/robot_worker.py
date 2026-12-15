@@ -35,6 +35,7 @@ class RobotWorker(QObject):
         self.timer = None
         self.collision_checker = collision_checker
         self.collision_guard_enabled = collision_guard_enabled
+        self._ignore_ground = False  # During move_ignoring_ground only.
         self._move_cancelled = Event()
         # Targets of a run whose whole path was already self-collision checked (plotter
         # track checked at Generate); their per-move check is skipped.
@@ -127,6 +128,8 @@ class RobotWorker(QObject):
             options = {"cancelled": self._move_cancelled.is_set}
             if path != "joint":
                 options["path"] = path
+            if self._ignore_ground:
+                options["ground"] = False
             self.collision_checker.validate_path(current, targets, **options)
             if recheck_pose:
                 self._check_move_cancelled()
@@ -376,6 +379,16 @@ class RobotWorker(QObject):
         finally:
             self.move_result.emit(accepted)
             self.request_finished.emit()
+
+    @Slot(object, float, str)
+    def move_ignoring_ground(self, targets, speed, path):
+        """A Pen Z jog step on the Plotter tab: checked as any move, but not against the ground
+        (the pen is lowered onto the paper to calibrate it)."""
+        self._ignore_ground = True
+        try:
+            self.move(targets, speed, path)
+        finally:
+            self._ignore_ground = False
 
     def _drop_curves(self):
         # Also called from the GUI thread (Stop): the queue and its count change together

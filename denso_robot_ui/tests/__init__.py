@@ -11,6 +11,7 @@ os.environ.setdefault("ULTRA_CONTROL_LOG_FILE", str(Path(tempfile.gettempdir()) 
 from denso_robot_ui import config as _config  # noqa: E402
 _config.LAST_ROBOT_JOINTS = None
 _config.TOOL_DOWN_AXIS = 0  # No restriction, whatever the user last chose.
+_config.PLOTTER_PEN_AXIS = 0  # The test tool's pen points along Tool X; the user's last tool may differ.
 
 # Tests use their own tool (a box, no 3D parts) in a temporary folder: the Tool tab saves every
 # edit to the loaded tool's tool.json, and tests must not change the user's tools.

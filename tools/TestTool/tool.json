@@ -17,6 +17,7 @@
       0.0
     ]
   },
+  "orientation": "Tool Z down",
   "parts": [],
   "box_mm": {
     "x_up": 20.0,

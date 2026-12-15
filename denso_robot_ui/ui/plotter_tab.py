@@ -20,6 +20,7 @@ from .plot_run import PlotRunMixin, _runs
 from .toolpath_store import ToolpathStoreMixin
 from ..plotter.drawing import DrawingError, parse_drawing
 from ..plotter.start_path import NoSafeStart
+from ..robot.collision import GROUND_TOLERANCE_M
 from ..plotter.timing import (accel_mm_s2, move_turns, path_acceleration, plot_timeline, run_acceleration_mm_s2,
                               speed_mm_s)
 from ..plotter.track import (place_paths, MAX_BLEND_CORNER_DEG, SIMPLIFY_MM, Placement, build_track, outline,
@@ -326,7 +327,9 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
             self.pen_axis.addItem(label, value)
         self.pen_axis.setCurrentIndex(max(0, self.pen_axis.findData(int(getattr(config, "PLOTTER_PEN_AXIS", 2)))))
         self.pen_axis.setToolTip(self.tr("Tool axis that points into the paper. The pen tip is the TCP set on the "
-                                         "Tool tab. Calibrate sets it."))
+                                         "Tool tab. Set and locked by the tool's Orientation (Tool tab); with "
+                                         "Free it is chosen here, and Calibrate sets it."))
+        self.apply_tool_orientation()
         self.tolerance = self._spin(0, 2, float(getattr(config, "PLOTTER_SIMPLIFY_MM", SIMPLIFY_MM)), " mm",
                                     decimals=2, step=0.05, name="Tolerance")
         self.tolerance.setToolTip(self.tr("How far the robot's lines and arcs may deviate from the drawing. Larger "
@@ -357,7 +360,15 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
         self.pen_row.layout().removeWidget(label)
         label.setMinimumWidth(0); label.setMaximumWidth(16777215)
         c = QHBoxLayout()
-        c.addWidget(label); c.addStretch(1); c.addWidget(self.calibrate_button)
+        # The same setting as on the Settings tab: each follows the other.
+        setting = self.window.ground_check
+        self.ground_check = QCheckBox(setting.text())
+        self.ground_check.setToolTip(setting.toolTip() + self.tr(
+            " The Pen Z jog steps (+10, +1, −1, −10) here never check the ground."))
+        self.ground_check.setChecked(setting.isChecked())
+        self.ground_check.toggled.connect(setting.setChecked)
+        setting.toggled.connect(self.ground_check.setChecked)
+        c.addWidget(label); c.addStretch(1); c.addWidget(self.ground_check); c.addWidget(self.calibrate_button)
         g.addLayout(c, 6, 0, 1, 4)
         g.addWidget(self.pen_row, 7, 0, 1, 4)
         self._syncing_pen = False
@@ -602,7 +613,8 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
         align_columns([g, q, a])
         layout.addStretch()
         self.pen_row.spin.valueChanged.connect(self._pen_z_changed)
-        self.pen_row.step_requested.connect(lambda step: self.window.jog_step(self.window.xyz_rows[2], step))
+        self.pen_row.step_requested.connect(lambda step: self.window.jog_step(
+            self.window.xyz_rows[2], step, ignore_ground=True))  # To reach the paper for Calibrate.
         self.pen_row.reset_requested.connect(self.window.xyz_rows[2].reset_requested.emit)
 
         self.load_button.clicked.connect(lambda: self.load_file())
@@ -842,6 +854,14 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
                 break  # At the row's limit or below its 0.1 mm step.
         self.sync_pen_row()
 
+    def apply_tool_orientation(self):
+        """The tool's Orientation (Tool tab, tool.json) is the pen axis, and locks it; Free
+        leaves the pen axis as it is, to be chosen here."""
+        axis = self.window.tool_tab.tool.down_axis
+        self.pen_axis.setEnabled(axis is None)
+        if axis is not None:
+            self.pen_axis.setCurrentIndex(self.pen_axis.findData(axis))
+
     def calibrate_pen(self):
         """The pen touches the paper: set the tool offset along the pen axis so that the pen tip
         is at the paper height, and the pen axis to the tool axis that points into the paper. The
@@ -861,6 +881,11 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
         if into_paper[axis] < math.cos(math.radians(PEN_AXIS_MATCH_DEG)):
             self.window.message("Calibrate: no tool axis points into the paper; check the pen and the pen axis",
                                 logging.WARNING)
+            return
+        locked = self.window.tool_tab.tool.down_axis
+        if locked is not None and axis != locked:
+            self.window.message(f"Calibrate: tool {'XYZ'[axis]} points into the paper, but the tool's orientation is "
+                                f"Tool {'XYZ'[locked]} down (Tool tab)", logging.WARNING)
             return
         paper = np.array([placement.x, placement.y, placement.z]) / 1000.0
         above = float(normal @ (pose[:3, 3] - paper))  # Pen tip above the paper (m).
@@ -1033,6 +1058,16 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
             return
         if saved_only:
             self.track = None
+            self._update_buttons()
+            return
+        lowest = float(self.track.points[:, 2].min())
+        if guard and self.window.ground_check.isChecked() and lowest < -1000.0 * GROUND_TOLERANCE_M:
+            # Every pen angle would fail the ground check: say so instead of trying them all.
+            self.track = None
+            text = (f"Toolpath not generated: the pen would go to Z {lowest:.1f} mm, below the ground (0 mm). Raise "
+                    "Paper height, or turn off Check the ground")
+            self.track_status.setText(text)
+            self.window.message(text, logging.WARNING)
             self._update_buttons()
             return
         self.view.set_plotter_layer("track_up", _runs(self.track.points, self.track.down, False))

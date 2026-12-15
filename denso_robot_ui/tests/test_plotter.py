@@ -636,6 +636,18 @@ class PlotterTabTests(unittest.TestCase):
         self.assertTrue(self.window.robot_view.plotter_items["track_bad"].visible())
         self.assertFalse(plotter.can_simulate())
 
+    def test_paper_below_the_ground_is_refused_at_once(self):
+        plotter, window = self.plotter, self.window
+        window.self_collision_guard.setChecked(True)
+        window.ground_check.setChecked(True)
+        plotter.load_file(str(self.svg))
+        plotter.place_spins["z"].setValue(-3.0)
+        plotter.generate_track()
+        self.wait_for(lambda: plotter.worker is None, timeout=10)
+        self.assertIsNone(plotter.solution)
+        self.assertIn("below the ground", plotter.track_status.text())
+        self.assertFalse(plotter.can_simulate())
+
     def test_calibrate_sets_the_pen_length_and_settings(self):
         plotter, view, window = self.plotter, self.window.robot_view, self.window
         pen_down = [1.66, 64.83, 109.09, 13.55, -84.01, -1.43]  # Tool X points straight down.

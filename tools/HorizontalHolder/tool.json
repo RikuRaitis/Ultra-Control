@@ -1,0 +1,233 @@
+{
+  "name": "HorizontalHolder",
+  "tcp_mm": [
+    98.5,
+    6.031385485800715e-15,
+    23.076174593052034
+  ],
+  "mounting": {
+    "position_mm": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "rotation_deg": [
+      90.0,
+      90.0,
+      0.0
+    ]
+  },
+  "orientation": "Tool X down",
+  "parameters": [
+    {
+      "name": "pen_length",
+      "value": 140.0,
+      "unit": "mm",
+      "min": 50.0,
+      "max": 250.0
+    },
+    {
+      "name": "pen_diameter",
+      "value": 11.0,
+      "unit": "mm",
+      "min": 6.0,
+      "max": 19.5
+    }
+  ],
+  "parts": [
+    {
+      "file": "QuickToolAdapter.stl",
+      "position_mm": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "rotation_deg": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "scale": [
+        1.0,
+        1.0,
+        1.0
+      ],
+      "color": "#55aaff",
+      "collision": true
+    },
+    {
+      "file": "HorizontalHolder_QuickToolPost_PenHolder_1_PenHolderAdapter.stl",
+      "position_mm": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "rotation_deg": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "scale": [
+        1.0,
+        1.0,
+        1.0
+      ],
+      "color": "#55aaff",
+      "collision": true
+    },
+    {
+      "file": "HorizontalHolder_QuickToolPost_PenHolder_1_PenHolder.stl",
+      "position_mm": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "rotation_deg": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "scale": [
+        1.0,
+        1.0,
+        1.0
+      ],
+      "color": "#55aaff",
+      "collision": true
+    },
+    {
+      "file": "HorizontalHolder_QuickToolPost_PenHolder_1_LockLeft.stl",
+      "position_mm": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "rotation_deg": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "scale": [
+        1.0,
+        1.0,
+        1.0
+      ],
+      "color": "#ffaa00",
+      "collision": true
+    },
+    {
+      "file": "HorizontalHolder_QuickToolPost_PenHolder_1_LockRight.stl",
+      "position_mm": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "rotation_deg": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "scale": [
+        1.0,
+        1.0,
+        1.0
+      ],
+      "color": "#ffaa00",
+      "collision": true
+    },
+    {
+      "file": "HorizontalHolder_QuickToolPost_FasteninScrew_1_HandleWithScrew.stl",
+      "position_mm": [
+        -1.207174593052022,
+        0.0,
+        0.0
+      ],
+      "rotation_deg": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "scale": [
+        1.0,
+        1.0,
+        1.0
+      ],
+      "color": "#ffaa00",
+      "collision": true,
+      "formulas": {
+        "position_x": {
+          "expr": "12.071 - pen_diameter / 2 * (1 + 1 / sin(radians(45)))",
+          "on": true
+        }
+      }
+    },
+    {
+      "file": "HorizontalHolder_QuickToolPost_Pen_1_Pen.stl",
+      "position_mm": [
+        1.5297254069479749,
+        6.5666666666666655,
+        0.0
+      ],
+      "rotation_deg": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "scale": [
+        1.1,
+        0.9333333333333333,
+        1.1
+      ],
+      "color": "#ff557f",
+      "collision": true,
+      "formulas": {
+        "position_x": {
+          "expr": "-15.298 - pen_diameter / 2 / sin(radians(45)) + 22.369 * pen_diameter / 10",
+          "on": true
+        },
+        "position_y": {
+          "expr": "98.5 * (1 - pen_length / 150)",
+          "on": true
+        },
+        "scale_x": {
+          "expr": "pen_diameter / 10",
+          "on": true
+        },
+        "scale_y": {
+          "expr": "pen_length / 150",
+          "on": true
+        },
+        "scale_z": {
+          "expr": "pen_diameter / 10",
+          "on": true
+        }
+      }
+    }
+  ],
+  "calibration": {
+    "part": "HorizontalHolder_QuickToolPost_Pen_1_Pen.stl",
+    "shift_mm": [
+      0.0,
+      0.0,
+      0.0
+    ]
+  },
+  "tcp_anchor": {
+    "part": "HorizontalHolder_QuickToolPost_Pen_1_Pen.stl",
+    "point_mm": [
+      -22.369,
+      98.5,
+      0.0
+    ],
+    "on": true
+  },
+  "box_mm": {
+    "x_up": 90.0,
+    "x_down": 80.0,
+    "y": 50.0,
+    "z": 60.0,
+    "x_offset": 0.0,
+    "y_offset": 0.0,
+    "z_offset": 0.0
+  }
+}

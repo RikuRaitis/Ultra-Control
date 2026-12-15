@@ -220,7 +220,7 @@ def plan_step(model, checker, seed, tcp, offset, axis, tilt_limit_deg, rng, limi
                        "too little joint motion" if not is_lively(excursion) else None)
             frames = curve_frames(points)
             if problem is None and any(checker.collisions(frame) for frame in frames):
-                problem = "self-collision"
+                problem = "collision"
             if problem is None:
                 if turn is None:
                     from scipy.spatial.transform import Rotation

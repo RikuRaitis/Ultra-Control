@@ -3,13 +3,9 @@
 
 ## 1. Questions & ToDo (user only, Claude does not edit)
 
-Mechanical
-- Pen holder for other position (to make rotatin easier)
-- Model screw + handle (flat preferrably)
+"Rotate pen along line" is experimental setting and it´s not working perfectly yet. Biggest problem is that toolpath cannot be generated for various reasons. Can tou check with the nre VerticalHolder tool if you can generate any path for "involute-gear-20-teeth.dxf". If not what should we do to make it possible?
 
 When current task is done. Prepare clear step by step test plan for next robot/controller session. Target is to close all items in chapter 10.1, 10.2, 11.2, 11.3 and 11.4. Do as much testing by yourself as possible. Since feedback is now quite reliable you can rely into that, but if doubts I can take photos of the drawings (with ruler). 
-
-Speculate also this. I, pen plotter the rotation of pen doesn´t make difference when pen tip is round, but if the pen tip is square or other shape is would be beneficial to change pen rotation to be same relative to line that is beeing drawn. Meaning that pen angle (around it own vertical axis) would constantly change according the line direction. Would this be doable, and same time maintain the constant speed and avoid stops/pauses.
 
 ## 2. Issues (user only, Claude does not edit)
 
@@ -60,7 +56,7 @@ Safety stays as it is today: every path is checked before it is sent, Stop works
 | Controller | RC7M-VPG5/6CA-BP, part no. 410200-0590, serial 06N094, built 2011; software 3.300M |
 | Mini pendant | MP7/8E3P4, part no. 410100-1633 rev. 10; shows only an error code and level, no text |
 | Network | Controller at 192.168.1.101, b-CAP port 5007, WINCAPS port 4112 |
-| Pen | PenPlotter tool on the J6 flange; TCP and parts in `tools/PenPlotter/tool.json` |
+| Pen | HorizontalHolder or VerticalHolder on the J6 flange; TCP and parts in the tool's `tool.json` |
 
 ### 7.2 Controller and RobSlave
 
@@ -131,7 +127,7 @@ Safety stays as it is today: every path is checked before it is sent, Stop works
 - In Execute, only the jog step buttons (+10 / +1 / −1 / −10) move the robot straight away. Target edits wait for the move button (Simulate / Execute / Stop) under the tabs.
 - Pose buttons (Settings tab, Poses box) always use a PTP (joint) move: a linear move can't change the arm configuration.
 - Settings tab: Interpolation (PTP / Linear), Speed and Acceleration in % (always editable; for targets, Points, poses and Self-motion; the Plotter has its own), High path accuracy (sent once per connection when it changes).
-- The self-collision guard checks every path before it is sent. Arc and free-curve moves run only as part of a toolpath checked at Generate.
+- The self-collision guard checks every path before it is sent: the arm, the tool, and the ground (Z 0 mm in robot coordinates; since 2026-12-15, ⏳ not yet on the robot). The tool and links 2–6 may be at most 1 mm below it (the pen on the paper); an arm already lower may only move up. *Check the ground* (Plotter and Settings tabs, one setting), on by default; turn it off for paper below 0 mm. The Pen Z jog steps on the Plotter tab never check the ground, so the pen can always be lowered for Calibrate; everything else is still checked for them. Arc and free-curve moves run only as part of a toolpath checked at Generate.
 
 ### 7.6 Simulation, recordings and tools
 
@@ -144,8 +140,8 @@ Safety stays as it is today: every path is checked before it is sent, Stop works
   - `python -m denso_robot_ui.tools.robot_probe` `info`, `chain`, `rbs`, `record`: speed limited to 25%, moves to 60 mm; Ctrl+C sends MotionSkip.
   - `python -X utf8 -m denso_robot_ui.tools.robot_tool_check [--tool N] [--static | --go] [--offline J1,…,J6]`: T16, the pen as the controller's tool.
   - `python -X utf8 -m denso_robot_ui.tools.robot_pen_turn_check [--speed 1–20] [--direction x,y,z] [--go] [--offline J1,…,J6]`: T25, the pen's turn rate (three Move L from the arm's pose; the pen at least 30 mm above the paper).
-- **Tools:** a tool is a folder under `tools/` with `tool.json` (TCP, mounting, parts, tool box, parameters, formulas; format in `robot/tool.py`) and optional 3D files in mm (STL, OBJ, PLY). The Tool tab loads one and saves every edit to its `tool.json`. Each part with *Collision* on is a convex envelope for the self-collision guard and the way to the start; a tool without parts is its tool box. Formulas are plain arithmetic, never run as Python (`robot/tool.py` `evaluate`).
-  - `tools/PenPlotter`: QuickAdapter, PenHolder and Pen (Fusion 360 STL). The Pen part follows `pen_length` and `pen_diameter` by formulas (resting in the holder's 90° V-slot), the TCP is on the Pen.stl tip, and Calibrate moves the Pen part along the flange X. Current values: `tool.json`.
+- **Tools:** a tool is a folder under `tools/` with `tool.json` (TCP, mounting, orientation, parts, tool box, parameters, formulas; format in `robot/tool.py`) and optional 3D files in mm (STL, OBJ, PLY). The Tool tab lists them in a dropdown, with No tool, and saves every edit to its `tool.json`. Each part with *Collision* on is a convex envelope for the self-collision guard and the way to the start; a tool without parts is its tool box. Formulas are plain arithmetic, never run as Python (`robot/tool.py` `evaluate`).
+  - `tools/HorizontalHolder`, `tools/VerticalHolder` (2026-12-15, ⏳ not checked on the robot): new versions of PenPlotter, the first pen holder (removed 2026-12-15; in git history, with its calibration shift of −28.5 mm along the pen). HorizontalHolder is the default tool. The vertical pen points along the flange Z (Plotter pen axis: tool Z). Mounting Z is 0, not −5 as in PenPlotter: the new exports have the flange face at file X 0. Parameters as in PenPlotter (pen 140 mm, Ø11.13 mm); the Fusion pen is 150 mm, Ø10 mm. By formulas the pen rests in the 90° V-slot with its tip fixed, and the screw (HandleWithScrew) touches the pen: it moves out 1.207 mm per mm of diameter, 0 at Ø10. Diameter limits from the models: Ø6–19.5 mm horizontal, Ø7–19.5 mm vertical (below that the handle meets the holder). The TCP is on the pen's tip and Calibrate moves the pen part along the pen. Calibrate before plotting. QuickToolAdapter.stl is PenPlotter's QuickAdapter exported in the new coordinates: position 0 puts it in the same place on the flange.
   - `tools/TestTool`: no 3D files; a 40 × 40 × 100 mm tool box, TCP (0, 0, 100) mm.
 
 ### 7.7 Kinematics: where the arm's joint angles are computed
@@ -200,7 +196,7 @@ Terms follow industrial-robot (DENSO) and CNC / plotter usage. **Rule:** use the
 | Joint (J1–J6) | One robot axis; its position is an angle in degrees. |
 | Flange | The J6 mounting face where the tool is attached. |
 | TCP (tool center point) | The working point of the tool: here the pen tip. |
-| Tool | What is mounted on the flange: a folder under `tools/` (Tool tab: **Load…**), or **No tool** (TCP at the flange). Checked by the self-collision guard and drawn in the 3D view. |
+| Tool | What is mounted on the flange: a folder under `tools/`, or **No tool** (dropdown on the Tool tab) (TCP at the flange). Checked by the self-collision guard and drawn in the 3D view. |
 | Mounting | Position and rotation of the whole tool on the flange (rotations X, then Y, then Z). |
 | Part | One 3D file of a tool, with its own position, rotation, scale and *Collision*. |
 | Tool parameter | A tool's measurement (for example `pen_length`) used by name in formulas. |
@@ -243,7 +239,8 @@ Terms follow industrial-robot (DENSO) and CNC / plotter usage. **Rule:** use the
 | Skip unreachable lines | Plot only the reachable lines; the rest are *Skipped lines* (red in the 3D view). |
 | Command list | Every request a plot sends to the controller, in order, with its values. |
 | Self-motion | Joint motion that keeps the tool point in place (null-space motion). |
-| Orientation | Free / Tool Z down / Tool X down / Tool Y down: locks the tool orientation. |
+| Orientation | Free / Tool Z down / Tool X down / Tool Y down: locks the tool orientation. On the Tool tab it belongs to the tool (`tool.json`): the Plotter tab uses it as its pen axis, locked; Free leaves the pen axis to the Plotter tab. |
+| Ground | The plane Z 0 mm of the robot coordinates, part of the self-collision guard (*Check the ground*, Settings tab). |
 | Tilt limit | The largest angle the tool axis may lean from straight down. |
 | Time remaining | Plot / simulation progress from the plot time estimate. |
 | Simulate / Execute | The mode: only the target moves, or the robot moves. |
@@ -393,7 +390,7 @@ Working rules for Claude (and other coding agents). AGENTS.md points here.
 - Don't open a second b-CAP connection (refused; pendant error 601F).
 - Avoid heavy jobs on the PC while plotting.
 - End of session: motors off, RobSlave stopped, disconnect.
-- The PenPlotter tool model was checked with a ruler (2026-12-15): the pen tip matches; the holder reaches about 5 mm further down than its model, still about 30 mm above the pen tip. Read the dry run's lowest heights before `--go` when the tool or the pose changes a lot (tilted pen).
+- The new holders' models are not yet checked with a ruler on the robot (the old PenPlotter holder reached about 5 mm further down than its model, 2026-12-15). Read the dry run's lowest heights before `--go` when the tool or the pose changes a lot (tilted pen).
 
 ## 14. Controller errors seen
 

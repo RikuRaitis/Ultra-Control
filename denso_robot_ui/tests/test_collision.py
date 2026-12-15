@@ -331,6 +331,7 @@ class ToolBoxTests(unittest.TestCase):
     def setUpClass(cls):
         from denso_robot_ui.robot.collision import TOOL_BOX_MM
         cls.guard = SelfCollisionChecker(checker().model)
+        cls.guard.ground_check = False  # The default box reaches 3 mm past the pen tip (test_tool tests the ground).
         cls.default = dict(TOOL_BOX_MM)
 
     def tearDown(self):

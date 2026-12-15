@@ -3,7 +3,7 @@
 tool.json (lengths in mm, angles in degrees, all in the flange frame):
 
     {
-      "name": "PenPlotter",
+      "name": "HorizontalHolder",
       "tcp_mm": [76.9, 0.0, 23.0],
       "mounting": {"position_mm": [0, 0, 0], "rotation_deg": [90, 90, 0]},
       "parts": [{"file": "Pen.stl", "position_mm": [0, 0, 0], "rotation_deg": [0, 0, 0],
@@ -39,6 +39,12 @@ Optional (since 2026-12-14): the TCP on a part,
 point_mm is in the part file's own coordinates (mm); with "on" the TCP is that point where the
 part is placed (its scale, turn and position, the mounting and the calibration shift), so it
 follows the part's formulas and Calibrate (anchor_tcp_mm). Off, the TCP is tcp_mm as typed.
+
+Optional (since 2026-12-15): how the tool is held while it works,
+
+    "orientation": "Tool X down"
+
+one of ORIENTATIONS. The Plotter tab then uses that pen axis and locks it. Left out: free.
 """
 from __future__ import annotations
 
@@ -57,11 +63,12 @@ from .collision import TOOL_BOX_MM, tool_box_corners_mm
 
 REPO = Path(__file__).resolve().parents[2]
 TOOLS_DIR = REPO / "tools"
-DEFAULT_TOOL = TOOLS_DIR / "PenPlotter"
+DEFAULT_TOOL = TOOLS_DIR / "HorizontalHolder"
 TOOL_FILE = "tool.json"
 MESH_SUFFIXES = (".stl", ".obj", ".ply")
 PART_COLOR = "#9aa4ad"
 SCALE_RANGE = (0.01, 100.0)
+ORIENTATIONS = {"Tool X down": 0, "Tool Y down": 1, "Tool Z down": 2}  # tool.json orientation -> flange axis.
 # A part's values that can be computed by a formula: (key, Part attribute, axis).
 FIELDS = [(f"{what}_{axis}", attribute, index)
           for what, attribute in (("position", "position_mm"), ("rotation", "rotation_deg"), ("scale", "scale"))
@@ -195,6 +202,12 @@ class Tool:
     calibration_shift_mm: list = field(default_factory=lambda: [0.0, 0.0, 0.0])  # Flange frame.
     # The TCP on a part: {"part": file name, "point_mm": [x, y, z] in the file, "on": bool}, or None.
     tcp_anchor: dict | None = None
+    orientation: str | None = None  # ORIENTATIONS: the flange axis that points down; None: free.
+
+    @property
+    def down_axis(self):
+        """The flange axis (0-2) that points down while the tool works, or None when free."""
+        return ORIENTATIONS.get(self.orientation)
 
     def to_json(self):
         data = {
@@ -203,6 +216,8 @@ class Tool:
             "mounting": {"position_mm": [float(v) for v in self.mounting_position_mm],
                          "rotation_deg": [float(v) for v in self.mounting_rotation_deg]},
         }
+        if self.orientation:
+            data["orientation"] = self.orientation
         if self.parameters:
             data["parameters"] = [parameter.to_json() for parameter in self.parameters]
         data["parts"] = [part.to_json() for part in self.parts]
@@ -270,6 +285,15 @@ def mesh_files(folder):
                   key=lambda p: p.name.lower())
 
 
+def tool_folders(root=TOOLS_DIR):
+    """The tool folders under tools/ (with tool.json or 3D files), sorted by name."""
+    root = Path(root)
+    if not root.is_dir():
+        return []
+    return sorted((p for p in root.iterdir() if p.is_dir() and ((p / TOOL_FILE).is_file() or mesh_files(p))),
+                  key=lambda p: p.name.lower())
+
+
 def load_tool(folder):
     """Read a tool folder. A folder without tool.json gets one, with every 3D file in it as a
     part (no 3D files: a box). Raises ToolError."""
@@ -332,6 +356,9 @@ def load_tool(folder):
             raise ToolError("tcp_anchor part must be one of the tool's parts")
         anchor = {"part": anchor["part"], "point_mm": _triple(anchor.get("point_mm"), (0, 0, 0), "tcp_anchor point_mm"),
                   "on": bool(anchor.get("on", False))}
+    orientation = data.get("orientation") or None
+    if orientation is not None and (not isinstance(orientation, str) or orientation not in ORIENTATIONS):
+        raise ToolError(f"orientation must be one of {', '.join(ORIENTATIONS)}")
     box = data.get("box_mm") or {}
     if not isinstance(box, dict):
         raise ToolError("box_mm must be an object")
@@ -344,7 +371,7 @@ def load_tool(folder):
                 _triple(mounting.get("position_mm"), (0, 0, 0), "mounting position_mm"),
                 _triple(mounting.get("rotation_deg"), (0, 0, 0), "mounting rotation_deg"),
                 parts, box, parameters, calibration_part,
-                _triple(calibration.get("shift_mm"), (0, 0, 0), "calibration shift_mm"), anchor)
+                _triple(calibration.get("shift_mm"), (0, 0, 0), "calibration shift_mm"), anchor, orientation)
     apply_formulas(tool)  # Values computed from the parameters (a formula that fails keeps its value).
     tcp = anchor_tcp_mm(tool)
     if tcp is not None:
@@ -478,7 +505,7 @@ def folder_from_setting(value):
 
 
 def settings_tool():
-    """The tool the app loaded last (settings TOOL_PATH, else tools/PenPlotter), for scripts.
+    """The tool the app loaded last (settings TOOL_PATH, else DEFAULT_TOOL), for scripts.
     Raises ToolError, also when no tool is selected (TOOL_PATH "")."""
     from .. import config
     saved = getattr(config, "TOOL_PATH", None)

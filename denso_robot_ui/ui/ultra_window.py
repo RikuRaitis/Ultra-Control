@@ -109,6 +109,7 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
     # Continuous motion: following moves (target, previous target, speed, path, blend, via).
     queue_move_requested = Signal(object, object, float, str, object, object, object)
     move_requested = Signal(object, float, str)
+    ground_free_move_requested = Signal(object, float, str)  # A Pen Z jog step on the Plotter tab.
     halt_requested = Signal()
     shutdown_requested = Signal()
     collision_guard_requested = Signal(bool)
@@ -337,8 +338,16 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
             "links 1–4. A tool that lies wholly in front of the flange face can never reach the wrist."))
         self.tool_wrist_check.setChecked(bool(getattr(config, "COLLISION_TOOL_WRIST_CHECK", False)))
         self.tool_wrist_check.toggled.connect(self._tool_wrist_check_changed)
+        self.ground_check = QCheckBox(self.tr("Check the ground (Z 0 mm)"))
+        self.ground_check.setToolTip(self.tr(
+            "The self-collision guard also keeps the tool and links 2–6 above the ground, Z 0 mm in robot "
+            "coordinates (1 mm below is allowed, for a pen on the paper). Turn it off to lower the pen onto "
+            "paper below 0 mm, or for Calibrate when the pen is shorter than its model."))
+        self.ground_check.setChecked(bool(getattr(config, "COLLISION_GROUND_CHECK", True)))
+        self.ground_check.toggled.connect(self._ground_check_changed)
         g = box(self.tr("Self-collision"))
         g.addWidget(self.self_collision_guard, 0, 0, 1, 4); g.addWidget(self.tool_wrist_check, 1, 0, 1, 4)
+        g.addWidget(self.ground_check, 2, 0, 1, 4)
         g = box(self.tr("3D view"))
         g.addWidget(self.full_detail_robot, 0, 0, 1, 4)
         v.addWidget(self.poses_box); grids += self._pose_grids
@@ -354,6 +363,13 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         if hasattr(self, "plotter"):
             self.plotter.invalidate_track()
 
+    def _ground_check_changed(self, checked):
+        if self._collision_checker is not None:
+            self._collision_checker.ground_check = checked
+        self._schedule_collision_preview()
+        if hasattr(self, "plotter"):
+            self.plotter.invalidate_track()
+
     def tool_box_mm(self):
         """The tool box (TOOL_BOX_MM keys, mm) when it stands for the tool; None when the tool
         has 3D parts or the box has no volume."""
@@ -364,8 +380,9 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         return self.tool_tab.points_mm()
 
     def tool_key(self):
-        """Fingerprint of the tool's collision geometry and wrist check (toolpath cache)."""
-        return self.tool_tab.key() + ("+wrist" if self.tool_wrist_check.isChecked() else "")
+        """Fingerprint of the tool's collision geometry, wrist and ground check (toolpath cache)."""
+        return (self.tool_tab.key() + ("+wrist" if self.tool_wrist_check.isChecked() else "")
+                + ("+ground" if self.ground_check.isChecked() else ""))
 
     def tool_offset_mm(self):
         return [spin.value() for spin in self.tool_offset]
@@ -384,6 +401,7 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         self._show_actual_rows()
         self._schedule_points_view()
         if hasattr(self, "plotter"):
+            self.plotter.apply_tool_orientation()
             self.plotter.invalidate_track()
 
     def _joint_box(self):
@@ -582,6 +600,7 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
             try:
                 self._collision_checker = SelfCollisionChecker(self.robot_view.model)
                 self._collision_checker.tool_wrist_check = self.tool_wrist_check.isChecked()
+                self._collision_checker.ground_check = self.ground_check.isChecked()
                 self._collision_checker.set_tool_shapes(self.tool_tab.shapes_mm)
             except Exception as exc:
                 self._collision_setup_error = str(exc)
@@ -621,9 +640,13 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
             if self._collision_check_error:
                 text = f"Move blocked: collision check unavailable ({self._collision_check_error})"
             elif self._collision_pairs:
-                from ..robot.collision import pairs_text
+                from ..robot.collision import GROUND, pairs_text
                 pairs = pairs_text(self._collision_pairs)
-                text = f"Move blocked: possible self-collision ({pairs})"
+                ground = [pair for pair in self._collision_pairs if GROUND in pair]
+                kind = "collision" if len(ground) == len(self._collision_pairs) else "self-collision"
+                text = f"Move blocked: possible {kind} ({pairs})"
+                if ground:
+                    text += ". The ground is Z 0 mm (Settings tab: Check the ground)"
             else:
                 text = "Target envelopes clear; path checked before Move. Tool / surroundings excluded."
         else:
@@ -695,6 +718,7 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         self.high_path_accuracy.toggled.connect(self._path_accuracy_changed)
         self._path_accuracy_changed(self.high_path_accuracy.isChecked())
         self.move_requested.connect(self.worker.prepare_move, Qt.DirectConnection)
+        self.ground_free_move_requested.connect(self.worker.prepare_move, Qt.DirectConnection)
         self.blend_move_requested.connect(self.worker.prepare_move, Qt.DirectConnection)
         self.queue_move_requested.connect(self.worker.prepare_move, Qt.DirectConnection)
         self.blend_move_requested.connect(self.worker.move)
@@ -708,6 +732,7 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         self.robs_slave_requested.connect(worker.set_robs_slave)
         self.motor_requested.connect(worker.set_motors)
         self.move_requested.connect(worker.move)
+        self.ground_free_move_requested.connect(worker.move_ignoring_ground)
         self.halt_requested.connect(worker.halt)
         self.shutdown_requested.connect(worker.shutdown)
         worker.status.connect(self.set_status)
@@ -864,11 +889,12 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         else:
             self.execute_target()
 
-    def jog_step(self, row, step):
+    def jog_step(self, row, step, ignore_ground=False):
         """A jog step button (+10, +1, −1, −10 mm or °) on a joint or X/Y/Z row.
         Simulate: only the target moves.
         Execute: the robot moves by the step straight away, from where it is (the targets are first set to
-        the actual pose, so other unsent target changes are dropped)."""
+        the actual pose, so other unsent target changes are dropped).
+        `ignore_ground`: this step is not checked against the ground (Plotter tab, Pen Z)."""
         if self._sends_moves():
             if not self._robot_can_take("Jog step"):
                 return
@@ -888,7 +914,7 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
                              f"({ik.position_error * 1000:.1f} mm, {ik.orientation_error_deg:.1f}° off)",
                              logging.WARNING)
                 return
-            self._send_target("Jog step")
+            self._send_target("Jog step", ignore_ground=ignore_ground)
 
     def move_to_joints(self, joints, what):
         """Go to a joint pose (preset pose buttons). Simulate: the target travels there.
@@ -938,20 +964,25 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
             return False
         return True
 
-    def _send_target(self, what, path=None):
+    def _send_target(self, what, path=None, ignore_ground=False):
         self._flush_collision_preview()
-        if self.self_collision_guard.isChecked() and (self._collision_pairs or self._collision_check_error):
+        pairs = self._collision_pairs
+        if ignore_ground:
+            from ..robot.collision import GROUND
+            pairs = [pair for pair in pairs if GROUND not in pair]
+        if self.self_collision_guard.isChecked() and (pairs or self._collision_check_error):
             self.message(f"{what} not sent: {self.collision_status.text()}")
             return
-        self._request_move(tuple(s.value() for s in self.joint_spins), what, path)
+        self._request_move(tuple(s.value() for s in self.joint_spins), what, path, ignore_ground)
 
-    def _request_move(self, joints, what, path=None):
+    def _request_move(self, joints, what, path=None, ignore_ground=False):
         """Send a move to the robot with the Motion box's Speed and Interpolation (or `path`)."""
         path = path or self.path_type.currentData()
         LOG.info("%s: target %s, %s, speed %g%%", what, [round(j, 2) for j in joints], path, self.speed.value())
         self.move_pending = True
         self._update_controls()
-        self.move_requested.emit(joints, self.speed.value(), path)
+        request = self.ground_free_move_requested if ignore_ground else self.move_requested
+        request.emit(joints, self.speed.value(), path)
 
     def execute_target(self):
         if self.simulating():  # The targets show the simulation's pose (review 2026-12-14).
@@ -1182,6 +1213,7 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
             VIEW_MODE=self.robot_view.view_mode,
             VIEW_FULL_DETAIL_ROBOT=self.full_detail_robot.isChecked(),
             COLLISION_TOOL_WRIST_CHECK=self.tool_wrist_check.isChecked(),
+            COLLISION_GROUND_CHECK=self.ground_check.isChecked(),
             SELF_COLLISION_GUARD_ENABLED=self.self_collision_guard.isChecked(),
             TOOL_DOWN_AXIS=self.axis_down.currentIndex(),
             CARTESIAN_TARGET_AT_TOOL=self.cartesian_at_tool(),

@@ -4,7 +4,8 @@ The supplied URDF's collision mesh files are absent. Convex envelopes are built
 from the full visual meshes instead; they can reject clear poses near concave
 surfaces. Adjacent links share joints and are excluded. The tool (Tool tab,
 robot/tool.py) is one convex envelope per 3D part, or a box without parts;
-surroundings and the controller's actual trajectory are not modelled: joint moves
+the ground is the plane Z = 0 of the robot base; other surroundings and the
+controller's actual trajectory are not modelled: joint moves
 are sampled as joint interpolation, linear moves as a straight J6-flange line.
 """
 from dataclasses import dataclass
@@ -15,6 +16,9 @@ import numpy as np
 from .motion import MotionRejected
 
 TOOL_LINK = "tool0"  # The flange frame; the tool box is fixed to it.
+GROUND = "ground"  # The plane Z = 0 of the robot base, in collision pairs.
+GROUND_TOLERANCE_M = 0.001  # The pen tip touches paper lying on the ground: this much below is allowed.
+GROUND_FREE_LINKS = {"base_link", "link1"}  # They stand on the ground and never come nearer.
 # Tool box defaults (mm, flange frame; the pen points along +X): from the flange axis 90 mm
 # back (X up) and 80 mm towards the pen tip (X down), 50 mm wide (Y, centred), 60 mm out
 # from the flange face (Z); moved by the x/y/z offsets. User's pen holder, 2026-12-11.
@@ -92,6 +96,7 @@ class SelfCollisionChecker:
         self.tool_box_mm = None
         self.tool_shapes_mm = []
         self.tool_wrist_check = False
+        self.ground_check = True  # Settings tab.
         self._geometry = (self.boxes, self._pairs(self.boxes))
 
     def _pairs(self, boxes, skip=()):
@@ -136,7 +141,23 @@ class SelfCollisionChecker:
         self.tool_shapes_mm = [np.asarray(shape, float) for shape in shapes_mm]
         self._geometry = (boxes, self._pairs(boxes, skip))
 
-    def collisions(self, joints):
+    def ground_depths(self, joints):
+        """{link: how far (m) it reaches below the ground}, for links below it."""
+        poses = self.model.forward_kinematics(self._joint_dict(np.asarray(joints, dtype=float)))
+        depths = {}
+        for box in self._geometry[0]:
+            if box.link in GROUND_FREE_LINKS:
+                continue
+            pose = poses[box.link]
+            depth = -float((box.vertices @ pose[2, :3]).min() + pose[2, 3])
+            if depth > 0:
+                depths[box.link] = max(depth, depths.get(box.link, 0.0))
+        return depths
+
+    def collisions(self, joints, ground_allowed=None, ground=True):
+        """Colliding pairs (link, link) at a pose, the ground as GROUND. `ground_allowed`
+        (ground_depths) lets links be that deep: an arm already too low may move up. `ground`
+        False leaves the ground out of this check."""
         angles = np.asarray(joints, dtype=float)
         if angles.shape != (6,) or not np.isfinite(angles).all():
             raise ValueError("Self-collision check requires six finite joint angles")
@@ -184,6 +205,11 @@ class SelfCollisionChecker:
                 collisions.add((envelopes[a].link, envelopes[b].link))
             elif result.status != 2:
                 raise ValueError("Self-collision geometry check could not be completed")
+        if self.ground_check and ground:
+            allowed = ground_allowed or {}
+            for link, depth in self.ground_depths(angles).items():
+                if depth > max(GROUND_TOLERANCE_M, allowed.get(link, 0.0) + 1e-6):
+                    collisions.add((GROUND, link))
         return tuple(sorted(collisions))
 
     def _joint_dict(self, joints):
@@ -230,7 +256,8 @@ class SelfCollisionChecker:
     linear_step_m = 0.002
     max_linear_joint_step_deg = 5.0
 
-    def validate_path(self, current, target, cancelled=lambda: False, path="joint"):
+    def validate_path(self, current, target, cancelled=lambda: False, path="joint", ground=True):
+        """Raise MotionRejected when the path collides; `ground` False leaves the ground out."""
         start, end = np.asarray(current[:6], dtype=float), np.asarray(target, dtype=float)
         if start.shape != (6,) or end.shape != (6,) or not np.isfinite([start, end]).all():
             raise MotionRejected("Self-collision check requires six finite joint angles")
@@ -244,11 +271,13 @@ class SelfCollisionChecker:
         else:
             steps = max(1, int(np.ceil(np.max(np.abs(end - start)) / self.step_deg)))
             checks += [(index / steps, start + (end - start) * (index / steps)) for index in range(1, steps)]
+        ground_allowed = self.ground_depths(start) if self.ground_check and ground else None
         for fraction, joints in checks:
             if cancelled():
                 raise MotionRejected("Move cancelled during self-collision check")
-            collisions = self.collisions(joints)
+            # The target must be clear; on the way no link goes deeper than it is now.
+            collisions = self.collisions(joints, None if fraction == 1 else ground_allowed, ground)
             if collisions:
-                pairs = ", ".join(f"{a} / {b}" for a, b in collisions)
+                pairs = pairs_text(collisions)
                 location = "target" if fraction == 1 else "current pose" if fraction == 0 else f"path at {fraction:.0%}"
                 raise MotionRejected(f"Self-collision guard: {pairs} overlap at {location}")

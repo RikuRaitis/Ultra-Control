@@ -102,7 +102,7 @@ class PlanningTests(unittest.TestCase):
         with patch.object(self.checker, "collisions", return_value=(("link1", "link4"),)):
             with self.assertRaises(sm.SelfMotionError) as raised:
                 sm.plan_step(self.model, self.checker, seed, tcp, OFFSET, 2, 30.0, np.random.default_rng(1), LIMITS)
-        self.assertIn("self-collision", str(raised.exception))
+        self.assertIn("collision", str(raised.exception))
         tight = [(-3.0, 3.0)] * 6  # Margins leave no room.
         with self.assertRaises(sm.SelfMotionError) as raised:
             sm.plan_step(self.model, self.checker, seed, tcp, OFFSET, 2, 30.0, np.random.default_rng(1), tight)

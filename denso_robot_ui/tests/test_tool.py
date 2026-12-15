@@ -17,12 +17,13 @@ from PySide6.QtWidgets import QApplication
 from denso_robot_ui import config
 from denso_robot_ui.robot.collision import TOOL_BOX_MM, SelfCollisionChecker
 from denso_robot_ui.robot.mock_client import MockRobotClient
+from denso_robot_ui.robot.motion import MotionRejected
 from denso_robot_ui.robot.tool import (DEFAULT_TOOL, FormulaError, anchor_tcp_mm, Parameter, Part, Tool, ToolError,
-                                       apply_formulas, collision_shapes_mm, evaluate, load_tool, path_setting,
+                                       apply_formulas, collision_shapes_mm, evaluate, load_tool, path_setting, tool_folders,
                                        placement_matrix, save_tool, tool_meshes)
 from denso_robot_ui.tests import make_test_tool
 from denso_robot_ui.ui.robot_model import VP6242Model
-from denso_robot_ui.ui.tool_tab import ToolTab
+from denso_robot_ui.ui.tool_tab import ToolTab, short_names
 from denso_robot_ui.ui.ultra_window import UltraWindow
 
 PLOTTING = [-4.7, 96.5, 66.6, 10.8, 95.0, -176.9]  # Pen down on the paper, wrist bent 95°.
@@ -95,13 +96,14 @@ class ToolFolderTests(unittest.TestCase):
         self.assertEqual(collision_shapes_mm(Tool(self.folder, "Flat", box_mm={**TOOL_BOX_MM, "z": 0}), []), [])
 
     def test_path_setting_is_relative_inside_the_repository(self):
-        self.assertEqual(path_setting(DEFAULT_TOOL), "tools/PenPlotter")
+        self.assertEqual(path_setting(DEFAULT_TOOL), "tools/HorizontalHolder")
         self.assertEqual(path_setting(self.folder), str(self.folder.resolve()))
 
     def test_the_shipped_tools_load(self):
-        pen = load_tool(DEFAULT_TOOL)
-        self.assertEqual(len(tool_meshes(pen)), 3)
-        self.assertEqual(len(collision_shapes_mm(pen, tool_meshes(pen))), 3)
+        for name, parts in (("HorizontalHolder", 7), ("VerticalHolder", 9)):
+            pen = load_tool(DEFAULT_TOOL.parent / name)
+            self.assertEqual(len(tool_meshes(pen)), parts)
+            self.assertIsNotNone(pen.down_axis)
         test = load_tool(DEFAULT_TOOL.parent / "TestTool")
         self.assertEqual((test.parts, len(collision_shapes_mm(test, []))), ([], 1))
 
@@ -175,15 +177,15 @@ class FormulaTests(unittest.TestCase):
             load_tool(folder)
 
     def test_pen_model_follows_its_length_and_diameter(self):
-        """The pen-length and V-slot formulas on PenPlotter's Pen.stl (copied: the user edits the
+        """The pen-length and V-slot formulas on HorizontalHolder's pen (copied: the user edits the
         tool's own tool.json, so the test keeps its own formulas)."""
         import shutil
         folder = Path(tempfile.mkdtemp(prefix="tool_test_"))
-        shutil.copy(DEFAULT_TOOL / "Pen.stl", folder / "Pen.stl")
+        shutil.copy(DEFAULT_TOOL / "HorizontalHolder_QuickToolPost_Pen_1_Pen.stl", folder / "Pen.stl")
         formulas = {
-            "position_x": "-20.30 - pen_diameter / 2 / sin(radians(45)) + 27.38 * pen_diameter / 10",
-            "position_y": "98.5 * (1 - pen_length / 170)",
-            "scale_x": "pen_diameter / 10", "scale_y": "pen_length / 170", "scale_z": "pen_diameter / 10"}
+            "position_x": "-15.298 - pen_diameter / 2 / sin(radians(45)) + 22.369 * pen_diameter / 10",
+            "position_y": "98.5 * (1 - pen_length / 150)",
+            "scale_x": "pen_diameter / 10", "scale_y": "pen_length / 150", "scale_z": "pen_diameter / 10"}
 
         def pen(length, diameter):
             tool = Tool(folder, "Pen", parts=[Part("Pen.stl", formulas={
@@ -195,15 +197,15 @@ class FormulaTests(unittest.TestCase):
         def size(vertices):
             return vertices.max(axis=0) - vertices.min(axis=0)
 
-        base, other = pen(170, 10), pen(140, 20)
-        np.testing.assert_allclose(size(base), [10.0, 170.0, 10.0], atol=0.1)  # Faceted round pen.
+        base, other = pen(150, 10), pen(140, 20)
+        np.testing.assert_allclose(size(base), [10.0, 150.0, 10.0], atol=0.1)  # Faceted round pen.
         np.testing.assert_allclose(size(other), [20.0, 140.0, 20.0], atol=0.1)
         self.assertAlmostEqual(other[:, 1].max(), base[:, 1].max(), places=6)  # The tip stays.
         # In the 90° V-slot (opening towards file −X) a 10 mm thicker pen sits 10 / 2 / sin 45° further out.
         centre = lambda v: (v[:, 0].max() + v[:, 0].min()) / 2
         self.assertAlmostEqual(centre(base) - centre(other), 10 / 2 / np.sin(np.radians(45)), places=2)
-        # Resting in PenHolder's V (apex at file X −20.30): Ø10 as in the Fusion export.
-        self.assertAlmostEqual(centre(base), -20.30 - 5 / np.sin(np.radians(45)), delta=0.05)
+        # Resting in PenHolder's V (apex at file X −15.298): Ø10 as in the Fusion export.
+        self.assertAlmostEqual(centre(base), -15.298 - 5 / np.sin(np.radians(45)), delta=0.05)
         self.assertAlmostEqual(base[:, 1].max(), 98.5, places=6)
 
 
@@ -217,6 +219,32 @@ class ToolCollisionTests(unittest.TestCase):
 
     def tearDown(self):
         self.guard.set_tool_shapes([])
+
+    def test_ground(self):
+        """Z 0 of the base: touching is allowed, deeper is not; an arm already too low may move up."""
+        guard, model = self.guard, self.guard.model
+        down = np.diag([-1.0, 1.0, -1.0])  # Flange Z straight down.
+
+        def pose(tip_mm, seed=(0, 30, 90, 0, 60, 0)):
+            q, error, turn = model.solve_flange_pose(np.array(seed, float), np.array([0.35, 0, 0.15 + tip_mm / 1000]), down)
+            self.assertLess(error, 1e-4)
+            return q
+
+        guard.set_tool_shapes([np.array([[x, y, z] for x in (-5, 5) for y in (-5, 5) for z in (0, 150)], float)])
+        ground = (("ground", "tool0"),)
+        self.assertEqual(guard.collisions(pose(0)), ())
+        self.assertEqual(guard.collisions(pose(-0.8)), ())
+        self.assertEqual(guard.collisions(pose(-2)), ground)
+        guard.validate_path(pose(-20), pose(10), path="linear")  # Up and out.
+        guard.validate_path(pose(-20), pose(10))
+        for target in (-25, -10):
+            with self.assertRaisesRegex(MotionRejected, "ground / tool"):
+                guard.validate_path(pose(10), pose(target), path="linear")
+        guard.ground_check = False
+        try:
+            self.assertEqual(guard.collisions(pose(-20)), ())
+        finally:
+            guard.ground_check = True
 
     def check(self, *parts):
         tool = Tool(self.folder, "T", parts=list(parts))
@@ -259,7 +287,7 @@ class ToolTabTests(unittest.TestCase):
 
     def test_model_tool_is_shown_and_checked(self):
         window, view = self.window, self.window.robot_view
-        self.assertEqual(self.tab.name_label.text(), "Model tool")
+        self.assertEqual(self.tab.tool.name, "Model tool")
         self.assertEqual(window.tool_offset_mm(), [100.0, 0.0, 30.0])
         self.assertEqual([len(items) for items in view.tool_part_items], [2, 2])  # Live and target.
         self.assertIsNone(view.tool_box_corners)
@@ -277,7 +305,7 @@ class ToolTabTests(unittest.TestCase):
     def test_part_edits_move_the_part_and_reach_the_checker(self):
         window = self.window
         guard = window.collision_checker()
-        self.tab.parts.setCurrentRow(1)  # pen.stl
+        self.tab.select_part(1)  # pen.stl
         before = window.tool_points_mm()[:, 0].max()
         self.tab.part_scale[0].setValue(2.0)  # A longer pen: 0..200 mm along X.
         self.assertAlmostEqual(window.tool_points_mm()[:, 0].max(), 200.0)
@@ -293,7 +321,7 @@ class ToolTabTests(unittest.TestCase):
     def test_edits_are_saved_to_the_tool(self):
         with patch.object(ToolTab, "AUTOSAVE", True):
             self.window.tool_offset[0].setValue(110.0)
-            self.tab.parts.setCurrentRow(1)
+            self.tab.select_part(1)
             self.tab.part_rotation[2].setValue(15.0)
             saved = lambda: json.loads((self.folder / "tool.json").read_text(encoding="utf-8"))
             deadline = time.monotonic() + 3
@@ -305,7 +333,7 @@ class ToolTabTests(unittest.TestCase):
     def test_load_a_box_tool_and_a_bad_folder(self):
         window, view = self.window, self.window.robot_view
         self.assertTrue(self.tab.load(self.box_tool))
-        self.assertEqual(self.tab.name_label.text(), "Box tool")
+        self.assertEqual(self.tab.tool.name, "Box tool")
         self.assertEqual(window.tool_offset_mm(), [0.0, 0.0, 80.0])
         np.testing.assert_allclose(view.tool_offset, [0.0, 0.0, 0.08])
         self.assertEqual([len(items) for items in view.tool_part_items], [0, 0])
@@ -316,13 +344,13 @@ class ToolTabTests(unittest.TestCase):
         self.assertEqual(window.tool_tab.path_setting(), str(self.box_tool.resolve()))
         self.assertFalse(self.tab.load(self.folder / "missing"))
         self.assertIn("Tool not loaded", self.tab.status.text())
-        self.assertEqual(self.tab.name_label.text(), "Box tool")  # Unchanged.
+        self.assertEqual(self.tab.tool.name, "Box tool")  # Unchanged.
 
     def test_no_tool(self):
         window, view = self.window, self.window.robot_view
         guard = window.collision_checker()
         self.tab.select_none()
-        self.assertEqual(self.tab.name_label.text(), "No tool")
+        self.assertEqual(self.tab.tool.name, "No tool")
         self.assertEqual(window.tool_offset_mm(), [0.0, 0.0, 0.0])  # The TCP is the flange.
         np.testing.assert_allclose(view.tool_offset, [0.0, 0.0, 0.0])
         self.assertEqual([len(items) for items in view.tool_part_items], [0, 0])
@@ -331,7 +359,7 @@ class ToolTabTests(unittest.TestCase):
         self.assertIsNone(window.tool_points_mm())
         self.assertEqual(guard.tool_shapes_mm, [])
         self.assertTrue(self.tab.body.isHidden())
-        self.assertFalse(self.tab.none_button.isEnabled())
+        self.assertEqual(self.tab.tool_select.currentText(), "No tool")
         self.assertEqual(self.tab.path_setting(), "")
         with patch.object(config, "save_settings") as save:
             window.save_settings()
@@ -339,6 +367,95 @@ class ToolTabTests(unittest.TestCase):
         self.assertTrue(self.tab.load(self.folder))  # And back.
         self.assertFalse(self.tab.body.isHidden())
         self.assertEqual(len(guard.tool_shapes_mm), 2)
+
+    def test_part_tabs_show_adjusted_parts_first(self):
+        tab, parts = self.tab, self.tab.parts
+        labels = lambda: [parts.tabText(i) for i in range(parts.count())]
+        self.assertEqual((labels(), parts.adjusted), (["holder", "pen"], set()))
+        tab.select_part(1)
+        tab.part_position[0].setValue(5.0)
+        self.assertEqual(parts.adjusted, {1})  # Coloured at once.
+        self.assertEqual((labels(), tab.current_part()), (["holder", "pen"], 1))  # Not moved while edited.
+        tab.save_now()
+        self.assertTrue(tab.load(self.folder))
+        self.assertEqual((labels(), tab.current_part(), parts.adjusted), (["pen", "holder"], 1, {0}))
+        self.assertEqual(tab.part_position[0].value(), 5.0)
+        parts.setCurrentIndex(1)
+        self.assertEqual((tab.current_part(), tab.part_position[0].value()), (0, 0.0))
+        tab.select_part(1)
+        tab.part_position[0].setValue(0.0)
+        self.assertEqual(parts.adjusted, set())
+        self.assertEqual(short_names(["A_B_Pen.stl", "A_C_Pen.stl", "A_Lock.stl"]), ["A_B_Pen", "A_C_Pen", "Lock"])
+
+    def test_tool_list(self):
+        """The tool folders and No tool in a list; the loaded tool is selected."""
+        tab, loaded = self.tab, self.folder.resolve()
+        root = Path(tempfile.mkdtemp(prefix="tools_"))
+        good = make_test_tool("Good", folder=root / "Good").resolve()
+        bad = root.resolve() / "Bad"
+        bad.mkdir(); (bad / "tool.json").write_text("not json", encoding="utf-8")
+        (root / "Empty").mkdir()  # No tool.json or 3D file: not a tool.
+        with patch("denso_robot_ui.ui.tool_tab.tool_folders", lambda: tool_folders(root.resolve())):
+            tab.refresh_tools()
+            self.assertEqual(tab.tool_choices, [bad, good, loaded, None])
+            self.assertEqual(tab.tool_choices[tab.tool_select.currentIndex()], loaded)
+            tab.tool_select.setCurrentIndex(tab.tool_choices.index(good))
+            self.assertEqual(tab.tool.folder, good)
+            self.assertEqual(tab.tool_choices[tab.tool_select.currentIndex()], good)
+            tab.tool_select.setCurrentIndex(tab.tool_choices.index(bad))  # Cannot be read: the loaded tool stays selected.
+            self.assertEqual(tab.tool.folder, good)
+            self.assertEqual(tab.tool_choices[tab.tool_select.currentIndex()], good)
+            self.assertIn("Tool not loaded", tab.status.text())
+            tab.tool_select.setCurrentIndex(tab.tool_choices.index(None))
+            self.assertIsNone(tab.tool.folder)
+
+    def test_orientation_sets_and_locks_the_pen_axis(self):
+        tab, pen_axis = self.tab, self.window.plotter.pen_axis
+        self.assertTrue(pen_axis.isEnabled())  # Free: chosen on the Plotter tab.
+        for text, axis in (("Tool Y down", 1), ("Tool X down", 0)):
+            tab.orientation.setCurrentIndex(tab.orientation.findData(text))
+            self.assertEqual((pen_axis.currentData(), pen_axis.isEnabled()), (axis, False))
+        tab.save_now()
+        self.assertEqual(load_tool(self.folder).orientation, "Tool X down")
+        self.assertTrue(tab.load(self.box_tool))  # Free: the pen axis stays and can be changed.
+        self.assertEqual((pen_axis.currentData(), pen_axis.isEnabled()), (0, True))
+        pen_axis.setCurrentIndex(pen_axis.findData(2))
+        self.assertTrue(tab.load(self.folder))
+        self.assertEqual((pen_axis.currentData(), pen_axis.isEnabled()), (0, False))
+        with patch.object(config, "TOOL_PATH", str(self.folder), create=True):  # Also at start.
+            window = UltraWindow(MockRobotClient(), mock=True)
+        try:
+            self.assertFalse(window.plotter.pen_axis.isEnabled())
+            self.assertEqual(window.plotter.pen_axis.currentData(), 0)
+        finally:
+            window.close()
+            deadline = time.monotonic() + 5
+            while window.thread.isRunning() and time.monotonic() < deadline:
+                QTest.qWait(10)
+        data = json.loads((self.folder / "tool.json").read_text(encoding="utf-8"))
+        data["orientation"] = "Up"
+        (self.folder / "tool.json").write_text(json.dumps(data), encoding="utf-8")
+        with self.assertRaises(ToolError):
+            load_tool(self.folder)
+
+    def test_ground_check_setting(self):
+        window = self.window
+        with patch.object(config, "COLLISION_GROUND_CHECK", True, create=True):
+            window.ground_check.setChecked(True)
+        guard = window.collision_checker()
+        self.assertTrue(guard.ground_check)
+        window._copy_joint_targets([0, 105, 60, 0, 15, 0])  # The arm down at the ground.
+        window._refresh_collision_preview()
+        self.assertIn("ground", window.collision_status.text())
+        key = window.tool_key()
+        window.ground_check.setChecked(False)
+        self.assertFalse(guard.ground_check)
+        self.assertNotEqual(window.tool_key(), key)
+        window._refresh_collision_preview()
+        self.assertNotIn("ground", window.collision_status.text())
+        with patch.object(config, "save_settings") as save:
+            window.save_settings()
+        self.assertIs(save.call_args.kwargs["COLLISION_GROUND_CHECK"], False)
 
     def test_wrist_check_setting(self):
         window = self.window
@@ -358,7 +475,7 @@ class ToolTabTests(unittest.TestCase):
         with patch.object(config, "TOOL_PATH", "", create=True):
             window = UltraWindow(MockRobotClient(), mock=True)
         try:
-            self.assertEqual(window.tool_tab.name_label.text(), "No tool")
+            self.assertEqual(window.tool_tab.tool.name, "No tool")
             self.assertIsNone(window.tool_points_mm())
         finally:
             window.close()
@@ -381,7 +498,7 @@ class ToolTabTests(unittest.TestCase):
         for column, text in ((0, "pen_length"), (1, "200"), (3, "50"), (4, "250")):
             table.item(0, column).setText(text)
         self.assertEqual(tab.tool.parameters[0].name, "pen_length")
-        tab.parts.setCurrentRow(1)  # pen.stl: 0..100 mm along X.
+        tab.select_part(1)  # pen.stl: 0..100 mm along X.
         tab.formula_edits["scale_x"].setText("pen_length / 100")
         tab.formula_edits["scale_x"].textEdited.emit("pen_length / 100")
         tab.formula_checks["scale_x"].setChecked(True)
@@ -414,7 +531,7 @@ class ToolTabTests(unittest.TestCase):
         self.assertFalse(tab.tcp[0].isEnabled())
         self.assertEqual(window.tool_offset_mm(), [100.0, 0.0, 30.0])
         self.assertAlmostEqual(window.robot_view.tool_offset[0], 0.1)  # The 3D view's TCP (m).
-        tab.parts.setCurrentRow(1)
+        tab.select_part(1)
         tab.part_position[2].setValue(-5.0)
         self.assertEqual(window.tool_offset_mm(), [100.0, 0.0, 25.0])
         self.assertIn("Moved by Calibrate", tab.calibrate_blocked())

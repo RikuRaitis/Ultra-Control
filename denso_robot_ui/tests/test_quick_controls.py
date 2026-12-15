@@ -80,6 +80,34 @@ class QuickControlTests(unittest.TestCase):
         self.wait_for(lambda: not window.move_pending and abs(window.snapshot.joints[0] - (actual[0] + 1)) < 0.05)
         self.assertAlmostEqual(window.snapshot.joints[1], actual[1], places=1)
 
+    def test_only_the_plotters_pen_z_steps_ignore_the_ground(self):
+        window, plotter = self.window, self.window.plotter
+        self.assertEqual(plotter.ground_check.isChecked(), window.ground_check.isChecked())
+        plotter.ground_check.setChecked(False)
+        self.assertFalse(window.ground_check.isChecked())  # One setting, shown twice.
+        window.ground_check.setChecked(True)
+        self.assertTrue(plotter.ground_check.isChecked())
+        window.self_collision_guard.setChecked(True)
+        window.collision_checker().set_tool_shapes([])
+        self.connect()
+        window.execute_mode.setChecked(True)
+        self.wait_for(lambda: window._can_run)
+        sent = {"checked": [], "ground free": []}
+        window.move_requested.connect(lambda *args: sent["checked"].append(args))
+        window.ground_free_move_requested.connect(lambda *args: sent["ground free"].append(args))
+        z = lambda: window.robot_view.model.tcp_pose(
+            dict(zip([f"joint{i}" for i in range(1, 7)], window.snapshot.joints)), window.robot_view.tool_offset)[2, 3] * 1000
+        checker, start = window.collision_checker(), z()
+        # A ground that the arm is already below: only the ground stands in the way.
+        with patch.object(checker, "ground_depths", lambda joints: {"link6": 0.005 - 0.0001 * joints[1]}):
+            window.xyz_rows[2].step_buttons[2].click()  # -1 mm on the Angles & target tab.
+            self.assertEqual(sent, {"checked": [], "ground free": []})
+            self.assertTrue(any("ground" in m and "not sent" in m for m in window.recent_messages))
+            plotter.pen_row.step_buttons[2].click()  # -1 mm on the Plotter tab.
+            self.assertEqual((len(sent["checked"]), len(sent["ground free"])), (0, 1))
+            self.wait_for(lambda: not window.move_pending and z() < start - 0.5)
+        self.assertFalse(window.worker._ignore_ground)  # For that move only.
+
     def test_xyz_jog_step_without_an_exact_pose_is_not_sent_in_execute(self):
         """Review 2026-12-14: near the edge of reach the closest IK pose was sent at once."""
         from types import SimpleNamespace
