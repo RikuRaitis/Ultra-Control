@@ -10,6 +10,7 @@ starts, chains and stops."""
 from __future__ import annotations
 import logging
 import math
+from concurrent.futures import ProcessPoolExecutor
 import numpy as np
 from PySide6.QtCore import QCoreApplication, QTimer
 from PySide6.QtWidgets import QComboBox, QDoubleSpinBox, QGridLayout, QGroupBox, QLabel, QPushButton, QVBoxLayout, QWidget
@@ -44,6 +45,8 @@ FREE_TURN_DEG = 45.0          # Orientation Free: largest random turn of one ste
 STEP_KEYS = 4                 # Random orientations one step turns through (fewer if no path is found).
 CURVE_STEP_DEG = 3.0          # Turn between the free curve's points (pen tip solved at each).
 MAX_CURVE_POINTS = 200        # The RC7 takes at most 200 points per free curve.
+PLAN_POLL_MS = 20             # How often the planning thread's result is looked for.
+STEPS_AHEAD = 2               # Execute: steps planned beyond the running one.
 
 
 class SelfMotionError(ValueError):
@@ -122,21 +125,24 @@ def waypoints(model, seed, tcp, offset, target_rotation, max_turn_deg=MAX_TURN_D
     return points
 
 
-def smooth_waypoints(model, seed, tcp, offset, keys, step_deg=CURVE_STEP_DEG):
+def smooth_waypoints(model, seed, tcp, offset, keys, step_deg=CURVE_STEP_DEG, lead=None):
     """Joint waypoints from `seed` along a smooth turn (rotation spline, even angular speed)
     through the orientations `keys` (3x3 each), the pen tip fixed at `tcp`, one every
-    `step_deg` of turn at most. Raises SelfMotionError as waypoints()."""
+    `step_deg` of turn at most. `lead` (3x3): the orientation just before `seed` on the step
+    before, so the turn starts the way that one ended (steps run on without a corner).
+    Raises SelfMotionError as waypoints()."""
     from scipy.spatial.transform import Rotation, RotationSpline
     seed = np.asarray(seed, float)[:6]
     start = model.tcp_pose(dict(zip(NAMES, seed)))[:3, :3]
-    rotations = Rotation.from_matrix([start] + [np.asarray(k, float) for k in keys])
+    leading = [] if lead is None else [np.asarray(lead, float)]
+    rotations = Rotation.from_matrix(leading + [start] + [np.asarray(k, float) for k in keys])
     turns = [math.degrees((a.inv() * b).magnitude()) for a, b in zip(rotations[:-1], rotations[1:])]
-    if max(turns) > MAX_TURN_DEG + 1e-6:
+    if max(turns[len(leading):]) > MAX_TURN_DEG + 1e-6:
         raise SelfMotionError("the turn is too large")
     times = np.concatenate([[0.0], np.cumsum(np.maximum(turns, 1e-3))])
     spline = RotationSpline(times, rotations)
-    # Dense samples, then points evenly spaced in turn (the spline's speed varies a little).
-    dense = np.linspace(0.0, times[-1], 40 * len(keys) + 1)
+    # Dense samples from the seed on, then points evenly spaced in turn (the spline's speed varies a little).
+    dense = np.linspace(times[len(leading)], times[-1], 40 * len(keys) + 1)
     rotated = spline(dense)
     along = np.concatenate([[0.0], np.cumsum(np.degrees((rotated[:-1].inv() * rotated[1:]).magnitude()))])
     count = max(1, math.ceil(along[-1] / step_deg))
@@ -176,11 +182,11 @@ def is_lively(change):
 
 
 def plan_step(model, checker, seed, tcp, offset, axis, tilt_limit_deg, rng, limits,
-              joint_speed_deg_s=180.0, linear_speed_mm_s=10.0, keys=STEP_KEYS):
+              joint_speed_deg_s=180.0, linear_speed_mm_s=10.0, keys=STEP_KEYS, lead=None):
     """Plan one step: up to `keys` random orientations inside the tilt cone, each a moderate
     turn from the one before, and the smooth turn through them (smooth_waypoints). `axis`
     None is Orientation Free: random turns about any axis, no tilt cone. Fewer orientations
-    are tried when no path through `keys` is found.
+    are tried when no path through `keys` is found. `lead`: see smooth_waypoints.
     Returns (waypoints, planned): the joint waypoints (the first is `seed`; the free curve's
     points) and the Simulate plan [(frames, seconds)], one move eased in and out once.
     Raises SelfMotionError when MAX_DRAWS random draws all fail (no solution, joint-limit or J5
@@ -205,7 +211,7 @@ def plan_step(model, checker, seed, tcp, offset, axis, tilt_limit_deg, rng, limi
                         raise SelfMotionError("the turn is too long for one free curve")
                     turn = None
                 else:
-                    points, turn = smooth_waypoints(model, seed, tcp, offset, chain)
+                    points, turn = smooth_waypoints(model, seed, tcp, offset, chain, lead=lead)
             except SelfMotionError as exc:
                 reasons[str(exc)] = reasons.get(str(exc), 0) + 1
                 continue
@@ -245,6 +251,33 @@ def step_seconds(model, points, turn_deg, joint_speed_deg_s, linear_speed_mm_s):
                along / max(joint_speed_deg_s, 1e-6))
 
 
+_PLANNER = {}  # In the planning process: the robot model and checker, built once.
+
+
+def plan_in_process(job):
+    """The planning process (2026-12-16): planning runs beside the window instead of sharing
+    Python's lock with it (a thread took about 20 s a step under QTest.qWait, which holds the
+    lock; the app's own event loop would leave it less starved, but still slower): plan_step with a model and a self-collision checker of
+    its own, built on the first job and kept. Returns plan_step's (waypoints, planned)."""
+    from ..robot.collision import SelfCollisionChecker
+    from .robot_model import VP6242Model
+    if _PLANNER.get("urdf") != job["urdf"]:
+        _PLANNER.clear()
+        _PLANNER.update(urdf=job["urdf"], model=VP6242Model(job["urdf"]))
+    model = _PLANNER["model"]
+    if job.get("warm_up"):
+        return None
+    spec = (job["wrist_check"], job["ground_check"], repr(job["shapes"]))
+    if _PLANNER.get("spec") != spec:
+        checker = SelfCollisionChecker(model)
+        checker.tool_wrist_check, checker.ground_check = job["wrist_check"], job["ground_check"]
+        checker.set_tool_shapes(job["shapes"])
+        _PLANNER.update(spec=spec, checker=checker)
+    return plan_step(model, _PLANNER["checker"], job["seed"], job["tcp"], job["offset"], job["axis"], job["tilt"],
+                     np.random.default_rng(job["rng_seed"]), job["limits"], job["joint_speed"], job["linear_speed"],
+                     lead=job["lead"])
+
+
 class SelfMotionTab(QWidget):
     """Reads the tool offset, the joints and the run engine from `window`."""
 
@@ -257,6 +290,18 @@ class SelfMotionTab(QWidget):
         self._exact = None    # Simulate: where the last step ended, unrounded (the joint spin boxes round to 0.01°).
         self.rng = np.random.default_rng()
         self.axis = 2
+        self._run = 0                 # Planning results of an earlier run are dropped.
+        self._future = None           # The step being planned (background thread).
+        self._ready = []              # Planned steps not yet handed on: [(points, planned)].
+        self._waiting = True          # Simulate: the step before has been played.
+        self._planned_end = None      # Where the last planned step ends (exact joints).
+        self._lead = None             # The orientation just before that end (smooth_waypoints).
+        self._checker_spec = None
+        self._pool = None             # The planning process, started when the tab is shown and kept.
+        self._warming = None
+        self._poll = QTimer(self)
+        self._poll.setInterval(PLAN_POLL_MS)
+        self._poll.timeout.connect(self._poll_planning)
         v = QVBoxLayout(self)
         note = QLabel(self.tr("The pen tip stays in place while the joints move at random, until Stop. "
                               "Starts from the target in Simulate and from the actual pose in Execute; "
@@ -329,13 +374,18 @@ class SelfMotionTab(QWidget):
         self.tcp =tool_pose(window.robot_view.model.tcp_pose(dict(zip(NAMES, joints))), offset)[:3, 3].copy()
         self.axis = (None, 2, 0, 1)[self.orientation.currentData()]
         self.running, self.steps, self._exact = True, 0, None
+        self._run += 1
+        self._planned_end, self._lead, self._ready, self._waiting = list(joints), None, [], True
+        self._checker_spec = (window.tool_wrist_check.isChecked(), window.ground_check.isChecked(),
+                              [np.asarray(shape, float).tolist() for shape in window.tool_tab.shapes_mm])
         limit = "" if self.axis is None else f", tilt limit {self.tilt.value():g}°"
         window.message(f"Self-motion started ({self.orientation.currentText()}{limit}, "
                        f"{'Simulate' if window.simulate_mode.isChecked() else 'Execute'}): "
                        f"pen tip at X {self.tcp[0] * 1000:.1f}, Y {self.tcp[1] * 1000:.1f}, "
                        f"Z {self.tcp[2] * 1000:.1f} mm")
         window._update_controls()
-        self._next_step()
+        self._plan_next()
+        self._poll.start()
 
     def stop(self, reason="stopped by user"):
         """End the run: the Motion box button or this tab's button, a mode change or an error."""
@@ -343,6 +393,7 @@ class SelfMotionTab(QWidget):
             return
         window = self.window
         self.running = False
+        self._end_planning()
         if window._preview_move is not None:
             window._stop_preview(keep=True)  # The target stays where it stopped, as the real arm does.
         if window.sequence is not None and window.sequence["kind"] == KIND:
@@ -353,57 +404,131 @@ class SelfMotionTab(QWidget):
         window._update_controls()
 
     def run_ended(self, kind, reason, warning):
-        """The window's run engine ended a run (Execute): the next step after a step that
-        completed, otherwise the end of the self-motion (Stop, an error, a lost controller)."""
+        """The window's run engine ended the run (Execute): Stop, an error or a lost controller.
+        (Steps do not end it: the run is open-ended and each planned step is added to it.)"""
         if kind != KIND or not self.running:
             return
-        if not warning and reason.endswith("complete"):
-            QTimer.singleShot(0, self._next_step)  # After the engine has refreshed its state.
-        else:
-            self.running = False
-            self.status.setText(reason)
-            self.window._update_controls()
+        self.running = False
+        self._end_planning()
+        self.status.setText(reason)
+        self.window._update_controls()
+
+    def _end_planning(self):
+        """Forget the step being planned (a thread cannot be interrupted: its result is dropped)."""
+        self._run += 1
+        self._future, self._ready = None, []
+        self._poll.stop()
 
     # ----- Steps -----
-    def _seed(self):
+    # Each step is planned in a background thread from where the step before it ends (the
+    # planned end, exact), while that step runs: in Execute it is added to the open-ended run
+    # and sent blended onto the running step, in Simulate it is played as soon as the step
+    # before has been played; so the arm does not wait for planning (2026-12-16: 1.3-2.2 s
+    # still between steps at 20% when each step was planned after the one before had ended).
+    def _plan_next(self):
         window = self.window
-        if window.simulate_mode.isChecked():
-            shown = [s.value() for s in window.joint_spins]
-            if self._exact is not None and np.max(np.abs(np.asarray(shown) - self._exact)) < 0.011:
-                return list(self._exact)
-            return shown
-        return list(window.snapshot.joints[:6])
+        speed = window.speed.value()
+        wrist, ground, shapes = self._checker_spec
+        job = dict(urdf=str(window.robot_view.model.urdf_path), seed=[float(v) for v in self._planned_end],
+                   tcp=np.asarray(self.tcp, float).copy(), offset=np.asarray(window.robot_view.tool_offset, float).copy(),
+                   axis=self.axis, tilt=self.tilt.value(), limits=list(config.JOINT_LIMITS.values()),
+                   joint_speed=180.0 * speed / 100.0, linear_speed=speed_mm_s(speed), lead=self._lead,
+                   rng_seed=int(self.rng.integers(2 ** 63)), wrist_check=wrist, ground_check=ground, shapes=shapes)
+        if self._pool is None:
+            self._pool = ProcessPoolExecutor(max_workers=1)
+        try:
+            self._future = self._pool.submit(plan_in_process, job)
+        except Exception:  # The process died (BrokenProcessPool): start a new one.
+            self._pool = ProcessPoolExecutor(max_workers=1)
+            self._future = self._pool.submit(plan_in_process, job)
+        self._future.run_id = self._run
 
-    def _next_step(self):
+    def showEvent(self, event):
+        """Start the planning process when the tab is first shown (it takes a few seconds to
+        load), so Start does not wait for it."""
+        super().showEvent(event)
+        if self._pool is None:
+            self._pool = ProcessPoolExecutor(max_workers=1)
+            self._warming = self._pool.submit(plan_in_process, {"urdf": str(self.window.robot_view.model.urdf_path),
+                                                                "warm_up": True})
+
+    def shutdown(self):
+        """The window closes: end the planning process."""
+        if self._pool is not None:
+            self._pool.shutdown(wait=False, cancel_futures=True)
+            self._pool = None
+
+    def _poll_planning(self):
+        """Timer: take a finished plan, hand it on, and plan the next step when one is needed."""
         window = self.window
         if not self.running or window.closing:
+            self._poll.stop()
             return
+        future = self._future
+        if future is not None and future.done():
+            self._future = None
+            if getattr(future, "run_id", None) != self._run:
+                return
+            try:
+                points, planned = future.result()
+            except (SelfMotionError, ValueError) as exc:
+                self.stop(f"stopped: {exc}")
+                return
+            except Exception as exc:  # A planning bug must not leave the run hanging.
+                LOG.exception("Self-motion planning failed")
+                self.stop(f"stopped: planning failed ({exc})")
+                return
+            self._planned_end = list(points[-1])
+            model = window.robot_view.model
+            self._lead = model.tcp_pose(dict(zip(NAMES, points[-2])))[:3, :3] if len(points) > 2 else None
+            self._ready.append((points, planned))
+        if self._ready:
+            self._hand_on()
+        if self.running and self._future is None and not self._ready and self._wants_plan():
+            self._plan_next()
+
+    def _wants_plan(self):
+        """Plan ahead: Simulate one step beyond the playing one; Execute STEPS_AHEAD (planning
+        can take as long as a step runs, and a step must be in the run before the one before it
+        is near its end, to be queued blended)."""
+        window = self.window
+        if window.simulate_mode.isChecked():
+            return self._waiting or window._preview_move is not None
+        seq = window.sequence
+        if seq is None or seq["kind"] != KIND:
+            return self.steps == 0
+        return len(seq["joints"]) - seq["index"] <= STEPS_AHEAD
+
+    def _hand_on(self):
+        window = self.window
         simulating = window.simulate_mode.isChecked()
+        if simulating and not self._waiting:
+            return  # The step before is still playing.
+        points, planned = self._ready.pop(0)
         if not simulating and (window.snapshot is None or not window._can_run):
             self.stop("stopped: controller not ready")
             return
-        speed = window.speed.value()
-        joint_speed = 180.0 * speed / 100.0
-        try:
-            points, planned = plan_step(
-                window.robot_view.model, window.collision_checker(), self._seed(), self.tcp,
-                window.robot_view.tool_offset, self.axis, self.tilt.value(), self.rng,
-                list(config.JOINT_LIMITS.values()), joint_speed, speed_mm_s(speed))
-        except (SelfMotionError, ValueError) as exc:
-            self.stop(f"stopped: {exc}")
-            return
         self.steps += 1
-        self.status.setText(f"{KIND}: step {self.steps}, a free curve through {len(points)} points")
+        name = f"step {self.steps}"
+        self.status.setText(f"{KIND}: {name}, a free curve through {len(points)} points")
         if simulating:
-            window._start_preview(planned=planned, what=f"{KIND} step {self.steps}",
+            self._waiting = False
+            window._start_preview(planned=planned, what=f"{KIND} {name}",
                                   on_done=lambda end=points[-1]: self._step_done(end))
-        else:
-            window.start_moves(KIND, [f"step {self.steps}"], [list(points[-1])], ["spline"], self.status,
-                               vias=[[list(q) for q in points]], prechecked=True, first_prechecked=True)
+            return
+        via, seconds = [[list(q) for q in points]], [planned[0][1]]
+        if self.steps == 1:
+            window.start_moves(KIND, [name], [list(points[-1])], ["spline"], self.status, vias=via,
+                               prechecked=True, first_prechecked=True, blends=[True], durations=seconds,
+                               open_end=True)
             if window.sequence is None:  # Rejected: the engine said why.
                 self.running = False
+                self._end_planning()
                 self.status.setText(f"{KIND} stopped: the first move was not sent")
                 window._update_controls()
+        elif not window.extend_moves(KIND, [name], [list(points[-1])], ["spline"], vias=via, blends=[True],
+                                     durations=seconds):
+            self.stop("stopped: the run had ended")
 
     def _step_done(self, end):
         """Simulate: a step's preview finished; the target is where it ended."""
@@ -411,7 +536,8 @@ class SelfMotionTab(QWidget):
             return
         self._exact = np.asarray(end, float)
         self.window._show_joint_target(list(end))
-        self._next_step()
+        self._waiting = True
+        self._poll_planning()
 
     # ----- Buttons and settings -----
     def refresh_buttons(self):

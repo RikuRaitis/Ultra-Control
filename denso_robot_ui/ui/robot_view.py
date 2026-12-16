@@ -55,7 +55,7 @@ SEARCH_FAIL_COLOR = (1.0, 0.15, 0.15, 1.0)
 VIEW_MODES = ("3d", "2d")
 # Plotter layer -> the View panel item whose style it takes. Layers not listed keep their own
 # fixed look (the track before its moves are known and the pen-angle search).
-LAYER_STYLE = {"outline": "outline", "track_up": "travel", "sim_trail": "sim", "actual_trail": "actual",
+LAYER_STYLE = {"outline": "outline", "paper": "paper", "track_up": "travel", "sim_trail": "sim", "actual_trail": "actual",
                "pen_down": "pen_down", "pen_up": "pen_up", "stops": "stops", "joins": "joins",
                "waypoints": "waypoints", "track_bad": "unreachable", "sim_pen": "sim_pen",
                "pen_turns": "pen_turns", "skipped": "skipped"}
@@ -248,6 +248,7 @@ class RobotView(QWidget):
         self.plotter_items = {}
         for key, color, width, mode in (
                 ("outline", DRAWING_OUTLINE_COLOR, 1, "line_strip"),
+                ("paper", DRAWING_OUTLINE_COLOR, 1, "line_strip"),
                 ("track_up", TRACK_UP_COLOR, 1, "lines"),
                 ("skipped", POINT_UNREACHABLE_COLOR, 2, "lines"),
                 ("track_down", TRACK_DOWN_COLOR, 2, "lines"),

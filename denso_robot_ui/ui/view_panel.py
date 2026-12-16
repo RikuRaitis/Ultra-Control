@@ -93,6 +93,8 @@ GROUPS = (
               "The model's estimate of the tool-head path between the points for the selected path type."),
     )),
     ("drawing", "Drawing", (
+        _line("paper", "Paper sheet", "#ffffff", 0.6, 1.5, "The paper size chosen in the Plotter tab "
+                                                           "(Advanced settings), where the sheet lies. A visual aid only."),
         _line("outline", "Paper outline", "#8cff73", 0.35, 1.0, "The placed drawing's bounding rectangle."),
         _line("drawing_line", "Line", "#66ff4d", 0.95, 2.0, "Straight lines in the SVG / DXF.", "dual"),
         _line("drawing_arc", "Arc", "#1ad9c4", 0.95, 2.0, "Circular arcs in the SVG / DXF.", "dual"),
@@ -590,6 +592,11 @@ class ViewPanel(QFrame):
         self.scroll.setWidgetResizable(True)
         self.scroll.setFrameShape(QFrame.NoFrame)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        # The scroll bar, when the list is longer than the view, on the left (2026-12-16): the panel
+        # sits at the 3D view's top left, so it stays at the view's edge, away from the robot. The
+        # rows keep their own left-to-right layout.
+        self.scroll.setLayoutDirection(Qt.RightToLeft)
+        self.body.setLayoutDirection(Qt.LeftToRight)
         self.scroll.setStyleSheet("QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; }")
         outer.addWidget(self.scroll)
         parent.installEventFilter(self)

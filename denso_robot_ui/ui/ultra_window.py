@@ -192,6 +192,7 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         self._status_bar()
         # Built last: it reports through the status bar while restoring the saved drawing.
         self.plotter = PlotterTab(self)
+        self.plotter.link_high_path_accuracy(self.high_path_accuracy)  # Also in its Advanced settings.
         self.tabs.addTab(self.plotter, "Plotter")
         for button in self.plotter.pen_row.step_buttons:
             button.setToolTip(button.toolTip() + JOG_HELP)
@@ -1085,6 +1086,8 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         self.self_collision_guard.setEnabled(not busy and not moving and not running_any)
         # Applies to every move and plot; switched only with the arm still.
         self.high_path_accuracy.setEnabled(not busy and not moving and not running_any)
+        if hasattr(self, "plotter"):  # Built after the Motion box.
+            self.plotter.high_path_accuracy.setEnabled(self.high_path_accuracy.isEnabled())
         # Path type, speed and acceleration apply to Angles & target and Points only.
         motion_tab = self.tabs.currentWidget() in (self.joint_page, getattr(self, "points_page", None))
         self.path_type.setEnabled(motion_tab and not busy and not moving and not running_any)
@@ -1186,6 +1189,7 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
 
     def closeEvent(self,event):
         self.plotter.stop_simulation()
+        self.self_motion.shutdown()  # Its planning process.
         if self.thread.isRunning() or self.plotter.worker is not None:
             if not self.closing:
                 self.closing=True

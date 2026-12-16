@@ -31,6 +31,10 @@ from ..plotter.solve import (TrackSolution, along_line_track, solve_track_best, 
 
 LOG = logging.getLogger(__name__)
 PEN_AXES = (("Tool Z", 2), ("Tool X", 0), ("Tool Y", 1))
+# Paper sheet (a visual aid in the 3D view): name, (short side, long side) in mm.
+PAPER_SIZES = (("None", None), ("A5", (148.0, 210.0)), ("A4", (210.0, 297.0)), ("A3", (297.0, 420.0)),
+               ("A2", (420.0, 594.0)), ("A1", (594.0, 841.0)), ("Letter", (215.9, 279.4)),
+               ("Legal", (215.9, 355.6)))
 PEN_AXIS_MATCH_DEG = 30.0  # Calibrate picks the tool axis within this of straight into the paper.
 PAPER_HEIGHT_MM = 0.0      # Default paper height (the pen tip's Z on the paper), given by hand.
 PEN_CHANGE_PASS_N = 1  # Blend pen down and up: numeric pass @1 (0.35 mm, the smallest the RC7 takes).
@@ -620,6 +624,8 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
             "On (normal): after the last line the arm makes a joint move back to the start position, at the "
             "safe height above the first line. Not in the estimated plot time; Simulate plays it after the plot at "
             "Travel speed."))
+        # The window's High path accuracy (Settings tab), shown here too: one setting (link_high_path_accuracy).
+        self.high_path_accuracy = QCheckBox(self.tr("High path accuracy"))
         row = self._pairs(a, ((self.tr("Pen-up height"), self.travel_lift), (self.tr("Safe height"), self.start_lift),
                         (self.tr("Tilt X"), self.place_spins["rx"]), (self.tr("Tilt Y"), self.place_spins["ry"]),
                         (self.tr("Sharp corner"), self.sharp_corner), (None, self.corner_stops),
@@ -628,9 +634,10 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
                         (None, self.continuous), (None, self.return_to_start),
                         (None, self.show_search), (None, self.turn_up), (None, self.turn_drawing),
                         (None, self.rotate_along),
-                        (None, self.skip_unreachable),
+                        (None, self.skip_unreachable), (None, self.high_path_accuracy),
                         (None, self.commands_button)))
         a.addWidget(QLabel(self.tr("Move types")), row, 0); a.addWidget(self.curves, row, 1, 1, 3)
+        self._build_paper(a, row + 1)
         layout.addWidget(self.advanced)
         self.continuous.toggled.connect(lambda *_: self._update_buttons())
         for widget in (self.draw_speed, self.travel_speed, self.plot_acceleration):
@@ -889,6 +896,67 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
             self.pen_row.spin.setValue(self.pen_target_z())
         finally:
             self._syncing_pen = False
+
+    def _build_paper(self, grid, row):
+        """Paper sheet: a paper size shown where the real sheet lies, at the paper height and
+        tilted like the drawing; a visual aid only (2026-12-16), nothing else uses it."""
+        saved = getattr(config, "PLOTTER_PAPER", None) or {}
+        self.paper_size = QComboBox()
+        for name, size in PAPER_SIZES:
+            self.paper_size.addItem(self.tr(name) if size is None else
+                                    f"{name} ({size[0]:g} × {size[1]:g} mm)", name)
+        self.paper_size.setCurrentIndex(max(0, self.paper_size.findData(saved.get("size", "None"))))
+        self.paper_size.setToolTip(self.tr(
+            "A paper sheet in the 3D view (View panel: Paper sheet), to see that the drawing fits on the real "
+            "paper. A visual aid only: the toolpath and the plot do not use it."))
+        here = self.placement()
+        self.paper_spins = {
+            "x": self._spin(-900, 900, float(saved.get("x", here.x)), " mm", name="Paper X"),
+            "y": self._spin(-900, 900, float(saved.get("y", here.y)), " mm", name="Paper Y"),
+            "rz": self._spin(-180, 180, float(saved.get("rz", 0.0)), " °", step=90, name="Paper rotation")}
+        self.paper_spins["rz"].setWrapping(True)
+        self.paper_spins["x"].setToolTip(self.tr("The paper's centre in robot coordinates."))
+        self.paper_spins["y"].setToolTip(self.paper_spins["x"].toolTip())
+        self.paper_spins["rz"].setToolTip(self.tr(
+            "The paper's rotation about Z: 0° has the short side along robot X, 90° the long side."))
+        self.paper_under_drawing = QPushButton(self.tr("Paper under drawing"))
+        self.paper_under_drawing.setToolTip(self.tr("Centre the paper on the drawing and turn it with the drawing."))
+        self.paper_under_drawing.clicked.connect(self._paper_under_drawing)
+        self._pairs(grid, ((self.tr("Paper"), self.paper_size), (None, self.paper_under_drawing),
+                           (self.tr("Paper X"), self.paper_spins["x"]), (self.tr("Paper Y"), self.paper_spins["y"]),
+                           (self.tr("Paper rotation"), self.paper_spins["rz"])), start_row=row)
+        self.paper_size.currentIndexChanged.connect(lambda *_: self._show_paper())
+        for spin in (*self.paper_spins.values(), *(self.place_spins[k] for k in ("z", "rx", "ry"))):
+            spin.valueChanged.connect(lambda *_: self._show_paper())
+        self._show_paper()
+
+    def paper_outline(self):
+        """The paper sheet's closed rectangle (5, 3) in mm, or None with no paper size."""
+        size = dict(PAPER_SIZES).get(self.paper_size.currentData())
+        if size is None:
+            return None
+        drawing = self.placement()
+        spot = Placement(x=self.paper_spins["x"].value(), y=self.paper_spins["y"].value(), z=drawing.z,
+                         rx=drawing.rx, ry=drawing.ry, rz=self.paper_spins["rz"].value())
+        return outline(size, spot)
+
+    def _show_paper(self):
+        self.view.set_plotter_layer("paper", self.paper_outline())
+
+    def _paper_under_drawing(self):
+        drawing = self.placement()
+        for key in ("x", "y", "rz"):
+            self.paper_spins[key].setValue(getattr(drawing, key))
+
+    def link_high_path_accuracy(self, box):
+        """Make this tab's High path accuracy the same setting as the window's `box` (Settings
+        tab): either box switches both; the window keeps its state, saving and when it may change."""
+        mirror = self.high_path_accuracy
+        mirror.setChecked(box.isChecked())
+        mirror.setToolTip(box.toolTip())
+        mirror.setEnabled(box.isEnabled())
+        mirror.toggled.connect(box.setChecked)
+        box.toggled.connect(mirror.setChecked)
 
     def _pen_z_changed(self, value):
         """Pen Z edited: move the Cartesian Z target by the difference (whichever the Cartesian
@@ -1250,8 +1318,9 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
                         f"{solution.pen_angle_deg:.0f}°" + (f"; {turning} line{'s' if turning != 1 else ''} drawn while "
                         "the pen turns (Move L only)." if turning else ", only with the pen up."))
         elif solution.reachable and solution.pen_angle_deg is not None:
-            summary += (f" Pen angle {solution.pen_angle_deg:.0f}° about its axis (least wrist travel: "
-                        f"{solution.wrist_travel_deg:.0f}°).")
+            travel = solution.wrist_travel_deg  # None for a toolpath restored from an older save.
+            summary += (f" Pen angle {solution.pen_angle_deg:.0f}° about its axis"
+                        + (f" (least wrist travel: {travel:.0f}°)." if travel is not None else "."))
         if getattr(solution, "nothing_left", False):
             summary += " No line of the drawing can be plotted."
         elif self._skipped_strokes:
@@ -1530,6 +1599,8 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
         return {"PLOTTER_FILE": self.file_path,
                 "PLOTTER_DRAWING": stored,
                 "PLOTTER_PLACEMENT": {k: round(v, 3) for k, v in self.placement().as_dict().items()},
+                "PLOTTER_PAPER": {"size": self.paper_size.currentData(),
+                                  **{k: round(spin.value(), 3) for k, spin in self.paper_spins.items()}},
                 "PLOTTER_PEN_AXIS": self.pen_axis.currentData(),
                 "PLOTTER_START_LIFT_MM": self.start_lift.value(),
                 "PLOTTER_TRAVEL_LIFT_MM": self.travel_lift.value(),

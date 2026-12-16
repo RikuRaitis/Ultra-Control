@@ -1,9 +1,9 @@
 {
   "name": "HorizontalHolder",
   "tcp_mm": [
-    98.5,
-    6.031385485800715e-15,
-    23.076174593052034
+    71.0,
+    6.031385485800714e-15,
+    22.36906781186548
   ],
   "mounting": {
     "position_mm": [
@@ -21,14 +21,14 @@
   "parameters": [
     {
       "name": "pen_length",
-      "value": 140.0,
+      "value": 135.0,
       "unit": "mm",
       "min": 50.0,
       "max": 250.0
     },
     {
       "name": "pen_diameter",
-      "value": 11.0,
+      "value": 10.0,
       "unit": "mm",
       "min": 6.0,
       "max": 19.5
@@ -138,7 +138,7 @@
     {
       "file": "HorizontalHolder_QuickToolPost_FasteninScrew_1_HandleWithScrew.stl",
       "position_mm": [
-        -1.207174593052022,
+        -6.781186547577533e-05,
         0.0,
         0.0
       ],
@@ -164,8 +164,8 @@
     {
       "file": "HorizontalHolder_QuickToolPost_Pen_1_Pen.stl",
       "position_mm": [
-        1.5297254069479749,
-        6.5666666666666655,
+        -6.781186547399898e-05,
+        9.849999999999998,
         0.0
       ],
       "rotation_deg": [
@@ -174,9 +174,9 @@
         0.0
       ],
       "scale": [
-        1.1,
-        0.9333333333333333,
-        1.1
+        1.0,
+        0.9,
+        1.0
       ],
       "color": "#ff557f",
       "collision": true,
@@ -207,7 +207,7 @@
   "calibration": {
     "part": "HorizontalHolder_QuickToolPost_Pen_1_Pen.stl",
     "shift_mm": [
-      0.0,
+      -27.5,
       0.0,
       0.0
     ]

@@ -75,7 +75,8 @@ class RunEngineMixin:
 
     def start_moves(self, kind, names, joints, paths, status_label, on_move=None, blends=None,
                     prechecked=False, trust_motion_complete=False, vias=None, speed=None,
-                    acceleration=None, shares=None, aheads=None, durations=None, first_prechecked=False):
+                    acceleration=None, shares=None, aheads=None, durations=None, first_prechecked=False,
+                    open_end=False):
         """Run joint targets in order, each with its own path type (used by the plotter).
         Path "arc" moves need vias[i]: the joint position the arc passes through. Path
         "spline" moves (Move S) need vias[i]: the joint points of the free curve, from
@@ -105,6 +106,9 @@ class RunEngineMixin:
         durations[i]: move i's planned duration (s, None unknown). While free curves are being
         defined, the next move is queued only QUEUE_HOLD_MARGIN_S before the running move's
         planned end, which keeps RobSlave's command slot free for the curve points.
+        open_end: the run goes on with moves added by extend_moves (Self-motion plans each step
+        while the one before runs): the last move is sent blended when blends says so, and when
+        it has ended the run waits for more instead of ending (Stop ends it).
         """
         if self.sequence is not None or not self._can_run:
             self.message(f"{kind} rejected: controller not ready or another run is active")
@@ -123,7 +127,8 @@ class RunEngineMixin:
                          "shares": list(shares) if shares and any(v is not None for v in shares) else None,
                          "restore_acceleration": acceleration is not None,
                          "durations": list(durations) if durations and any(d is not None for d in durations) else None,
-                         "started_at": {}}
+                         "started_at": {}, "open": bool(open_end),
+                         "first_prechecked": first_prechecked}
         if acceleration is not None:
             self.acceleration_requested.emit(float(acceleration) if acceleration else None)
         if prechecked:
@@ -142,6 +147,35 @@ class RunEngineMixin:
             QTimer.singleShot(DEFINE_POLL_MS, lambda: self._start_when_defined(seq))
         else:
             self._send_sequence_move()
+        return True
+
+    def extend_moves(self, kind, names, joints, paths, vias=None, blends=None, durations=None):
+        """Add moves to the end of the running open-ended run (start_moves open_end) of `kind`;
+        False when there is none. A move waiting at its end is sent at once; otherwise the new
+        moves are queued as the run reaches them, blended onto the last one when it was."""
+        seq = self.sequence
+        if seq is None or seq["kind"] != kind or not seq.get("open") or not joints:
+            return False
+        count = len(joints)
+        seq["names"].extend(names)
+        seq["joints"].extend(list(j) for j in joints)
+        seq["paths"].extend(paths)
+        seq["vias"].extend(list(vias) if vias else [None] * count)
+        for key, values in (("blends", blends), ("durations", durations)):
+            if seq.get(key) is not None or values:
+                seq[key] = (seq.get(key) or [None if key == "durations" else False] * (len(seq["joints"]) - count)) \
+                    + list(values or [None if key == "durations" else False] * count)
+        if seq.get("aheads"):
+            seq["aheads"].extend([False] * count)
+        if seq.get("shares"):
+            seq["shares"].extend([None] * count)
+        if seq.get("prechecked"):
+            self.prechecked_requested.emit([tuple(j) for j in seq["joints"][0 if seq.get("first_prechecked") else 1:]])
+        self._prepare_splines(seq)
+        if seq["phase"] == "waiting":  # The last move had ended: start the new one.
+            self._send_sequence_move()
+        else:
+            self._continue_chain()
         return True
 
     def _start_when_defined(self, seq):
@@ -205,7 +239,7 @@ class RunEngineMixin:
         if seq.get("repeat"):
             return  # Point runs have no free curves.
         curves = seq.get("curves")
-        if curves is None:
+        if curves is None or seq.get("open"):  # An open-ended run gains moves.
             curves = seq["curves"] = [i for i, path in enumerate(seq.get("paths") or ()) if path == "spline"]
         count = seq.get("prepared", 0)
         while count < len(curves):
@@ -236,7 +270,7 @@ class RunEngineMixin:
     def _blends_after(seq, index):
         """Move `index`'s pass into the next move: False, True (@P) or a numeric pass n (@n)."""
         blends = seq.get("blends")
-        if blends and blends[index] and index + 1 < len(seq["joints"]):
+        if blends and blends[index] and (index + 1 < len(seq["joints"]) or seq.get("open")):
             return blends[index]
         return False
 
@@ -252,6 +286,8 @@ class RunEngineMixin:
         if seq is None or seq["phase"] not in ("moving", "settling") or self.move_pending:
             return
         sent = seq["sent"]
+        if sent + 1 >= len(seq["joints"]):
+            return  # The last move of an open-ended run: nothing to queue yet.
         # The RC7 holds one move behind the running one. The next is handed to the worker
         # already, which resends it while the controller is busy, so it goes out the
         # moment there is room, without waiting for a poll.
@@ -366,6 +402,10 @@ class RunEngineMixin:
         seq = self.sequence
         seq["index"] += 1
         if seq["index"] >= len(seq["joints"]):
+            if seq.get("open"):  # More moves to come (extend_moves).
+                seq["phase"] = "waiting"
+                self._update_controls()
+                return
             if not seq["repeat"]:
                 self.stop_sequence("complete", warning=False)
                 return

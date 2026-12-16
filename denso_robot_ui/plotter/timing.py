@@ -21,15 +21,21 @@ import numpy as np
 SPEED_MM_S_PER_PERCENT = 8.0     # Tool speed per percent of external speed.
 # Fitted to 12 robot runs on 2026-12-14 (logo, T15, T20, T22, T23 at 10-30%; Project_status 10.1):
 ACCEL_MM_S2_PER_PERCENT = 55.0   # Tool acceleration per percent of the acceleration setting.
-STOP_PAUSE_S = 0.0               # Extra time after a full stop (feedback read during waits and
-                                 # moves sent ahead leave none measurable).
+# Extra time after a full stop that was not sent ahead: the next move is sent only on MotionComp,
+# one send round (robot, app, 2026-12-16: gear with 84 corner stops, 35.1 s; 0 fitted 2026-12-14
+# on plot_check runs with fewer, longer moves).
+STOP_PAUSE_S = 0.1
 BLEND_SPEED_FACTOR = 0.7         # Speed kept through a blended join.
 # RobSlave SetSplinePoint per point: 7.5–10.6 ms measured 2026-12-11; refit 2026-12-15 from the
 # first 20 curves of TestVectorImage (17.6 ms) and T24 (13.1 ms) to their mean.
 SPLINE_POINT_DEFINE_S = 0.015
-# Least time per move: each queued move costs about one send round (robot, 2026-12-15, gear DXF
-# of 412 Move L of 0.46 mm: one move every 64 ms, median, at 5% and 10% alike; 10.1 #19).
-MIN_MOVE_S = 0.064
+# Least time per move: RobSlave holds one move behind the running one, so a move shorter than a
+# send round leaves the arm waiting (and slowing or stopping) for the next. Fitted to the app's
+# plots of the gear DXF at 150% on 2026-12-16 (170 short arcs and lines, 10%: 21.9 / 25.7 s with
+# blended joins, sends 0.11 s apart, median); a plot_check script sent faster (2026-12-15: 412
+# Move L, one every 64 ms). With Corner rounding (@n) a short move takes longer still (32.4 s).
+MIN_MOVE_S = 0.14
+MIN_ROUNDED_MOVE_S = 0.19
 # Turning the tool: a Move L (or C) that changes the flange's orientation runs no faster than the
 # controller's rotation speed, and the line waits for it (robot T25, 2026-12-15: a 45° pen turn
 # took 1.57 s at 10% and 0.91 s at 20%, acceleration 20% both, with or without a 30 mm line).
@@ -217,7 +223,7 @@ def plot_timeline(track, moves, draw_speed, travel_speed, acceleration, turns=No
         if length <= 0 and move.path == "joint":
             continue
         time_at, duration, profile = _profile(max(length, 1e-6), v_max, v_join, v_out, accel)
-        least = MIN_MOVE_S
+        least = MIN_ROUNDED_MOVE_S if move.blend is not True and move.blend else MIN_MOVE_S
         turn = turns[number] if turns is not None else 0.0
         if turn > 1e-3:  # The tool's turn, as its own trapezoid; blended ends keep turning.
             rate = TURN_DEG_S_PER_PERCENT * percent

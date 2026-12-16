@@ -99,8 +99,7 @@ class TimelineTests(unittest.TestCase):
         lift, travel = (m for m in moves if m.label.startswith("pen up"))
         self.assertNotIn(lift.point_index, timeline.stops)
         self.assertNotIn(travel.point_index, timeline.stops)
-        # Stops whose next move was sent ahead cost no app pause (a pause of its own here: the
-        # fitted STOP_PAUSE_S is 0).
+        # Stops whose next move was sent ahead cost no app pause (a pause of its own here).
         with patch.object(timing, "STOP_PAUSE_S", 0.14):
             timeline = plot_timeline(track, moves, 100, 100, 100)
             for move in moves:

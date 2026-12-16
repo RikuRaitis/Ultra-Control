@@ -262,6 +262,8 @@ class PlotterTabTests(unittest.TestCase):
             "PLOTTER_TRAVEL_SPEED_MM_S": 800.0,
             "PLOTTER_ACCELERATION_MM_S2": 2500.0,
             "PLOTTER_PLACEMENT": {"x": 300, "y": 0, "z": 50},
+            "PLOTTER_PAPER": None,
+            "HIGH_PATH_ACCURACY": False,
         }
         with patch.multiple(config, create=True, **settings):
             self.window = UltraWindow(MockRobotClient(), mock=True)
@@ -286,6 +288,35 @@ class PlotterTabTests(unittest.TestCase):
             self.app.processEvents()
             time.sleep(0.01)
         self.assertTrue(condition(), "Timed out waiting for Qt condition")
+
+    def test_paper_sheet_is_shown_where_it_lies_and_saved(self):
+        """2026-12-16: a paper size in the 3D view, a visual aid only."""
+        plotter = self.plotter
+        self.assertEqual(plotter.paper_size.currentData(), "None")
+        self.assertIsNone(plotter.paper_outline())
+        self.assertFalse(self.window.robot_view.plotter_items["paper"].visible())
+        plotter.paper_size.setCurrentIndex(plotter.paper_size.findData("A4"))
+        plotter.paper_spins["x"].setValue(250); plotter.paper_spins["y"].setValue(-20)
+        plotter.paper_spins["rz"].setValue(90)
+        corners = plotter.paper_outline()[:4]
+        self.assertTrue(self.window.robot_view.plotter_items["paper"].visible())
+        np.testing.assert_allclose(corners.mean(axis=0), [250, -20, 50], atol=1e-6)  # At the paper height.
+        sides = np.linalg.norm(np.diff(plotter.paper_outline(), axis=0), axis=1)
+        np.testing.assert_allclose(sorted(sides), [210, 210, 297, 297], atol=1e-6)
+        np.testing.assert_allclose(np.ptp(corners[:, 0]), 297, atol=1e-6)  # 90°: the long side along X.
+        plotter._paper_under_drawing()
+        self.assertEqual([plotter.paper_spins[k].value() for k in ("x", "y", "rz")], [300, 0, 0])
+        saved = plotter.settings()["PLOTTER_PAPER"]
+        self.assertEqual(saved, {"size": "A4", "x": 300, "y": 0, "rz": 0})
+
+    def test_high_path_accuracy_is_one_setting_in_both_tabs(self):
+        window, mirror = self.window, self.plotter.high_path_accuracy
+        self.assertFalse(mirror.isChecked())
+        mirror.click()
+        self.assertTrue(window.high_path_accuracy.isChecked())
+        window.high_path_accuracy.setChecked(False)
+        self.assertFalse(mirror.isChecked())
+        self.assertEqual(mirror.isEnabled(), window.high_path_accuracy.isEnabled())
 
     def test_plot_stopped_by_a_problem_is_shown(self):
         plotter = self.plotter

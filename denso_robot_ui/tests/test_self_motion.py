@@ -153,6 +153,39 @@ class PlanningTests(unittest.TestCase):
         self.assertAlmostEqual(float(steps.sum()), turn, delta=0.5)
         np.testing.assert_allclose(rotations[-1].as_matrix(), keys[-1], atol=1e-6)
 
+    def test_a_step_starts_the_way_the_step_before_ended(self):
+        """2026-12-16: steps run on into each other; a step planned with the step before's last
+        turn (lead) leaves the seed in about that direction, with the pen tip fixed."""
+        seed = self.seed(2)
+        tcp = tip(self.model, seed)
+        rng = np.random.default_rng(4)
+        from scipy.spatial.transform import Rotation
+        start = Rotation.from_matrix(self.model.tcp_pose(dict(zip(sm.NAMES, seed)))[:3, :3])
+        lead = (start * Rotation.from_rotvec([0.0, -np.radians(sm.CURVE_STEP_DEG), 0.0])).as_matrix()  # Turning about tool +Y.
+        for _ in range(50):
+            current, keys = start.as_matrix(), []
+            for _ in range(3):
+                current = sm.random_orientation(rng, 2, 30.0, current)
+                keys.append(current)
+            try:
+                with_lead, _ = sm.smooth_waypoints(self.model, seed, tcp, OFFSET, keys, lead=lead)
+                plain, _ = sm.smooth_waypoints(self.model, seed, tcp, OFFSET, keys)
+                break
+            except sm.SelfMotionError:
+                continue
+        else:
+            self.fail("no draw gave a smooth path")
+        for points in (with_lead, plain):
+            for q in points:
+                self.assertLess(np.linalg.norm(tip(self.model, q) - tcp) * 1000, 0.01)
+        incoming = (Rotation.from_matrix(lead).inv() * start).as_rotvec()
+
+        def bend(points):  # Angle between the incoming turn and the first turn of the step.
+            first = (start.inv() * Rotation.from_matrix(self.model.tcp_pose(dict(zip(sm.NAMES, points[1])))[:3, :3])).as_rotvec()
+            return np.degrees(np.arccos(np.clip(incoming @ first / np.linalg.norm(incoming) / np.linalg.norm(first), -1, 1)))
+        self.assertLess(bend(with_lead), bend(plain))
+        self.assertLess(bend(with_lead), 45.0)
+
     def test_legs_are_short_enough_for_the_tolerance(self):
         for turn in (1.0, 20.0, 60.0):
             legs = sm.leg_count(turn, OFFSET)
@@ -278,9 +311,12 @@ class SelfMotionWindowTests(unittest.TestCase):
     def test_simulate_stops_with_a_message_when_no_target_is_found(self):
         window, tab = self.window, self.tab
         window._copy_joint_targets([0, 30, 90, 0, 60, 0])
+        from concurrent.futures import ThreadPoolExecutor
+        tab.shutdown()
+        tab._pool = ThreadPoolExecutor(max_workers=1)  # In this process, where the patch applies.
         with patch.object(sm, "plan_step", side_effect=sm.SelfMotionError("no valid target after 40 draws (test)")):
             tab.start()
-        self.assertFalse(tab.running)
+            self.wait_for(lambda: not tab.running)  # Planned in the background.
         self.assertIn("Self-motion stopped: no valid target after 40 draws", window.status_message.text())
 
     def test_does_not_start_at_the_wrist_singularity(self):
@@ -318,7 +354,14 @@ class SelfMotionWindowTests(unittest.TestCase):
         self.assertEqual(button_color(tab.start_button), "#b3261e")
         window.execute.click()
         self.assertTrue(tab.running, " | ".join(window.recent_messages))
-        self.wait_for(lambda: len(sent) >= 2 and tab.steps >= 3, timeout=60)
+        self.wait_for(lambda: window.sequence is not None, timeout=30)
+        run = window.sequence
+        self.wait_for(lambda: len(sent) >= 3 and tab.steps >= 3, timeout=60)
+        # One open-ended run: each step is added while the one before runs, and queued blended
+        # behind it (2026-12-16: no stop between steps).
+        self.assertIs(window.sequence, run)
+        self.assertTrue(run["open"])
+        self.assertTrue(all(run["blends"]))
         self.assertEqual(window.execute.text(), "Stop")
         window.execute.click()  # Stop.
         self.assertFalse(tab.running)
