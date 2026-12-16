@@ -51,6 +51,33 @@ class ViewModeTests(unittest.TestCase):
         QTest.keyClick(self.view.help, Qt.Key_Escape)
         self.assertFalse(self.view.help.isVisible())
 
+    def test_xray_button_hides_the_lines_behind_the_robot_when_off(self):
+        """2026-12-16: on (default) the lines show through the robot (no depth test); off they
+        are depth-tested, lifted XRAY_OFF_LIFT_M off the paper; the 3D / 2D mode is unchanged."""
+        from OpenGL.GL import GL_DEPTH_TEST
+        from denso_robot_ui.ui.robot_view import XRAY_OFF_LIFT_M
+
+        def depth_tested(item):
+            return item._GLGraphicsItem__glOpts[GL_DEPTH_TEST]
+
+        def lift(item):
+            return item.transform().column(3).z()
+        outline, path = self.view.plotter_items["outline"], self.view.points_path_item
+        self.assertTrue(self.view.xray)
+        self.assertTrue(self.view.xray_button.isChecked())
+        self.assertFalse(depth_tested(outline))
+        self.view.xray_button.click()
+        self.assertFalse(self.view.xray)
+        for item in (outline, path, *self.view.plotter_items["drawing"].items.values()):
+            self.assertTrue(depth_tested(item))
+            self.assertAlmostEqual(lift(item), XRAY_OFF_LIFT_M)
+        self.assertIn("X-ray off", self.view.xray_button.toolTip())
+        self.assertEqual(self.view.view_mode, "3d")  # Not one of the mode buttons.
+        self.view.set_xray(True)
+        self.assertTrue(self.view.xray_button.isChecked())
+        self.assertFalse(depth_tested(outline))
+        self.assertAlmostEqual(lift(outline), 0.0)
+
     def test_2d_looks_straight_down_at_the_drawing(self):
         self.view.set_plotter_layer("outline", OUTLINE)
         self.view.mode_buttons["2d"].click()

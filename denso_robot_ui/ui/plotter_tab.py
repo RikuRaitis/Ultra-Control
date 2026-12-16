@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 from PySide6.QtCore import QThread, QTimer, Qt, Signal, QSignalBlocker
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QGridLayout, QGroupBox,
-                               QHBoxLayout, QLabel, QLineEdit, QPushButton, QVBoxLayout, QWidget)
+                               QHBoxLayout, QLabel, QLineEdit, QPushButton, QTabWidget, QVBoxLayout, QWidget)
 
 from ..robot.denso_client import CORNER_PASS_MM_PER_N, MAX_PASS_N
 from .form_grid import align_columns
@@ -324,7 +324,6 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
         self.file_label = QLabel(self.tr("No drawing loaded")); self.file_label.setWordWrap(True)
         g.addWidget(QLabel(self.tr("Drawing")), 0, 0); g.addLayout(file_row, 0, 1, 1, 3)
         g.addWidget(self.file_label, 1, 0, 1, 4)
-        layout.addWidget(file_box)
 
         saved = getattr(config, "PLOTTER_PLACEMENT", {}) or {}
         default = Placement()
@@ -495,7 +494,6 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
         self.track_status = StatusLine(self.window.message, self.tr("Load a drawing to start."))
         self.search_label = StatusLine(self.window.message)
         self.estimate_label = StatusLine(self.window.message)
-        layout.addWidget(run_box)
 
         self.advanced = QGroupBox(self.tr("Advanced settings")); a = QGridLayout(self.advanced)
         angle = getattr(config, "PLOTTER_SHARP_CORNER_DEG",  # Older name of the same angle.
@@ -637,8 +635,20 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
                         (None, self.skip_unreachable), (None, self.high_path_accuracy),
                         (None, self.commands_button)))
         a.addWidget(QLabel(self.tr("Move types")), row, 0); a.addWidget(self.curves, row, 1, 1, 3)
-        self._build_paper(a, row + 1)
-        layout.addWidget(self.advanced)
+        paper_box = self._build_paper()
+        # Sub-tabs (2026-12-16; were boxes one under the other): each box on its own page, its
+        # title left out (the tab says it).
+        self.sub_tabs = QTabWidget()
+        self.sub_tabs.setDocumentMode(True)
+        self.sub_pages = {}
+        for key, box, name in (("layout", file_box, self.tr("Layout")), ("paper", paper_box, self.tr("Paper")),
+                               ("toolpath", run_box, self.tr("Toolpath")), ("settings", self.advanced, self.tr("Settings"))):
+            box.setTitle("")
+            page = QWidget(); page_layout = QVBoxLayout(page); page_layout.setContentsMargins(0, 4, 0, 0)
+            page_layout.addWidget(box); page_layout.addStretch()
+            self.sub_tabs.addTab(page, name)
+            self.sub_pages[key] = page
+        layout.addWidget(self.sub_tabs)
         self.continuous.toggled.connect(lambda *_: self._update_buttons())
         for widget in (self.draw_speed, self.travel_speed, self.plot_acceleration):
             widget.valueChanged.connect(lambda *_: self.show_moves() if self.solution is not None else None)
@@ -656,8 +666,7 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
         self.corner_pass_scope.currentIndexChanged.connect(lambda *_: self._update_buttons())
         self.setup_boxes = (file_box, plot_box, self.advanced)  # Locked while plotting.
         # Labels and fields start at the same place in every box.
-        align_columns([g, q, a])
-        layout.addStretch()
+        align_columns([g, q, a, paper_box.layout()])
         self.pen_row.spin.valueChanged.connect(self._pen_z_changed)
         self.pen_row.step_requested.connect(lambda step: self.window.jog_step(
             self.window.xyz_rows[2], step, ignore_ground=True))  # To reach the paper for Calibrate.
@@ -897,9 +906,13 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
         finally:
             self._syncing_pen = False
 
-    def _build_paper(self, grid, row):
-        """Paper sheet: a paper size shown where the real sheet lies, at the paper height and
-        tilted like the drawing; a visual aid only (2026-12-16), nothing else uses it."""
+    def _build_paper(self):
+        """The Paper sheet box: a paper size shown where the real sheet lies, at the paper height
+        and tilted like the drawing; a visual aid only (2026-12-16), nothing else uses it.
+        Shift + drag on the paper (outside the drawing) moves it in the 3D view."""
+        box = QGroupBox(self.tr("Paper sheet")); grid = QGridLayout(box)
+        box.setToolTip(self.tr("In the 3D view: Shift + drag on the paper, outside the drawing, moves the paper; "
+                               "Shift + right-drag rotates it."))
         saved = getattr(config, "PLOTTER_PAPER", None) or {}
         self.paper_size = QComboBox()
         for name, size in PAPER_SIZES:
@@ -924,21 +937,31 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
         self.paper_under_drawing.clicked.connect(self._paper_under_drawing)
         self._pairs(grid, ((self.tr("Paper"), self.paper_size), (None, self.paper_under_drawing),
                            (self.tr("Paper X"), self.paper_spins["x"]), (self.tr("Paper Y"), self.paper_spins["y"]),
-                           (self.tr("Paper rotation"), self.paper_spins["rz"])), start_row=row)
+                           (self.tr("Paper rotation"), self.paper_spins["rz"])))
         self.paper_size.currentIndexChanged.connect(lambda *_: self._show_paper())
         for spin in (*self.paper_spins.values(), *(self.place_spins[k] for k in ("z", "rx", "ry"))):
             spin.valueChanged.connect(lambda *_: self._show_paper())
         self._show_paper()
+        return box
+
+    def paper_placement(self):
+        """Where the paper sheet lies: its centre and rotation, at the paper height and tilted
+        like the drawing (scale 1)."""
+        drawing = self.placement()
+        return Placement(x=self.paper_spins["x"].value(), y=self.paper_spins["y"].value(), z=drawing.z,
+                         rx=drawing.rx, ry=drawing.ry, rz=self.paper_spins["rz"].value())
 
     def paper_outline(self):
         """The paper sheet's closed rectangle (5, 3) in mm, or None with no paper size."""
         size = dict(PAPER_SIZES).get(self.paper_size.currentData())
-        if size is None:
-            return None
-        drawing = self.placement()
-        spot = Placement(x=self.paper_spins["x"].value(), y=self.paper_spins["y"].value(), z=drawing.z,
-                         rx=drawing.rx, ry=drawing.ry, rz=self.paper_spins["rz"].value())
-        return outline(size, spot)
+        return None if size is None else outline(size, self.paper_placement())
+
+    @staticmethod
+    def _inside(point, size, placement):
+        """`point` (mm) on the plane of `placement` lies within the rectangle `size` (mm, scaled)."""
+        local = placement.rotation().T @ (np.asarray(point, float) - [placement.x, placement.y, placement.z])
+        half = np.asarray(size, float) * placement.scale / 2.0
+        return bool(abs(local[0]) <= half[0] and abs(local[1]) <= half[1])
 
     def _show_paper(self):
         self.view.set_plotter_layer("paper", self.paper_outline())
@@ -1035,9 +1058,53 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
         distance = float(normal @ (center - origin)) / denominator
         return None if distance <= 0 else (origin + distance * direction) * 1000.0
 
+    def _grab_paper(self, ev):
+        """Shift + press on the paper sheet outside the drawing grabs the paper (the drawing
+        keeps the rest: on itself, and off both, as before the paper)."""
+        size = dict(PAPER_SIZES).get(self.paper_size.currentData())
+        if size is None:
+            return False
+        paper = self.paper_placement()
+        hit = self._plane_hit(ev, paper)
+        if hit is None or not self._inside(hit, size, paper):
+            return False
+        if self.drawing is not None and self._inside(hit, self.drawing.size, self.placement()):
+            return False
+        return True
+
+    def _drag_paper(self, kind, ev):
+        if kind == "press":
+            paper = self.paper_placement()
+            self._drag = {"mode": "move" if ev.button() == Qt.LeftButton else "rotate", "paper": True,
+                          "start": paper, "hit": self._plane_hit(ev, paper)}
+            return True
+        start = self._drag["start"]
+        hit = self._plane_hit(ev, start)
+        if hit is None:
+            return True
+        if self._drag["mode"] == "move":
+            delta = hit - self._drag["hit"]
+            self.paper_spins["x"].setValue(start.x + delta[0]); self.paper_spins["y"].setValue(start.y + delta[1])
+        else:
+            center = np.array([start.x, start.y, start.z])
+            normal = start.normal()
+            a, b = self._drag["hit"] - center, hit - center
+            angle = math.degrees(math.atan2(float(normal @ np.cross(a, b)), float(a @ b)))
+            self.paper_spins["rz"].setValue((start.rz + angle + 180.0) % 360.0 - 180.0)
+        return True
+
     def handle_view_mouse(self, kind, ev):
         """Shift + mouse in the 3D view; returns True when the event was used."""
-        if self.drawing is None or self.sim is not None:
+        if self.sim is not None:
+            return False
+        if kind == "press" and ev.button() in (Qt.LeftButton, Qt.RightButton) and self._grab_paper(ev):
+            return self._drag_paper(kind, ev)
+        if kind == "move" and self._drag is not None and self._drag.get("paper"):
+            return self._drag_paper(kind, ev)
+        if kind == "release" and self._drag is not None and self._drag.get("paper"):
+            self._drag = None
+            return True
+        if self.drawing is None:
             return False
         if kind == "wheel":
             notches = ev.angleDelta().y() / 120.0 or ev.angleDelta().x() / 120.0

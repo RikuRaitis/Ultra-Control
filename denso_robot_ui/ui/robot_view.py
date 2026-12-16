@@ -17,7 +17,7 @@ from .scene_view import (COMPASS_SIZE, COMPASS_TOP, DEFAULT_FOV_DEG, OVERLAY_MAR
                          TOP_FOV_DEG, TOP_MAX_DISTANCE, TOP_MIN_DISTANCE, MarkerLayer, ScaledGLViewWidget,
                          TypedLayer)
 from .view_help import ViewHelp
-from .view_panel import ViewPanel, light_shade, rgba
+from .view_panel import ViewPanel, light_shade, rgba, xray_icon
 
 LINK_COLORS = {
     "base_link": (0.28, 0.30, 0.32, 1.0), "link1": (0.82, 0.84, 0.86, 1.0),
@@ -53,9 +53,10 @@ ACTUAL_TRAIL_COLOR = (1.0, 0.55, 0.1, 1.0)  # The pen tip's actual track while p
 SEARCH_TRAIL_COLOR = (0.2, 1.0, 0.85, 1.0)  # Track generation: waypoints solved for the angle being tried.
 SEARCH_FAIL_COLOR = (1.0, 0.15, 0.15, 1.0)
 VIEW_MODES = ("3d", "2d")
+XRAY_OFF_LIFT_M = 0.001  # X-ray off: lines lifted 1 mm (0.1 mm still let the grid cut gaps in them) off the paper and the grid, so they do not flicker in and out.
 # Plotter layer -> the View panel item whose style it takes. Layers not listed keep their own
 # fixed look (the track before its moves are known and the pen-angle search).
-LAYER_STYLE = {"outline": "outline", "paper": "paper", "track_up": "travel", "sim_trail": "sim", "actual_trail": "actual",
+LAYER_STYLE = {"outline": "outline", "paper": "paper", "reach": "reach", "track_up": "travel", "sim_trail": "sim", "actual_trail": "actual",
                "pen_down": "pen_down", "pen_up": "pen_up", "stops": "stops", "joins": "joins",
                "waypoints": "waypoints", "track_bad": "unreachable", "sim_pen": "sim_pen",
                "pen_turns": "pen_turns", "skipped": "skipped"}
@@ -137,6 +138,15 @@ class RobotView(QWidget):
             switch_layout.addWidget(button)
             self.mode_buttons[mode] = button
         self.mode_buttons["3d"].setChecked(True)
+        # X-ray (2026-12-16): drawings, toolpaths and tracks show through the robot (on, as
+        # before) or are hidden behind it like real objects (off). Not in the 3D / 2D group.
+        self.xray = True
+        self.xray_button = QPushButton()
+        self.xray_button.setCheckable(True)
+        self.xray_button.setChecked(True)
+        self.xray_button.setAccessibleName("X-ray")
+        self.xray_button.toggled.connect(self.set_xray)
+        switch_layout.addWidget(self.xray_button)
         self.help = ViewHelp(self)
         self.help_button = QPushButton("?")
         self.help_button.setToolTip("Mouse and keys in this view")
@@ -249,6 +259,7 @@ class RobotView(QWidget):
         for key, color, width, mode in (
                 ("outline", DRAWING_OUTLINE_COLOR, 1, "line_strip"),
                 ("paper", DRAWING_OUTLINE_COLOR, 1, "line_strip"),
+                ("reach", DRAWING_OUTLINE_COLOR, 1, "line_strip"),
                 ("track_up", TRACK_UP_COLOR, 1, "lines"),
                 ("skipped", POINT_UNREACHABLE_COLOR, 2, "lines"),
                 ("track_down", TRACK_DOWN_COLOR, 2, "lines"),
@@ -284,6 +295,41 @@ class RobotView(QWidget):
             self.plotter_items[key] = layer
         self.update_poses()
         self.apply_all_styles()
+        self._show_xray()
+
+    def xray_items(self):
+        """The lines X-ray applies to: drawing, toolpath, tracks, paper sheet, reach limit and the
+        Points path (markers, axes and labels always stay on top)."""
+        items = [self.points_path_item]
+        for key, item in self.plotter_items.items():
+            if key == "acceleration":  # Already hidden behind the robot (its dark end would vanish additively).
+                continue
+            if isinstance(item, TypedLayer):
+                items.extend(item.items.values())
+            elif isinstance(item, gl.GLLinePlotItem):
+                items.append(item)
+        return items
+
+    def set_xray(self, xray):
+        """X-ray on: the lines show through the robot; off: the robot hides them."""
+        self.xray = bool(xray)
+        if self.xray_button.isChecked() != self.xray:
+            self.xray_button.setChecked(self.xray)  # Calls back here once.
+            return
+        self._show_xray()
+
+    def _show_xray(self):
+        for item in self.xray_items():
+            item.setGLOptions("additive" if self.xray else "translucent")
+            item.resetTransform()
+            if not self.xray:
+                item.translate(0.0, 0.0, XRAY_OFF_LIFT_M)
+        self.xray_button.setIcon(xray_icon(self.xray))
+        self.xray_button.setToolTip(
+            "X-ray on: drawings, toolpaths and tracks show through the robot. Click to hide them behind it."
+            if self.xray else
+            "X-ray off: the robot hides the drawings, toolpaths and tracks behind it. Click to show them through it.")
+        self.view.update()
 
     def _add_world_axes(self):
         """Fixed positive world directions at the ground grid's (-X, -Y) corner."""

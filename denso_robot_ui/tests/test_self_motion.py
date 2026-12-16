@@ -50,7 +50,7 @@ class PlanningTests(unittest.TestCase):
         # The pen tip stays put at every point of the free curve (solved exactly) ...
         for joints in points:
             self.assertLess(np.linalg.norm(tip(self.model, joints) - tcp) * 1000, TOLERANCE_MM)
-        # ... and close to it at the poses Simulate shows between them (joint space, points 3° apart).
+        # ... and close to it at the poses Simulate shows between them (joint space, points CURVE_STEP_DEG apart).
         self.assertEqual(len(planned), 1)  # One move, eased in and out once.
         self.assertLessEqual(len(points), sm.MAX_CURVE_POINTS)
         for elapsed in np.linspace(0, motion_preview.total_s(planned), 120):
@@ -185,6 +185,36 @@ class PlanningTests(unittest.TestCase):
             return np.degrees(np.arccos(np.clip(incoming @ first / np.linalg.norm(incoming) / np.linalg.norm(first), -1, 1)))
         self.assertLess(bend(with_lead), bend(plain))
         self.assertLess(bend(with_lead), 45.0)
+
+    def test_the_turn_leaves_the_way_the_step_before_ended(self):
+        """2026-12-16: steps join without a corner (the turn's direction is continuous)."""
+        from scipy.spatial.transform import Rotation
+        rng = np.random.default_rng(4)
+        keys = Rotation.from_rotvec(np.radians(25) * rng.normal(size=(4, 3)) / np.sqrt(3))
+        incoming = np.array([0.0, 0.6, 0.8])
+        samples = sm.hermite_turn(keys, incoming)
+        first = (samples[0].inv() * samples[1]).as_rotvec()
+        self.assertGreater(first @ incoming / np.linalg.norm(first), np.cos(np.radians(1.0)))
+        # It passes through every key; inside, the direction turns gradually (no corner).
+        for key in keys:
+            self.assertLess(np.degrees(np.min((samples.inv() * key).magnitude())), 0.01)
+        steps = [(a.inv() * b).as_rotvec() for a, b in zip(samples[:-1], samples[1:])]
+        bends = [np.degrees(np.arccos(np.clip(u @ v / np.linalg.norm(u) / np.linalg.norm(v), -1, 1)))
+                 for u, v in zip(steps, steps[1:])]
+        self.assertLess(max(bends), 5.0)  # Samples about 0.1° apart.
+
+    def test_simulate_steps_run_on_at_even_speed(self):
+        """2026-12-16: only the first step eases in; the steps after it run at even speed, so
+        the target does not slow to rest at the joins."""
+        frames = np.linspace(0.0, 10.0, 11)[:, None] * np.ones(6)
+        planned = [(frames, 2.0)]
+        speed = lambda ease, t: (motion_preview.pose_at(planned, t + 1e-3, ease)[0]  # noqa: E731
+                                 - motion_preview.pose_at(planned, t - 1e-3, ease)[0]) / 2e-3
+        self.assertAlmostEqual(speed("none", 0.01), 5.0, places=3)
+        self.assertAlmostEqual(speed("none", 1.99), 5.0, places=3)
+        self.assertLess(speed("in", 0.01), 0.2)        # From rest ...
+        self.assertAlmostEqual(speed("in", 1.999), 5.0, delta=0.05)  # ... to the even speed.
+        self.assertLess(speed("both", 1.99), 0.2)      # Other moves still stop gently.
 
     def test_legs_are_short_enough_for_the_tolerance(self):
         for turn in (1.0, 20.0, 60.0):

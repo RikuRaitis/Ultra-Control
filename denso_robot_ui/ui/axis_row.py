@@ -147,18 +147,18 @@ class MarkerSlider(QSlider):
 
 
 class AxisRow(QFrame):
-    """One joint or coordinate: name, minimum, slider, maximum, target, actual, reset.
+    """One joint or coordinate: name, slider, target, actual, step buttons, reset (no minimum
+    and maximum labels at the slider's ends since 2026-12-16).
 
     Only the slider stretches; every other part has a fixed width, the same in every
-    row, so rows line up. When the row gets narrow the slider shrinks first (to
-    SLIDER_MIN_WIDTH), then the minimum and maximum labels are hidden. `scale` converts
-    values to the slider's integer steps.
+    row, so rows line up. When the row gets narrow the slider shrinks (to SLIDER_MIN_WIDTH).
+    `scale` converts values to the slider's integer steps.
     """
     reset_requested = Signal()   # Set the target to the actual value.
     step_requested = Signal(float)  # A jog step button: move by this much (row units).
 
     def __init__(self, name, low, high, *, decimals=2, suffix="", scale=1.0, small_step=1.0,
-                 big_step=10.0, limit_suffix="", name_width=None, linked=False, steps=(), parent=None):
+                 big_step=10.0, name_width=None, linked=False, steps=(), parent=None):
         super().__init__(parent)
         self.setObjectName("axisRow")
         self.scale = float(scale)
@@ -169,13 +169,6 @@ class AxisRow(QFrame):
         layout.setSpacing(ROW_SPACING)
         self.name_label = QLabel(name)
         self.name_label.setFixedWidth(name_width or self.fontMetrics().horizontalAdvance("J6") + 8)
-        limit_width = self.fontMetrics().horizontalAdvance("-0000°") + 4
-        self.minimum_label = QLabel(f"{low:g}{limit_suffix}")
-        self.maximum_label = QLabel(f"{high:g}{limit_suffix}")
-        for label, alignment in ((self.minimum_label, Qt.AlignRight), (self.maximum_label, Qt.AlignLeft)):
-            label.setFixedWidth(limit_width)
-            label.setAlignment(alignment | Qt.AlignVCenter)
-            label.setStyleSheet("color:#777")
         self.slider = MarkerSlider(round(small_step * self.scale), round(big_step * self.scale))
         self.slider.setRange(round(low * self.scale), round(high * self.scale))
         self.slider.setMinimumWidth(SLIDER_MIN_WIDTH)
@@ -202,12 +195,10 @@ class AxisRow(QFrame):
         self.step_buttons = [step_button(step, f"{name} {step:+g} {unit}") for step in steps]
         for button, step in zip(self.step_buttons, steps):
             button.clicked.connect(lambda _=False, value=step: self.step_requested.emit(value))
-        for widget in (self.name_label, self.minimum_label):
-            layout.addWidget(widget)
+        layout.addWidget(self.name_label)
         layout.addWidget(self.slider, 1)
-        for widget in (self.maximum_label, self.spin, self.actual, *self.step_buttons, self.reset):
+        for widget in (self.spin, self.actual, *self.step_buttons, self.reset):
             layout.addWidget(widget)
-        self._limits_width = 2 * (limit_width + layout.spacing())
         if linked:  # The row keeps its slider and box in step itself.
             self.slider.valueChanged.connect(lambda value: self.spin.setValue(value / self.scale))
             self.spin.valueChanged.connect(lambda *_: self.sync_slider())
@@ -217,24 +208,6 @@ class AxisRow(QFrame):
         self.slider.blockSignals(True)
         self.slider.setValue(round(self.spin.value() * self.scale))
         self.slider.blockSignals(False)
-
-    def _with_limits_width(self):
-        hint = super().minimumSizeHint().width()
-        return hint if self.minimum_label.isVisibleTo(self) else hint + self._limits_width
-
-    def minimumSizeHint(self):
-        """Without the limit labels: they are hidden before the row would need more room."""
-        hint = super().minimumSizeHint()
-        if self.minimum_label.isVisibleTo(self):
-            hint.setWidth(hint.width() - self._limits_width)
-        return hint
-
-    def resizeEvent(self, event):
-        show = event.size().width() >= self._with_limits_width()
-        if show != self.minimum_label.isVisibleTo(self):
-            self.minimum_label.setVisible(show)
-            self.maximum_label.setVisible(show)
-        super().resizeEvent(event)
 
     def set_actual(self, value):
         """The live robot's value (None: unknown): actual box, slider marker, reset button."""

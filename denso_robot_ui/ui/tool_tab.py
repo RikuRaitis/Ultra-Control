@@ -329,8 +329,26 @@ class ToolTab(QWidget):
         self.box_hint.setWordWrap(True); self.box_hint.setStyleSheet("color: #888;")
         bg.addWidget(self.box_hint, 4, 0, 1, 4)
         self.box_widgets.append(self.box_hint)
+        # Reach limit (2026-12-16): where the pen tip reaches the paper with this tool, saved in
+        # the tool folder (reach.svg) and shown in the 3D view (View panel: Reach limit).
+        _, rg = group(self.tr("Reach limit"))
+        self.reach_label = QLabel(); self.reach_label.setWordWrap(True)
+        self.reach_button = QPushButton(self.tr("Update reach limit"))
+        self.reach_button.setToolTip(self.tr(
+            "Work out where this tool's pen tip can touch the paper, at the Plotter tab's paper height, and save it "
+            "in the tool folder (reach.svg) as one closed line. Takes about two minutes. Counted as reachable: "
+            "the pen into flat paper at some pen angle (as with Turn pen while up on, Turn pen while drawing and "
+            "Rotate pen along line off), within the joint limits and clear of the self-collision check. "
+            "A guide only: Generate still checks every drawing."))
+        self.reach_button.clicked.connect(self.update_reach)
+        rg.addWidget(self.reach_label, 0, 0, 1, 3); rg.addWidget(self.reach_button, 0, 3)
+        self._reach_job = None  # (future, generation) while the reach limit is worked out.
+        self._reach_generation = 0
+        self._reach_progress = 0.0
+        self._reach_timer = QTimer(self); self._reach_timer.setInterval(200)
+        self._reach_timer.timeout.connect(self._poll_reach)
         body.addStretch(1)
-        align_columns([ag, pg, tg, mg, bg])
+        align_columns([ag, pg, tg, mg, bg, rg])
         for spin in self.tcp:
             spin.valueChanged.connect(self._tcp_edited)
         for spin in (*self.mounting_position, *self.mounting_rotation, *self.box.values()):
@@ -401,6 +419,7 @@ class ToolTab(QWidget):
         self.status.setText("" if tool.folder is not None else
                             self.tr("No tool: the TCP is the J6 flange; no tool is drawn or checked for collisions."))
         self.body.setVisible(tool.folder is not None)
+        self.show_reach()
         for spins, values in ((self.tcp, tool.tcp_mm), (self.mounting_position, tool.mounting_position_mm),
                               (self.mounting_rotation, tool.mounting_rotation_deg)):
             for spin, value in zip(spins, values):
@@ -704,6 +723,75 @@ class ToolTab(QWidget):
         """Save a waiting edit (on exit and before loading another tool)."""
         if self._save_timer.isActive():
             self.save_now()
+
+    # ----- Reach limit -----
+    def show_reach(self):
+        """Show the loaded tool's reach.svg in the 3D view (nothing without one or with No tool)."""
+        from ..plotter.reach_map import REACH_FILE, read_reach_svg
+        self._reach_generation += 1  # Work on another tool's reach limit no longer applies.
+        if self._reach_job is not None:
+            self._reach_job = None
+            self._reach_timer.stop()
+        self.reach_button.setEnabled(self.tool.folder is not None)
+        self.reach_button.setText(self.tr("Update reach limit"))
+        read = None if self.tool.folder is None else read_reach_svg(Path(self.tool.folder) / REACH_FILE)
+        view = getattr(self.window, "robot_view", None)
+        if view is not None:
+            view.set_plotter_layer("reach", None if read is None else read[0])
+        if read is None:
+            self.reach_label.setText(self.tr("No reach limit yet: press Update reach limit."))
+        else:
+            info = read[1]
+            self.reach_label.setText(self.tr("Reach limit of {0}, at paper height {1:g} mm ({2}).").format(
+                info.get("tool", self.tool.name), float(info.get("paper_height_mm", 0.0)), info.get("generated", "?")))
+
+    def update_reach(self):
+        """Work out the reach limit in the background and save it (reach_map.generate_reach)."""
+        from concurrent.futures import ThreadPoolExecutor
+        from ..plotter.reach_map import generate_reach
+        window, tool = self.window, self.tool
+        if self._reach_job is not None or tool.folder is None:
+            return
+        checker = window.collision_checker()
+        plotter = window.plotter
+        params = (window.robot_view.model, checker, np.asarray(window.robot_view.tool_offset, float).copy(),
+                  plotter.pen_axis.currentData(), plotter.place_spins["z"].value(), dict(config.JOINT_LIMITS),
+                  Path(tool.folder), tool.name)
+        generation = self._reach_generation
+        self._reach_progress = 0.0
+
+        def progress(percent):
+            self._reach_progress = percent
+        pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="reach")
+        future = pool.submit(generate_reach, *params, cancelled=lambda: generation != self._reach_generation,
+                             progress=progress)
+        pool.shutdown(wait=False)
+        self._reach_job = (future, generation)
+        self.reach_button.setEnabled(False)
+        self._reach_timer.start()
+        self._poll_reach()
+
+    def _poll_reach(self):
+        if self._reach_job is None:
+            self._reach_timer.stop()
+            return
+        future, generation = self._reach_job
+        if not future.done():
+            self.reach_button.setText(self.tr("Working out… {0:.0f} %").format(self._reach_progress))
+            return
+        self._reach_job = None
+        self._reach_timer.stop()
+        self.reach_button.setText(self.tr("Update reach limit"))
+        self.reach_button.setEnabled(self.tool.folder is not None)
+        if generation != self._reach_generation:
+            return  # Another tool was loaded meanwhile.
+        try:
+            future.result()
+        except Exception as exc:
+            self.window.message(f"Reach limit not updated: {exc}", logging.WARNING)
+            return
+        self.show_reach()
+        self.window.message(f"Reach limit of {self.tool.name} updated (tool folder, reach.svg)")
 
     # ----- Loading -----
     def load(self, folder):

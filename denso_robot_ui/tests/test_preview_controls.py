@@ -48,8 +48,8 @@ class PreviewControlTests(unittest.TestCase):
         window = self.window
         commands = []
         window.move_requested.connect(lambda *args: commands.append(args))
-        # Independent of the saved tool settings: the Z check below is for the flange.
-        window.set_cartesian_at_tool(False)
+        # Independent of the saved tool settings: the Z check below is for the flange (No tool).
+        window.tool_tab.select_none()
         self.assert_cartesian_matches_joints()
         with patch.object(window.robot_view, "solve_target_xyz_mm") as solve:
             for spin, value in zip(window.joint_spins, [10, 120, 120, 15, 5, 25]):
@@ -109,28 +109,28 @@ class PreviewControlTests(unittest.TestCase):
     def test_tool_reference_moves_cartesian_point_not_joints(self):
         window = self.window
         view = window.robot_view
-        for spin, value in zip(window.tool_offset, (10, 100, 50)):
-            spin.setValue(value)
+        from denso_robot_ui.tests import make_test_tool
         window.joint_spins[0].setValue(30)
         joints = [spin.value() for spin in window.joint_spins]
-        window.set_cartesian_at_tool(False)
+        window.tool_tab.select_none()  # No tool: the Cartesian point is the flange (2026-12-16).
+        self.assertFalse(window.cartesian_at_tool())
         self.assertIsNone(view.cartesian_offset())
         self.assert_cartesian_matches_joints()
         flange_pose = view.model.tcp_pose(view.target)
         flange = [spin.value() for spin in window.xyz]
-        window.set_cartesian_at_tool(True)
+        window.tool_tab.load(make_test_tool(tcp_mm=[10.0, 100.0, 50.0]))  # A tool: its TCP.
+        self.assertTrue(window.cartesian_at_tool())
         self.assertEqual([spin.value() for spin in window.joint_spins], joints)
         self.assert_cartesian_matches_joints()
         expected = np.asarray(flange) + flange_pose[:3, :3] @ np.array([10., 100., 50.])
         np.testing.assert_allclose([spin.value() for spin in window.xyz], expected, atol=0.051)
-        self.assertEqual(window.cartesian_reference.currentText(), "TCP")
         window.tool_offset[2].setValue(80)
         self.assertEqual([spin.value() for spin in window.joint_spins], joints)
         self.assert_cartesian_matches_joints()
 
     def test_cartesian_edit_solves_for_tool_head(self):
         window = self.window
-        window.set_cartesian_at_tool(True)
+        self.assertTrue(window.cartesian_at_tool())  # The test tool is loaded.
         window.joint_spins[1].setValue(20)
         target = [spin.value() for spin in window.xyz]
         target[0] -= 20
@@ -142,7 +142,6 @@ class PreviewControlTests(unittest.TestCase):
     def test_tool_axes_follow_tool_point_and_visibility(self):
         window = self.window
         view = window.robot_view
-        window.set_cartesian_at_tool(False)
         tcp = view.model.tcp_pose(view.target)
         expected = tcp[:3, 3] + tcp[:3, :3] @ (np.array(window.tool_offset_mm()) / 1000)
         np.testing.assert_allclose(view.tool_axis_items[1].pos[0], expected, atol=1e-9)

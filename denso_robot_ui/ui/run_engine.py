@@ -464,7 +464,7 @@ class RunEngineMixin:
 
     # ----- Simulate preview -----
     def _start_preview(self, legs=None, start=None, speed=None, what="the move", planned=None, on_done=None,
-                       joint_speed=None):
+                       joint_speed=None, ease="both"):
         """Simulate: the target robot plays moves along the real arm's path (joint moves in
         joint space, linear moves straight; ui/motion_preview.py). Nothing is sent.
         Default: from the robot's pose (live, or the last known one) to the target, with the
@@ -472,11 +472,14 @@ class RunEngineMixin:
         `planned` (motion_preview.plan format) replaces the planning; `on_done()` is called when
         the preview ends by itself (not on Stop), and the start is not announced (Self-motion).
         `joint_speed` (%): joint legs at another speed than the linear ones (a plot's way to the
-        start: joint moves run at the plot's external speed, linear legs at their Travel share)."""
+        start: joint moves run at the plot's external speed, linear legs at their Travel share).
+        `ease` (with `planned`): see motion_preview.pose_at; a move started from the `on_done` of
+        the one before goes on from that one's overrun, so the time runs on without a gap."""
         if planned is not None:
-            self._preview_move = {"planned": planned, "t0": time.monotonic(),
+            carry, self._preview_carry = getattr(self, "_preview_carry", 0.0), 0.0
+            self._preview_move = {"planned": planned, "t0": time.monotonic() - carry, "ease": ease,
                                   "duration": motion_preview.total_s(planned), "on_done": on_done}
-            self.show_simulated_pose(motion_preview.pose_at(planned, 0.0))  # First frame now (see below).
+            self.show_simulated_pose(motion_preview.pose_at(planned, carry * getattr(self, "preview_rate", 1.0), ease))
             self._preview_timer.start()
             self._update_controls()
             return
@@ -507,11 +510,14 @@ class RunEngineMixin:
         if move is None:
             return
         elapsed = (time.monotonic() - move["t0"]) * getattr(self, "preview_rate", 1.0)
-        self.show_simulated_pose(motion_preview.pose_at(move["planned"], elapsed))
+        self.show_simulated_pose(motion_preview.pose_at(move["planned"], elapsed, move.get("ease", "both")))
         if elapsed >= move["duration"]:
             self._stop_preview()
             if move.get("on_done"):
+                # A move started from on_done goes on from this one's overrun (real seconds).
+                self._preview_carry = (elapsed - move["duration"]) / getattr(self, "preview_rate", 1.0)
                 move["on_done"]()
+                self._preview_carry = 0.0
 
     def _stop_preview(self, keep=False):
         """`keep`: Stop pressed, the target stays where the preview stopped (end_simulated_pose)."""

@@ -82,7 +82,6 @@ class SettingsTests(unittest.TestCase):
                     window.plotter.place_spins["rz"].setValue(30)
                     window.self_motion.orientation.setCurrentIndex(3)  # Tool Y down.
                     window.self_motion.tilt.setValue(45)
-                    window.set_cartesian_at_tool(False)
                     window.path_type.setCurrentIndex(window.path_type.findData("linear"))
                     while window.points_table.rowCount():
                         window.points_table.removeRow(0)
@@ -125,7 +124,7 @@ class SettingsTests(unittest.TestCase):
                 self.assertEqual(saved["PLOTTER_FILE"], str(drawing))
                 # The drawing is restored from settings even after the file is gone.
                 drawing.unlink()
-                self.assertFalse(saved["CARTESIAN_TARGET_AT_TOOL"])
+                self.assertNotIn("CARTESIAN_TARGET_AT_TOOL", saved)  # Follows the Tool tab (2026-12-16).
                 # The TCP is the tool's (tool.json); settings.json keeps which tool was loaded.
                 self.assertEqual(json.loads((tool / "tool.json").read_text(encoding="utf-8"))["tcp_mm"],
                                  [5.0, -20.0, 75.0])
@@ -182,12 +181,12 @@ assert restored.plotter.plot_acceleration.value() == 2000
 assert restored.plotter.place_spins["rz"].value() == 30
 assert restored.plotter.drawing is not None and len(restored.plotter.drawing.strokes) == 1
 assert restored.plotter.file_label.text().startswith("square.svg: 1 lines, "), restored.plotter.file_label.text()
-assert not restored.cartesian_at_tool()
+assert restored.cartesian_at_tool()  # A tool is loaded: its TCP.
 assert restored.tool_offset_mm() == [5.0, -20.0, 75.0]
 assert restored.path_type.currentData() == 'linear'
 assert restored.self_motion.orientation.currentText() == 'Tool Y down' and restored.self_motion.tilt.value() == 45
 assert restored.points() == [('Home', [250.0, -10.5, 300.0]), ('B', [200.0, 50.0, 150.0])], restored.points()
-assert restored.robot_view.cartesian_offset() is None
+assert restored.robot_view.cartesian_offset() is not None
 assert not restored.robot_view.tool_axis_items[0].visible() and not restored.robot_view.tool_link_items[0].visible()
 assert restored.robot_view.tool_axis_items[1].visible()  # The target's tool axes have their own setting.
 assert all(not item.visible() for item in

@@ -3,14 +3,7 @@
 
 ## 1. Questions & ToDo (user only, Claude does not edit)
 
-
-Run the robot session in project_status.md 11.4
-
-Few new tasks after previous one is done
-- Add support for selecting paper size (A4, A3, ...) paper and placing it to 3D view. It is just visual aid.
-- Add high accuracy setting to Plotter tabs advanced settings UI
-- Move legend scroll bard from right side to left side (when visible)
-- Self-motion is now smoother, but there is still pauses (maybe between moves), can we get rid of these? Id did some self-motion, you can check logs.
+Test: Run the robot session in project_status.md 11.4
 
 ## 2. Issues (user only, Claude does not edit)
 
@@ -132,8 +125,9 @@ Safety stays as it is today: every path is checked before it is sent, Stop works
 ### 7.4 Self-motion
 
 - The Self-motion tab moves the joints at random while the pen tip (TCP) stays in place, until Stop. Each step turns the tool inside a cone around "down" (Tilt limit), or freely with Orientation Free.
-- Each step turns smoothly through up to 4 random orientations (a rotation spline), solved with the pen tip fixed every 3° of turn and sent as one free curve (Move S) through those joint poses, so the arm moves at an even speed inside a step (2026-12-15; before: a chain of short Move L legs that slowed at every join). If no path through 4 orientations is found, 2, then 1 (the straight turn). Simulate plays the same points at the time the plot timing model gives (path, tool turn rate, joint speed).
-- Steps run on without a stop (2026-12-16; ⏳ robot): each step is planned in a separate planning process (started when the tab is shown; it runs beside the window instead of sharing Python's lock with it: a planning thread took about 20 s a step in the tests, whose `QTest.qWait` holds the lock) from the planned end of the step before, two steps ahead, starting the way that step ended. In Execute the whole self-motion is one open-ended run (`start_moves(open_end=True)`, `extend_moves`): each step is added while the one before runs, its curve defined meanwhile, and queued blended (`@P`) behind it. Before: the arm stood still 1.3–2.2 s between steps of 0.5–1.1 s at 20% (log 2026-12-16 09:25: planning 0.6–1.5 s, curve definition 0.3–0.6 s, send). Simulate plays the next step as soon as the one before ends.
+- Each step turns smoothly through up to 4 random orientations, solved with the pen tip fixed every 2.5° of turn (3° until 2026-12-16: Simulate's tip then drifted just over 0.1 mm between points) and sent as one free curve (Move S) through those joint poses, so the arm moves at an even speed inside a step (2026-12-15; before: a chain of short Move L legs that slowed at every join). If no path through 4 orientations is found, 2, then 1 (the straight turn). Simulate plays the same points at the time the plot timing model gives (path, tool turn rate, joint speed).
+- Steps run on without a stop (2026-12-16; ⏳ robot): each step is planned in a separate planning process (started when the tab is shown; it runs beside the window instead of sharing Python's lock with it: a planning thread took about 20 s a step in the tests, whose `QTest.qWait` holds the lock) from the planned end of the step before, two steps ahead, starting the way that step ended. In Execute the whole self-motion is one open-ended run (`start_moves(open_end=True)`, `extend_moves`): each step is added while the one before runs, its curve defined meanwhile, and queued blended (`@P`) behind it. Before: the arm stood still 1.3–2.2 s between steps of 0.5–1.1 s at 20% (log 2026-12-16 09:25: planning 0.6–1.5 s, curve definition 0.3–0.6 s, send). Simulate plays the next step as soon as the one before ends, at even speed: only the first step eases in (2026-12-16; each step used to start and stop gently).
+- Smoother wander (2026-12-16; ⏳ robot): the orientations go on in one direction with a small drift (15–30° apart, `HEADING_DRIFT` 0.25), steered back gradually near the cone's edge, and the next step starts in the direction the last one ended (3 draws in 4). The turn through them is a local cubic (`hermite_turn`) that leaves exactly along the incoming direction, so steps join without a corner (the rotation spline before started each step with its own tangent). Offline, 12 steps at tilt 30°: joint-direction bends at the joins mean 13° (max 34–54°) against 25–31° (max 145–152°) before; bends over 20° inside steps 21–33 against 48–55. A cone under 15° or a start outside the cone keeps the independent draws.
 - Start refuses when |J5| < 10° (wrist singularity).
 - ✅ On the robot (Move L chains): pen tip within 0.1 mm of its point. ⏳ The free-curve steps on the robot (10.1 #24).
 
@@ -152,7 +146,7 @@ Safety stays as it is today: every path is checked before it is sent, Stop works
 - `app.log` has every move sent, with times.
 - **Scripts** (app closed; dry run unless `--go`; each needs the user's yes):
   - `python -X utf8 -m denso_robot_ui.tools.robot_plot_check [--drawing FILE] [--scale %] [--runs 10/10,30/50] [--lift MM] [--lines-only] [--no-arcs] [--no-lines] [--no-free-curves] [--tolerance MM] [--rotate-along] [--corner-rounding N] [--blend-pen-changes] [--at X,Y[,RZ]] [--shift DX,DY] [--stop-after S] [--skip-unreachable] [--turn-up] [--turn-drawing] [--tool NAME] [--mock] [--go]`: plots through the app's window code with the pen lifted; reports estimate vs measured, pauses, joins, way to the start and return vs Simulate. Results in `logs/plots/plot_check_*.json`.
-  - `python -X utf8 -m denso_robot_ui.tools.robot_self_motion_check [--steps N] [--speed %] [--at X,Y,Z] [--stop-after S] [--tool NAME] [--mock] [--go]`: Self-motion's steps and Stop, judged from feedback.
+  - `python -X utf8 -m denso_robot_ui.tools.robot_self_motion_check [--steps N] [--speed %] [--at X,Y,Z] [--stop-after S] [--tool NAME] [--mock] [--go]`: Self-motion as one run (2026-12-16), judged from feedback: pen tip, no standstill from the first motion to Stop, the speed at each join (recorded), Stop.
   - `python -X utf8 -m denso_robot_ui.tools.robot_close_check [--times N] [--mock | --go]`: opens, connects and closes the app; no motion.
   - `python -m denso_robot_ui.tools.robot_probe` `info`, `chain`, `rbs`, `record`: speed limited to 25%, moves to 60 mm; Ctrl+C sends MotionSkip.
   - `python -X utf8 -m denso_robot_ui.tools.robot_tool_check [--tool N] [--static | --go] [--offline J1,…,J6]`: T16, the pen as the controller's tool.
@@ -160,6 +154,7 @@ Safety stays as it is today: every path is checked before it is sent, Stop works
 - **Tools:** a tool is a folder under `Plotter tools/` (renamed from `tools/` 2026-12-15; tools for other tabs, such as a plasma cutter, get their own folder later) with `tool.json` (TCP, mounting, orientation, parts, tool box, parameters, formulas; format in `robot/tool.py`) and optional 3D files in mm (STL, OBJ, PLY). The Tool tab lists them in a dropdown, with No tool, and saves every edit to its `tool.json`. Each part with *Collision* on is a convex envelope for the self-collision guard and the way to the start; a tool without parts is its tool box. Formulas are plain arithmetic, never run as Python (`robot/tool.py` `evaluate`).
   - `Plotter tools/HorizontalHolder`, `Plotter tools/VerticalHolder` (2026-12-15, ⏳ not checked on the robot): new versions of PenPlotter, the first pen holder (removed 2026-12-15; in git history, with its calibration shift of −28.5 mm along the pen). HorizontalHolder is the default tool. The vertical pen points along the flange Z (Plotter pen axis: tool Z). Mounting Z is 0, not −5 as in PenPlotter: the new exports have the flange face at file X 0. Parameters as in PenPlotter (pen 140 mm, Ø11.13 mm); the Fusion pen is 150 mm, Ø10 mm. By formulas the pen rests in the 90° V-slot with its tip fixed, and the screw (HandleWithScrew) touches the pen: it moves out 1.207 mm per mm of diameter, 0 at Ø10. Diameter limits from the models: Ø6–19.5 mm horizontal, Ø7–19.5 mm vertical (below that the handle meets the holder). The TCP is on the pen's tip and Calibrate moves the pen part along the pen. Calibrate before plotting. QuickToolAdapter.stl is PenPlotter's QuickAdapter exported in the new coordinates: position 0 puts it in the same place on the flange.
   - `Plotter tools/TestTool`: no 3D files; a 40 × 40 × 100 mm tool box, TCP (0, 0, 100) mm.
+  - `reach.svg` in a tool's folder: its Reach limit (9.1), made by `plotter/reach_map.py` (rays from the robot's axis every 2° of J1, every pen angle and wrist tried, edges to 1 mm); Update reach limit on the Tool tab makes it again (HorizontalHolder about 3 minutes). Paper height 0 for all three tools (2026-12-16): HorizontalHolder 119–470 mm from the axis, VerticalHolder 139–429 mm, TestTool 131–418 mm.
 
 ### 7.7 Kinematics: where the arm's joint angles are computed
 
@@ -211,7 +206,8 @@ Terms follow industrial-robot (DENSO) and CNC / plotter usage. **Rule:** use the
 | Term | Meaning |
 |---|---|
 | Joint (J1–J6) | One robot axis; its position is an angle in degrees. |
-| Flange | The J6 mounting face where the tool is attached. |
+| Flange | The J6 mounting face where the tool is attached. With No tool (Tool tab) the Cartesian X / Y / Z on Angles & target are the flange's; with a tool, its TCP's (2026-12-16; the Point selector TCP / Flange was removed). |
+| Plotter sub-tabs | Layout, Paper, Toolpath and Settings under the Plotter tab (2026-12-16; were the Layout, Paper sheet, Toolpath and Advanced settings boxes). |
 | TCP (tool center point) | The working point of the tool: here the pen tip. |
 | Tool | What is mounted on the flange: a folder under `Plotter tools/`, or **No tool** (dropdown on the Tool tab) (TCP at the flange). Checked by the self-collision guard and drawn in the 3D view. |
 | Mounting | Position and rotation of the whole tool on the flange (rotations X, then Y, then Z). |
@@ -244,7 +240,9 @@ Terms follow industrial-robot (DENSO) and CNC / plotter usage. **Rule:** use the
 | Safe height | The pen height above the paper at the start and end. |
 | Pen-up height | Height of travel moves above the paper. |
 | Paper height | The Z of the paper surface (pen tip touching); default 0 mm. |
-| Paper sheet | A paper size (A5–A1, Letter, Legal) shown in the 3D view where the real sheet lies (Plotter tab, Advanced settings: Paper, Paper X / Y, Paper rotation; Paper under drawing centres it on the drawing). A visual aid only. Not the same as Paper outline (the drawing's bounding rectangle). |
+| Paper sheet | A paper size (A5–A1, Letter, Legal) shown in the 3D view where the real sheet lies (Plotter tab, Paper sub-tab: Paper, Paper X / Y, Paper rotation; Paper under drawing centres it on the drawing; in the 3D view Shift + drag on the paper outside the drawing moves it, Shift + right-drag rotates it). A visual aid only. Not the same as Paper outline (the drawing's bounding rectangle). |
+| X-ray (3D view) | The button next to 3D / 2D / ?: on, the drawing, toolpath, pen tracks, paper sheet, reach limit and Points path show through the robot (as before 2026-12-16); off, the robot hides them like real objects (also in 2D). Markers, axes and labels stay on top. Saved as `VIEW_XRAY`. |
+| Reach limit | The line in the 3D view around where the selected tool's pen tip can touch the paper (Tool tab, Reach limit box, Update reach limit; saved as `reach.svg` in the tool's folder). Worked out for the paper flat at the Plotter's paper height, the pen turned freely about its axis at each line's start (Turn pen while up on; Turn pen while drawing and Rotate pen along line off), joint limits and the quick self-collision check. A guide only: Generate checks every drawing. |
 | Pen Z | The pen tip's Z target on the Plotter tab, with jog steps. |
 | Calibrate (Plotter) | With the pen touching the paper: sets the tool offset along the pen axis so the pen tip is at the paper height. |
 | Drawing (Plotter) | The file path row with Browse; the drawing's size below it. |
@@ -291,11 +289,11 @@ Marked so far: Motion, Connection and status, Angles & target, View settings and
 | 16 | **Performance. Built 2026-12-15:** the full robot meshes are cached with the simplified ones (`.cache/robot_mesh`; the window opens in 0.73 s instead of 0.93 s on Claude's test PC, from the second start on), and a free-curve point takes one controller read less (`_rbs_run(free=True)`; was 13–17.6 ms per point). | ⏳ Robot (11.4 B1: ms per point) |
 | 19 | **Short moves are send-limited** (gear DXF at 70%, 412 Move L of 0.46 mm: one move every 64 ms, so 28.0 s at 10% and 28.2 s at 5%). **Fixed 2026-12-15:** three or more lines in a row under 2 mm (inside one stretch) are refitted with arcs and lines within 0.05 mm (`track.runs` "short", `SHORT_LINE_MM`, `SHORT_LINE_RUN`, `SHORT_LINE_FIT_MM`; test_exact_paths), and the estimate has a least time per move. Gear at 150% offline: 190 blended Move C / L, no free curves, 15.4 s at 10%, 19.9 s at 5% (the user's runs as free curves or tiny lines: 29–37 s, with stops). A first version made them free curves: 41 curves, more than 20, so definitions during the plot (7.3). | ⏳ Robot (11.4 B3, C3) |
 | 23 | **More than 20 small free curves stop the arm** (gear, Lines off, 2026-12-15 14:30; 7.3). **Built 2026-12-15:** in a drawing with more than 20 free curves, the shortest under 20 mm become arcs and lines within 0.05 mm until 20 are left (`track._refit_small_curves`): the gear needs 20 free curves instead of 81, all defined before the start, 13.2 s estimated. Longer curves stay free curves. **Also fixed:** a curve whose move went out before its queued definition was defined twice, the second time under the next number, which shifted the numbers of all later curves (`RobotWorker._curve_sent`; this explains the about 40 definitions after the last curve). | ⏳ Robot (11.4 B9) |
-| 24 | **Self-motion as free curves** (2026-12-15, 7.4): each step is one Move S through joint poses 3° of turn apart; offline the pen tip stays within 0.01 mm at the points and Simulate within 0.1 mm (test_self_motion). On the robot not yet run: the pen tip between the points, the even speed, Stop during a step. Stop between steps removed 2026-12-16 (10.2). On the robot also check: no stop at the joins between steps, the pen tip at the blended joins, Stop during a step (the next step is held until 0.5 s before the running one's planned end). | ⏳ Robot (11.4 B8, scripted) |
+| 24 | **Self-motion as free curves** (2026-12-15, 7.4): each step is one Move S through joint poses 3° (2.5° since 2026-12-16) of turn apart; offline the pen tip stays within 0.01 mm at the points and Simulate within 0.1 mm (test_self_motion). On the robot not yet run: the pen tip between the points, the even speed, Stop during a step. Stop between steps removed 2026-12-16 (10.2). On the robot also check: no stop at the joins between steps, the pen tip at the blended joins, Stop during a step (the next step is held until 0.5 s before the running one's planned end). The smoother wander (2026-12-16, 7.4): check the motion looks continuous, without corners. | ⏳ Robot (11.4 B8, scripted) |
 | 20 | **Stop latency.** The disconnect on Stop during a free curve is fixed (2026-12-15, robot re-run passed). But RobSlave refuses MotionSkip while a move waits behind the running one, so Stop took effect only when the running move ended (2.0 s into a free curve). **Fixed 2026-12-15:** the next move is queued only `STOP_QUEUE_AHEAD_S` 0.5 s before the running move's planned end (`run_engine._hold_queue`; test_run_engine); shorter moves still queue at once. Risk: a move that runs over 0.5 s longer than planned stops at its end before the next. `robot_plot_check --stop-after` now counts the arm still only over fresh feedback samples. | ⏳ Robot (11.4 B2) |
 | 21 | **Ink dots at pen down and pen up** (logo close-up, 2026-12-15; the T8 circles showed a small tick there too): the pen rests on the paper while the arm stops. **Built:** *Blend pen down and up* (off by default; `PEN_CHANGE_PASS_N` 1): the pen-down move and the last move before the lift are sent with `@1`; `robot_plot_check --blend-pen-changes`. Test in test_plotter. | ⏳ Robot + photo (11.4 C1, C2) |
 | 22 | **Rotate pen along line, corners** (T14, 2026-12-15): every 10° step of a turn on the spot stopped (19 standstills, the user saw the wrist stop). **Fixed:** the steps flow into each other (`_turns_on_the_spot` in `_mark_blends`, with Blend moves); the arm still stops before and after the turn. The T15 wave's speed swings with the turn rate (9–21 mm/s at 10%) stay: that is the holder (7.3). | ⏳ Robot (11.4 B5, B6) |
-| 25 | **Partly reachable lines and turning the pen** (7.3). **Built 2026-12-16:** *Skip unreachable lines* leaves out only the parts out of reach; *Let the pen angle change* split into *Turn pen while up* and *Turn pen while drawing*. Offline, drawn with one pen angle / *Turn pen while up*: HorizontalHolder, TestVectorImage 150% at x 330, y 60: 89.5% / 99.2% (before: 0%); VerticalHolder, T26 at x 400: 74.4%. VerticalHolder gains almost nothing from turning (its pen is on J6). If H2 and H4 pass, *Turn pen while up* becomes the default. | ⏳ Robot (11.4 B10, H1–H5) |
+| 25 | **Partly reachable lines and turning the pen** (7.3). **Built 2026-12-16:** *Skip unreachable lines* leaves out only the parts out of reach; *Let the pen angle change* split into *Turn pen while up* and *Turn pen while drawing*. Offline, drawn with one pen angle / *Turn pen while up*: HorizontalHolder, TestVectorImage 150% at x 330, y 60: 89.5% / 99.2% (before: 0%; 84.3% / 96.5% with the 135 mm pen and TCP 71 mm since 35c70db); VerticalHolder, T26 at x 400: 74.4%. VerticalHolder gains almost nothing from turning (its pen is on J6). If H2 and H4 pass, *Turn pen while up* becomes the default. | ⏳ Robot (11.4 B10, H1–H5) |
 | 26 | **Generate is slow for a large drawing partly out of reach** with *Skip unreachable lines* and both turn settings on: the frog (128.9%, x 193, y −4, HorizontalHolder, 4974 waypoints) took 9 min 46 s in the app (2026-12-16 00:34, other jobs running on the PC), about 2 minutes of it before planning starts. Not yet profiled. | ⏳ Open |
 
 **Fit data (2026-12-14, motion time in s, measured; pen lifted, travel at draw speed; recordings `logs/plots/plot_check_20261214-1130*`–`1132*`, `-1157*`).**
@@ -311,8 +309,6 @@ Marked so far: Motion, Connection and status, Angles & target, View settings and
 2026-12-15 runs: `logs/plots/plot_check_20261215-*.json`; pen-turn runs `logs/probes/20261215-1310*`, `-1412*`, `-1413*` (`_T25_summary.json`).
 
 ### 10.2 Fixed, not yet committed
-
-None.
 
 ## 11. Robot tests
 
@@ -358,13 +354,14 @@ All steps of the plan ran (B1–B9, C2–C4); C5 (flat nib) and D1 were not run.
 
 - ✅ Every command of 11.4 planned with `--mock` at x 300, y 0, rz 90° with VerticalHolder (2026-12-15): all reachable, guard and ground check on, J5 at least 9° from 0°, the tool's lowest point 0.9 mm below the pen tip (the ground check allows 1 mm). Stop, the pen-on-paper logo, Self-motion and the close check were also run to the end on the mock.
 - ✅ Planned again with `--mock` after the reach changes (2026-12-16), each with its tool: the estimates of B1–B9 and C1–C4 are unchanged, Self-motion's steps and the close check pass, and the new steps B10 and H1–H5 plan with the guard and ground check on. The script's "lowest along every move" now follows straight moves as straight (it sampled them as joint moves and showed up to 15 mm too low on long moves near the edge of reach).
+- ✅ Planned again with `--mock` after the timing refit (2026-12-16 afternoon): every step plans with the guard and ground check on; the estimates in 11.4 are the new ones (B3 gear 15.4 → 27.4 s and B9 13.2 → 22.2 s: the minimum move time 0.14 s; T24 25.7 s). HorizontalHolder now has a 135 mm, Ø10 mm pen and its TCP 71 mm out (was 140 mm, Ø11, 98.5 mm; commit 35c70db), so H1–H3 draw a little less (84% / 96.5% / 96.5%). `robot_self_motion_check` rewritten for the open-ended run and checked end to end on the mock.
 - ✅ #16 and #23 are built (10.1) and tested offline; both have a robot step below.
 
 Dropped: T16 the pen as the controller's tool (2026-12-15; the script `robot_tool_check` stays); tests at 50–100% speed, T3, T5, T7 L → L dips, T13 (2026-12-14).
 
 ### 11.4 Next session, step by step
 
-**Target:** close 10.1 #4, #6, #16, #19–#25, the ground check (7.5) and both new holders' models (7.6). Claude runs every step from a script, reads the result and says pass or fail; feedback is the judge except where a photo is asked for. You are needed at the pendant the whole time, and by hand only in A, H0, D and where it says **You**. Order: 0, A, B, C, H, D. H can be left for another day.
+**Target:** close 10.1 #4 (with T24 from the app, B11), #6, #16, #19–#25 (#24 with today's smooth Self-motion), the ground check (7.5) and both new holders' models (7.6). Claude runs every step from a script, reads the result and says pass or fail; feedback is the judge except where a photo is asked for. You are needed at the pendant the whole time, and by hand only in A, H0, D and where it says **You**. Order: 0, A, B, C, H, D. H can be left for another day.
 
 - `PC` = `py -3 -X utf8 -m denso_robot_ui.tools.robot_plot_check --tool VerticalHolder --at 300,0,90` (always the same tool and place, whatever is saved in the app). **The script can't see which holder is on the flange:** `--tool` must match it. Guard and ground check are on in every run.
 - **How a step goes:** Claude shows the exact command, you say yes, Claude runs it. First the same command without `--go` (it connects and starts RobSlave, nothing moves), then with `--go`.
@@ -376,7 +373,7 @@ Dropped: T16 the pen as the controller's tool (2026-12-15; the script `robot_too
 1. Close the app. In the project folder: `git pull`, then `git submodule update --init`. If the pull is refused because of local changes (usually `settings.json` or a `tool.json`), stop and let Claude look; don't discard them.
 2. `py -3 -m pip install -r denso_robot_ui/requirements.txt`.
 3. Open Claude Code in the project folder and say: "Run the robot session in Project_status.md 11.4".
-4. Claude runs `PC --scale 70 --runs 10/10 --mock` and `py -3 -X utf8 -m denso_robot_ui.tools.robot_self_motion_check --tool VerticalHolder --mock` (no robot). Pass: the output names VerticalHolder, the estimate is about 12.2 s, the steps are planned. If `py` is not found, use `python` instead in every command.
+4. Claude runs `PC --scale 70 --runs 10/10 --mock` and `py -3 -X utf8 -m denso_robot_ui.tools.robot_self_motion_check --tool VerticalHolder --mock` (no robot). Pass: the output names VerticalHolder, the estimate is about 13.6 s, the steps are planned. If `py` is not found, use `python` instead in every command.
 
 **A. Setup (You, about 10 minutes)**
 
@@ -389,16 +386,17 @@ Dropped: T16 the pen as the controller's tool (2026-12-15; the script `robot_too
 
 | Step | Command | Closes | Pass |
 |---|---|---|---|
-| B1 Logo, the known plot first | `PC --scale 70 --runs 10/10 --go` | #4, #16, ground check | Within 5% of 12.2 s; no pause over 0.15 s; path within 0.3 mm (p95); ground check raises nothing; definition under 15 ms per point |
-| B2 Stop | `PC --drawing testdata/robot_tests/T7_long_curve_and_chain.svg --scale 100 --runs 10/10,10/10 --stop-after 9 --go` | #20 | Run 1: arm still within 1 s of Stop, 0 moves sent after it. Run 2: within 5% of 12.4 s, no pause over 0.15 s |
-| B3 Short lines | `PC --drawing testdata/involute-gear-20-teeth.dxf --scale 150 --runs 10/10,5/10 --go` | #19, #4 | Within 10% of 15.4 s and 19.9 s; no pause over 0.15 s; path within 0.3 mm (p95) |
-| B4 Test image | `PC --drawing testdata/TestVectorImage_v1.dxf --scale 70 --runs 10/10 --go` | #4 | Within 5% of 10.9 s |
-| B5 Pen turns at corners | `PC --drawing testdata/robot_tests/T14_corners.svg --scale 100 --runs 10/10 --rotate-along --go` | #22, #4 | Within 10% of 8.0 s. **You:** the pen turns in one motion at each corner, no ticking |
-| B6 Pen turns along a curve | `PC --drawing testdata/robot_tests/T15_wave_200mm.svg --scale 100 --runs 10/10 --rotate-along --go` | #22, #4 | Within 10% of 14.6 s; path within 0.3 mm (p95) |
-| B7 Pen turns round the gear | `PC --drawing testdata/involute-gear-20-teeth.dxf --scale 150 --runs 10/10 --rotate-along --go` | Rotate along with VerticalHolder (7.3) | Within 10% of 251 s (about 4 minutes); no error; path within 0.3 mm (p95). **You:** mainly the last joint turns, back and forth over about 500° |
-| B8 Self-motion | `py -3 -X utf8 -m denso_robot_ui.tools.robot_self_motion_check --tool VerticalHolder --steps 5 --speed 10 --go` (pen tip held at 280, 0, 80 mm) | #24 | The script prints PASS: pen tip within 0.5 mm, no standstill over 0.1 s inside a step, still within 1 s of Stop. The pause between steps is recorded, not judged |
-| B9 Many small free curves | `PC --drawing testdata/involute-gear-20-teeth.dxf --scale 150 --runs 10/10 --no-lines --go` | #23 | 20 free curves, all defined before the first move; within 10% of 13.2 s; no pause over 0.15 s; path within 0.3 mm (p95) |
-| B10 Lines partly out of reach | `PC --at 400,0,0 --drawing testdata/robot_tests/T26_reach.svg --scale 100 --runs 10/10 --skip-unreachable --go` | #25 | Dry run: about 74% drawn in 3 pieces, pen up to 428 mm from the robot's axis. Then: within 10% of 7.1 s; no error near the edge of reach; path within 0.3 mm (p95). **You:** the arm is nearly stretched out; watch that nothing is in front of it |
+| B1 Logo, the known plot first | `PC --scale 70 --runs 10/10 --go` | #4, #16, ground check | Within 5% of 13.6 s; no pause over 0.15 s; path within 0.3 mm (p95); ground check raises nothing; definition under 15 ms per point |
+| B2 Stop | `PC --drawing testdata/robot_tests/T7_long_curve_and_chain.svg --scale 100 --runs 10/10,10/10 --stop-after 9 --go` | #20 | Run 1: arm still within 1 s of Stop, 0 moves sent after it. Run 2: within 5% of 14.7 s, no pause over 0.15 s |
+| B3 Short lines | `PC --drawing testdata/involute-gear-20-teeth.dxf --scale 150 --runs 10/10,5/10 --go` | #19, #4 | Within 10% of 27.4 s and 30.3 s; no pause over 0.15 s; path within 0.3 mm (p95) |
+| B4 Test image | `PC --drawing testdata/TestVectorImage_v1.dxf --scale 70 --runs 10/10 --go` | #4 | Within 5% of 12.5 s |
+| B5 Pen turns at corners | `PC --drawing testdata/robot_tests/T14_corners.svg --scale 100 --runs 10/10 --rotate-along --go` | #22, #4 | Within 10% of 8.7 s. **You:** the pen turns in one motion at each corner, no ticking |
+| B6 Pen turns along a curve | `PC --drawing testdata/robot_tests/T15_wave_200mm.svg --scale 100 --runs 10/10 --rotate-along --go` | #22, #4 | Within 10% of 20.4 s; path within 0.3 mm (p95) |
+| B7 Pen turns round the gear | `PC --drawing testdata/involute-gear-20-teeth.dxf --scale 150 --runs 10/10 --rotate-along --go` | Rotate along with VerticalHolder (7.3) | Within 10% of 269 s (about 4.5 minutes); no error; path within 0.3 mm (p95). **You:** mainly the last joint turns, back and forth over about 500° |
+| B8 Self-motion | `py -3 -X utf8 -m denso_robot_ui.tools.robot_self_motion_check --tool VerticalHolder --steps 5 --speed 10 --go` (pen tip held at 280, 0, 80 mm) | #24 | The script prints PASS: pen tip within 0.5 mm, no standstill over 0.1 s from the first motion to Stop (so no stop at the joins between steps), still within 1 s of Stop. It also prints the speed at each join as a share of the median (1.0: no dip; recorded, not judged). **You:** the motion looks continuous, without corners or slowing at the joins |
+| B9 Many small free curves | `PC --drawing testdata/involute-gear-20-teeth.dxf --scale 150 --runs 10/10 --no-lines --go` | #23 | 20 free curves, all defined before the first move; within 10% of 22.2 s; no pause over 0.15 s; path within 0.3 mm (p95) |
+| B10 Lines partly out of reach | `PC --at 400,0,0 --drawing testdata/robot_tests/T26_reach.svg --scale 100 --runs 10/10 --skip-unreachable --go` | #25 | Dry run: about 74% drawn in 3 pieces, pen up to 428 mm from the robot's axis. Then: within 10% of 7.4 s; no error near the edge of reach; path within 0.3 mm (p95). **You:** the arm is nearly stretched out; watch that nothing is in front of it |
+| B11 T24 from the app (**You** plot, Claude reads) | Open the app (VerticalHolder, Execute, 10%). Plotter: load `testdata/robot_tests/T24_many_curves.svg`, scale 100%, X 300, Y 0, rotation 90°, Paper height as calibrated, Pen-up height 5 mm and the pen lifted: set Z (Layout) to 5 mm. Generate, then Execute. Close the app afterwards. Claude reads the recording in `logs/plots/` | #4 (T24 +17%) | Measured time against the estimate (25.7 s) and the script's 22.11 s (2026-12-15): if the app is as fast as the script, the model's minimum move time is too long for T24; if slower, the app sends slower than the scripts |
 
 **C. Pen on the paper, 10% (needs A3)**
 
@@ -419,11 +417,11 @@ H0 (**You**): raise the pen at least 50 mm and turn the motors off. Change to Ho
 
 | Step | Command | Closes | Pass |
 |---|---|---|---|
-| H1 One pen angle | `PH --go` | #25, #4 | Dry run: about 89% drawn, 4 parts left out. Then: within 10% of 21.7 s; no error; path within 0.3 mm (p95) |
-| H2 Turn pen while up | `PH --turn-up --go` | #25 | Dry run: about 99% drawn in 3 pieces, pen angle changing 25°. Then as H1, within 10% of 23.7 s. **You:** the pen turns only in the air |
-| H3 Turn pen while drawing | `PH --turn-drawing --go` | #25 | Dry run: about 99% drawn in 1 piece, pen angle changing 20°. Then as H1, within 10% of 25.2 s. **You:** the pen turns evenly, without stops |
-| H4 H2 on the paper | `PH --turn-up --lift 0 --go` | #25 | Within 10% of 23.7 s. Don't move the paper before H5 |
-| H5 H3 on the paper, on top | `PH --turn-drawing --lift 0 --go` | #25 | Within 10% of 25.2 s. **You:** photo from straight above with the ruler, and close-ups where the pen was lifted in H4. Pass: the pieces meet and the two outlines lie within 0.5 mm. A gap means the pen tip is not where the tool's TCP says |
+| H1 One pen angle | `PH --go` | #25, #4 | Dry run: about 84% drawn in 3 pieces, 3 parts left out. Then: within 10% of 20.2 s; no error; path within 0.3 mm (p95) |
+| H2 Turn pen while up | `PH --turn-up --go` | #25 | Dry run: about 96.5% drawn in 3 pieces, pen angle changing 30°. Then as H1, within 10% of 24.2 s. **You:** the pen turns only in the air |
+| H3 Turn pen while drawing | `PH --turn-drawing --go` | #25 | Dry run: about 96.5% drawn in 1 piece, pen angle changing 30°. Then as H1, within 10% of 32.1 s. **You:** the pen turns evenly, without stops |
+| H4 H2 on the paper | `PH --turn-up --lift 0 --go` | #25 | Within 10% of 24.2 s. Don't move the paper before H5 |
+| H5 H3 on the paper, on top | `PH --turn-drawing --lift 0 --go` | #25 | Within 10% of 32.1 s. **You:** photo from straight above with the ruler, and close-ups where the pen was lifted in H4. Pass: the pieces meet and the two outlines lie within 0.5 mm. A gap means the pen tip is not where the tool's TCP says |
 
 H4 and H5 only if H1–H3 pass. H2 and H4 decide whether *Turn pen while up* becomes the default.
 

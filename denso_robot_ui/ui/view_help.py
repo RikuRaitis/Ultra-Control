@@ -1,6 +1,6 @@
 """The "?" button's pop-up over the 3D view: every mouse and key control of the view. The
 controls themselves are in scene_view.py and pyqtgraph's GLViewWidget (3D camera),
-plotter_tab.handle_view_mouse (Shift) and view_panel.py; keep HELP in step with them."""
+plotter_tab.handle_view_mouse (Shift: drawing and paper sheet) and view_panel.py; keep HELP in step with them."""
 from __future__ import annotations
 
 from PySide6.QtCore import QPoint, Qt
@@ -19,6 +19,7 @@ HELP = (
         ("Ctrl + wheel", "Wider or narrower lens"),
         ("Arrow keys", "Orbit (click the view first)"),
         ("3D button again", "Reset the camera"),
+        ("X-ray button (box with a line)", "Drawings and toolpaths show through the robot (on) or hide behind it (off); also in 2D"),
     )),
     ("2D view", (
         ("Left-drag or middle-drag", "Pan"),
@@ -31,6 +32,10 @@ HELP = (
         ("Shift + left-drag", "Move the drawing"),
         ("Shift + right-drag", "Rotate the drawing"),
         ("Shift + wheel", "Scale the drawing"),
+    )),
+    ("Paper sheet (3D and 2D, not while simulating)", (
+        ("Shift + left-drag on the paper", "Move the paper (outside the drawing)"),
+        ("Shift + right-drag on the paper", "Rotate the paper (outside the drawing)"),
     )),
     ("View list", (
         ("Click an item", "Show or hide it"),

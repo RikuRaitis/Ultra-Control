@@ -309,6 +309,39 @@ class PlotterTabTests(unittest.TestCase):
         saved = plotter.settings()["PLOTTER_PAPER"]
         self.assertEqual(saved, {"size": "A4", "x": 300, "y": 0, "rz": 0})
 
+    def test_shift_drag_on_the_paper_moves_and_rotates_it(self):
+        """2026-12-16: Shift + drag on the paper outside the drawing moves the paper; on the
+        drawing it still moves the drawing."""
+        plotter = self.plotter
+        plotter.load_file(str(self.svg))
+        plotter.paper_size.setCurrentIndex(plotter.paper_size.findData("A3"))  # 297 x 420 mm.
+        plotter._paper_under_drawing()  # Centre (300, 0); the drawing lies inside it.
+        drawing_before = plotter.placement()
+        hits = []
+
+        class Press:
+            def __init__(self, button):
+                self._button = button
+
+            def button(self):
+                return self._button
+        with patch.object(plotter, "_plane_hit", lambda ev, placement: np.array(hits[-1], float)):
+            hits.append((300 + 120, 150, 50))  # On the paper, far outside the small drawing.
+            self.assertTrue(plotter.handle_view_mouse("press", Press(Qt.LeftButton)))
+            hits.append((300 + 130, 160, 50))
+            plotter.handle_view_mouse("move", None)
+            plotter.handle_view_mouse("release", None)
+            self.assertEqual([plotter.paper_spins[k].value() for k in ("x", "y")], [310, 10])
+            self.assertEqual(plotter.placement().as_dict(), drawing_before.as_dict())  # The drawing stays.
+            hits.append((310 + 100, 10, 50))  # Rotate about the paper's centre by 90°.
+            plotter.handle_view_mouse("press", Press(Qt.RightButton))
+            hits.append((310, 10 + 100, 50))
+            plotter.handle_view_mouse("move", None)
+            plotter.handle_view_mouse("release", None)
+            self.assertAlmostEqual(plotter.paper_spins["rz"].value(), 90.0, places=1)
+            hits.append((300, 0, 50))  # On the drawing: the drawing is grabbed, not the paper.
+            self.assertFalse(plotter._grab_paper(None))
+
     def test_high_path_accuracy_is_one_setting_in_both_tabs(self):
         window, mirror = self.window, self.plotter.high_path_accuracy
         self.assertFalse(mirror.isChecked())
@@ -1292,18 +1325,22 @@ class PlotterTabTests(unittest.TestCase):
                     window.close()
 
     def test_tab_layout(self):
-        """Layout, Toolpath (buttons, then speeds) and a plain Advanced settings box (2026-12-10)."""
+        """Sub-tabs Layout, Paper, Toolpath (speeds, then buttons) and Settings (2026-12-16; were
+        boxes one under the other)."""
         plotter = self.plotter
         layout_box, speeds, advanced = plotter.setup_boxes
-        self.assertEqual((layout_box.title(), advanced.title()), ("Layout", "Advanced settings"))
+        tabs = plotter.sub_tabs
+        self.assertEqual([tabs.tabText(i) for i in range(tabs.count())], ["Layout", "Paper", "Toolpath", "Settings"])
+        pages = plotter.sub_pages
         for widget in (plotter.place_spins["x"], plotter.scale, plotter.tolerance, plotter.pen_axis,
                        plotter.calibrate_button, plotter.z_row, plotter.pen_row):
-            self.assertTrue(layout_box.isAncestorOf(widget))
-        toolpath = plotter.generate_button.parentWidget()
-        self.assertEqual(toolpath.title(), "Toolpath")
-        self.assertTrue(toolpath.isAncestorOf(speeds) and speeds.isAncestorOf(plotter.draw_speed))
+            self.assertTrue(layout_box.isAncestorOf(widget) and pages["layout"].isAncestorOf(widget))
+        self.assertTrue(pages["paper"].isAncestorOf(plotter.paper_size))
+        self.assertTrue(pages["toolpath"].isAncestorOf(speeds) and speeds.isAncestorOf(plotter.draw_speed))
+        self.assertTrue(pages["toolpath"].isAncestorOf(plotter.generate_button))
         for widget in (plotter.travel_lift, plotter.start_lift, plotter.commands_button, plotter.show_search):
-            self.assertTrue(plotter.advanced.isAncestorOf(widget))
+            self.assertTrue(plotter.advanced.isAncestorOf(widget) and pages["settings"].isAncestorOf(widget))
+        tabs.setCurrentWidget(pages["settings"])
         self.assertTrue(plotter.advanced.isVisibleTo(plotter))
         # Toolpath messages go to the status bar (and the log), not the tab.
         self.assertFalse(plotter.track_status.isVisibleTo(plotter))

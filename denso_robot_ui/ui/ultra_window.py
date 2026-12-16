@@ -281,16 +281,6 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         self.side_layout.insertWidget(0, box)
 
     def _tool_box(self):
-        # Shown on the Angles & target tab (_cartesian_controls).
-        self.cartesian_reference = QComboBox()
-        self.cartesian_reference.addItem(self.tr("TCP"), True)
-        self.cartesian_reference.addItem(self.tr("Flange"), False)
-        self.cartesian_reference.setCurrentIndex(0 if getattr(config, "CARTESIAN_TARGET_AT_TOOL", True) else 1)
-        self.cartesian_reference.setAccessibleName(self.tr("Cartesian point"))
-        self.cartesian_reference.setToolTip(
-            "TCP: X/Y/Z and inverse kinematics use the tool centre point (the pen tip, Tool tab). "
-            "Flange: they use the J6 flange. Both in robot coordinates; moves are always sent as "
-            "joint angles.")
         from .tool_tab import ToolTab
         self.tool_tab = self.tool_page = ToolTab(self)
         self.tool_offset = self.tool_tab.tcp  # TCP spins (mm, flange frame).
@@ -299,7 +289,6 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         self.robot_view.panel.tool_part_colors = self.tool_tab.part_colors
         self.robot_view.panel.set_tool_part_color = self.tool_tab.set_part_color
         self.robot_view.set_tool(self.tool_offset_mm(), self.cartesian_at_tool())
-        self.cartesian_reference.currentIndexChanged.connect(self._tool_changed)
         for spin in self.tool_offset:
             spin.valueChanged.connect(self._tool_changed)
 
@@ -389,11 +378,10 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         return [spin.value() for spin in self.tool_offset]
 
     def cartesian_at_tool(self):
-        """True: Cartesian targets are the tool head; False: the J6 flange."""
-        return bool(self.cartesian_reference.currentData())
-
-    def set_cartesian_at_tool(self, at_tool):
-        self.cartesian_reference.setCurrentIndex(0 if at_tool else 1)
+        """True: Cartesian targets are the tool's TCP (a tool is loaded); False: the J6 flange (No
+        tool). 2026-12-16: follows the Tool tab (was the Point setting on Angles & target)."""
+        tab = getattr(self, "tool_tab", None)
+        return tab is not None and tab.tool.folder is not None
 
     def _tool_changed(self, *_):
         # Keep the joint target; only the Cartesian reference point moves.
@@ -416,7 +404,7 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         for i,(low,high) in enumerate(config.JOINT_LIMITS.values()):
             # Wheel: Ctrl 0.1°, Shift 5°; the slider has 0.1° steps.
             row = AxisRow(f"J{i+1}", low, high, decimals=2, suffix=" °", scale=10,
-                          small_step=0.1, big_step=5.0, limit_suffix="°", steps=JOG_STEPS)
+                          small_step=0.1, big_step=5.0, steps=JOG_STEPS)
             self.axis_rows.append(row)
             spin, slider = row.spin, row.slider
             slider.setValue(round(spin.value()*10)); self.joint_sliders.append(slider)
@@ -662,7 +650,6 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
     def _cartesian_controls(self, g):
         self.xyz=[]; self.xyz_sliders=[]; self.xyz_rows=[]
         g.addWidget(AxisHeader(self.tr("Cartesian")),7,0,1,6)
-        g.addWidget(AxisHeader(self.tr("Point"), self.cartesian_reference),8,0,1,6)
         for i,(axis,lo,hi) in enumerate((("X",-650,650),("Y",-650,650),("Z",-650,900))):
             # Wheel: Ctrl 1 mm, Shift 10 mm.
             row = AxisRow(axis, lo, hi, decimals=1, suffix=" mm", scale=1, small_step=1.0, big_step=10.0,
@@ -695,6 +682,7 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         view.panel.load(load_styles(getattr(config, "VIEW_ITEMS", None), legacy=config),
                         load_panel(getattr(config, "VIEW_PANEL", None), legacy=config))
         view.apply_all_styles()
+        view.set_xray(getattr(config, "VIEW_XRAY", True) is not False)
 
     def _acceleration_changed(self, value):
         # Applied when the next move or run sets the external speed.
@@ -1204,7 +1192,8 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
     def save_settings(self):
         self.tool_tab.flush()  # The tool's own settings go to its tool.json.
         config.save_settings(
-            remove=("TOOL_OFFSET_MM", "TOOL_BOX_MM"),  # Now in the tool's tool.json.
+            remove=("TOOL_OFFSET_MM", "TOOL_BOX_MM",  # Now in the tool's tool.json.
+                    "CARTESIAN_TARGET_AT_TOOL"),  # Follows the Tool tab (2026-12-16).
             TOOL_PATH=self.tool_tab.path_setting(),  # "" for no tool.
             CONTROLLER_IP=self.ip.text().strip(),
             CONTROLLER_PORT=self.port.value(),
@@ -1215,12 +1204,12 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
             VIEW_ITEMS=self.robot_view.panel.style_settings(),
             VIEW_PANEL=self.robot_view.panel.panel_settings(),
             VIEW_MODE=self.robot_view.view_mode,
+            VIEW_XRAY=self.robot_view.xray,
             VIEW_FULL_DETAIL_ROBOT=self.full_detail_robot.isChecked(),
             COLLISION_TOOL_WRIST_CHECK=self.tool_wrist_check.isChecked(),
             COLLISION_GROUND_CHECK=self.ground_check.isChecked(),
             SELF_COLLISION_GUARD_ENABLED=self.self_collision_guard.isChecked(),
             TOOL_DOWN_AXIS=self.axis_down.currentIndex(),
-            CARTESIAN_TARGET_AT_TOOL=self.cartesian_at_tool(),
             PATH_TYPE=self.path_type.currentData(),
             MAIN_SPLITTER_SIZES=[int(v) for v in self.splitter.sizes()],
             # Last known robot pose, shown at the next start until feedback arrives (preview only).

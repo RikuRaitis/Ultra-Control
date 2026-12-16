@@ -4,11 +4,14 @@
 
 Runs the app's own Self-motion tab offscreen. The arm first goes (PTP) to a pose with the pen
 tip at --at (default 280,0,80 mm, tool pointing down), checked for self-collision like every
-move. Then --steps steps run; Stop is pressed --stop-after s into the next one. From the
-feedback it reports, per step: the pen tip's largest distance from its point, the longest
-standstill inside the step, and the pause before the step; then how long the arm moved after
-Stop. Without --go: connects (which starts RobSlave), checks the way to the pose and plans
---steps steps; nothing moves. --mock: no robot. settings.json is not written.
+move. Then the steps run as the tab runs them (2026-12-16: one open-ended run, each step queued
+blended behind the one before); Stop is pressed --stop-after s after step --steps + 1 is sent.
+From the feedback it reports over the whole run: the pen tip's largest distance from its point,
+the longest standstill between the first motion and Stop (there should be none at the joins),
+the speed at each join against the run's median (recorded, not judged), and how long the arm
+moved after Stop. Without --go: connects (which starts RobSlave), checks the way to the pose and
+plans --steps steps as the tab chains them; nothing moves. --mock: no robot. settings.json is not
+written.
 """
 import argparse
 import json
@@ -24,35 +27,38 @@ STILL_DEG_S = 1.0      # All joints slower than this: standing still.
 PASS_TIP_MM, PASS_STILL_S, PASS_STOP_S = 0.5, 0.1, 1.0
 
 
-def step_report(samples, spans, tip_of, point):
-    """Per step (`spans`: (start, end) on the samples' clock) the pen tip's largest distance (mm)
-    from `point`, the longest standstill between its first and last motion, and the pause since
-    the step before."""
+def run_report(samples, joins, tip_of, point, smooth_s=0.2, window_s=1.0):
+    """The whole run from the feedback `samples`: the pen tip's largest distance (mm) from
+    `point`, the longest standstill between the first and the last motion, the duration, and per
+    join (`joins`: when each step after the first was sent, on the samples' clock; the engine
+    sends it about 0.5 s before the running step's planned end) the slowest joint speed within
+    `window_s` after it against the run's median (1.0: no dip)."""
     t = np.array([s[0] for s in samples])
     q = np.array([s[1][:6] for s in samples], dtype=float)
-    tip = np.array([tip_of(row) for row in q])
-    off = np.linalg.norm(tip - point, axis=1)
+    off = np.linalg.norm(np.array([tip_of(row) for row in q]) - point, axis=1)
     rate = np.abs(np.diff(q, axis=0)).max(axis=1) / np.maximum(np.diff(t), 1e-3)
-    rows, before = [], None
-    for start, end in spans:
-        inside = np.flatnonzero((t[:-1] >= start) & (t[1:] <= end))
-        moving = inside[rate[inside] > STILL_DEG_S]
-        if not len(moving):
-            rows.append({"tip_off_mm": None, "still_s": None, "pause_s": None, "duration_s": None})
-            continue
-        first, last = moving[0], moving[-1]
-        longest, since = 0.0, None
-        for i in range(first, last + 1):
-            if rate[i] > STILL_DEG_S:
-                since = None
-            else:
-                since = t[i] if since is None else since
-                longest = max(longest, t[i + 1] - since)
-        rows.append({"tip_off_mm": round(float(off[first:last + 2].max()), 3), "still_s": round(float(longest), 3),
-                     "pause_s": None if before is None else round(float(t[first] - before), 2),
-                     "duration_s": round(float(t[last + 1] - t[first]), 2)})
-        before = t[last + 1]
-    return rows
+    moving = np.flatnonzero(rate > STILL_DEG_S)
+    if not len(moving):
+        return None
+    first, last = moving[0], moving[-1]
+    longest, since = 0.0, None
+    for i in range(first, last + 1):
+        if rate[i] > STILL_DEG_S:
+            since = None
+        else:
+            since = t[i] if since is None else since
+            longest = max(longest, t[i + 1] - since)
+    mid = 0.5 * (t[:-1] + t[1:])
+    speed = np.array([rate[(mid >= m - smooth_s / 2) & (mid <= m + smooth_s / 2)].mean() for m in mid])
+    median = float(np.median(speed[first:last + 1]))
+    dips = []
+    for join in joins:
+        near = (mid >= join) & (mid <= join + window_s) & (np.arange(len(mid)) <= last)
+        if near.any() and median > 0:
+            dips.append(round(float(speed[near].min() / median), 2))
+    return {"tip_off_mm": round(float(off[first:last + 2].max()), 3), "still_s": round(float(longest), 3),
+            "duration_s": round(float(t[last + 1] - t[first]), 2), "median_deg_s": round(median, 1),
+            "join_speed": dips}
 
 
 def main():
@@ -109,14 +115,15 @@ def main():
         session.abort("the way to the start pose is not free; jog the arm up or nearer first")
 
     if not args.go:
-        seed, rng = list(pose), np.random.default_rng(1)
-        for step in range(1, args.steps + 1):
+        seed, rng, lead = list(pose), np.random.default_rng(1), None
+        for step in range(1, args.steps + 2):  # The step Stop comes in too.
             points, planned = plan_step(model, window.collision_checker(), seed, point / 1000.0, offset, down,
                                         tab.tilt.value(), rng, list(config.JOINT_LIMITS.values()),
-                                        180.0 * args.speed / 100.0, speed_mm_s(args.speed))
+                                        180.0 * args.speed / 100.0, speed_mm_s(args.speed), lead=lead)
             off = max(np.linalg.norm(tip_of(q) - point) for q in points)
             say(f"step {step}: {len(points)} points, about {sum(p[1] for p in planned):.1f} s, pen tip within {off:.3f} mm")
             seed = list(points[-1])
+            lead = model.tcp_pose(dict(zip(NAMES, points[-2])))[:3, :3] if len(points) > 2 else None
         session.finish()
 
     session.execute_mode()
@@ -125,35 +132,38 @@ def main():
     session.spin(0.5)
     point = tip_of(window.snapshot.joints[:6])  # As reached.
     window.worker.start_recording()
-    marks, tab.steps = [], 0
+    tab.steps = 0
     tab.start()
-    seen = 0
     if not tab.running:
         session.abort("Self-motion did not start")
     end = time.monotonic() + 60 * (args.steps + 1)
-    while seen <= args.steps:
+    run = None
+    while run is None or run.get("sent", -1) < args.steps:  # Step --steps + 1 sent: the arm is near its start.
         session.app.processEvents(); time.sleep(0.005)
         if session.warnings or not tab.running or time.monotonic() > end:
             session.abort(f"Self-motion ended early: {(session.warnings or [tab.status.text()])[-1]}")
-        if tab.steps > seen:
-            seen = tab.steps
-            marks.append(time.monotonic())
+        if run is None and window.sequence is not None and window.sequence["kind"] == "Self-motion":
+            run = window.sequence
+    seen = args.steps + 1
     session.spin(args.stop_after)
     tab.stop()
     still = session.time_to_still()
     session.spin(0.5)
     samples = window.worker.stop_recording()
-    rows = step_report(samples, list(zip(marks, marks[1:])), tip_of, point) if len(samples) > 2 else []
+    joins = sorted(at for index, at in run.get("started_at", {}).items() if index >= 1)
+    report = run_report(samples, joins, tip_of, point) if len(samples) > 2 else None
+    rows = report
     rest = float(np.linalg.norm(tip_of(window.snapshot.joints[:6]) - point))
-    for number, row in enumerate(rows, 1):
-        say(f"step {number}: {row['duration_s']} s, pen tip off by {row['tip_off_mm']} mm at most, longest standstill "
-            f"inside {row['still_s']} s, pause before it {row['pause_s']} s")
-    say(f"Stop {args.stop_after:g} s into step {seen}: arm still after {'-' if still is None else f'{still:.2f}'} s, "
+    if report:
+        say(f"run: {report['duration_s']} s, pen tip off by {report['tip_off_mm']} mm at most, longest standstill "
+            f"{report['still_s']} s, median joint speed {report['median_deg_s']} °/s, slowest at each join "
+            f"(share of the median): {report['join_speed']}")
+    say(f"Stop {args.stop_after:g} s after step {seen} was sent: arm still after {'-' if still is None else f'{still:.2f}'} s, "
         f"pen tip {rest:.2f} mm from its point")
-    good = bool(rows) and still is not None and still <= PASS_STOP_S and all(
-        r["tip_off_mm"] is not None and r["tip_off_mm"] <= PASS_TIP_MM and r["still_s"] <= PASS_STILL_S for r in rows)
-    say(f"{'PASS' if good else 'CHECK'} (pen tip within {PASS_TIP_MM} mm, no standstill over {PASS_STILL_S} s in a step, "
-        f"still within {PASS_STOP_S:g} s of Stop)")
+    good = report is not None and still is not None and still <= PASS_STOP_S and \
+        report["tip_off_mm"] <= PASS_TIP_MM and report["still_s"] <= PASS_STILL_S
+    say(f"{'PASS' if good else 'CHECK'} (pen tip within {PASS_TIP_MM} mm, no standstill over {PASS_STILL_S} s from the "
+        f"first motion to Stop, still within {PASS_STOP_S:g} s of Stop)")
     if not args.mock:
         out = REPO / "logs" / "probes" / f"self_motion_{time.strftime('%Y%m%d-%H%M%S')}.json"
         out.parent.mkdir(parents=True, exist_ok=True)

@@ -1,7 +1,8 @@
 """The Self-motion tab: the pen tip (TCP) stays where it is while the joints move at random
-until Stop. Each step turns the tool smoothly through several random orientations inside a cone
-around "down" (or, with Orientation Free, random turns about any axis): a rotation spline through
-them, solved with the pen tip fixed every CURVE_STEP_DEG of turn, and sent as one free curve
+until Stop. Each step turns the tool smoothly through several orientations inside a cone around
+"down" (or, with Orientation Free, about any axis) that wander on in one direction, drifting a
+little (2026-12-16), and a smooth turn through them that starts the way the step before ended
+(hermite_turn), solved with the pen tip fixed every CURVE_STEP_DEG of turn, and sent as one free curve
 (Move S) through those joint poses, so the arm moves at an even speed without stopping inside a
 step (2026-12-15; before, a chain of short Move L legs, each sent on its own, slowed at every
 join and stopped at every step). Simulate plays the step on the target robot; Execute sends it
@@ -43,7 +44,11 @@ PREVIEW_TURN_STEP_DEG = 0.4   # Simulate frames: joints are interpolated between
 MIN_STEP_S = 0.5              # Simulate: shortest time of one step.
 FREE_TURN_DEG = 45.0          # Orientation Free: largest random turn of one step.
 STEP_KEYS = 4                 # Random orientations one step turns through (fewer if no path is found).
-CURVE_STEP_DEG = 3.0          # Turn between the free curve's points (pen tip solved at each).
+KEY_TURN_DEG = (15.0, 30.0)   # Turn from one key orientation to the next (smooth wander).
+HEADING_DRIFT = 0.25          # How much the turn's axis may change from key to key (smooth wander).
+WANDER_MIN_TILT_DEG = 15.0    # A narrower tilt cone keeps the independent key draws.
+STEER_BACK = 0.8              # Smooth wander: how firmly the turn is steered back from the cone's edge.
+CURVE_STEP_DEG = 2.5          # Turn between the free curve's points (pen tip solved at each; 3.0 let the tip drift 0.1 mm between them).
 MAX_CURVE_POINTS = 200        # The RC7 takes at most 200 points per free curve.
 PLAN_POLL_MS = 20             # How often the planning thread's result is looked for.
 STEPS_AHEAD = 2               # Execute: steps planned beyond the running one.
@@ -74,6 +79,42 @@ def random_orientation(rng, axis, tilt_limit_deg, current):
         swing = Rotation.from_rotvec(math.pi * across / np.linalg.norm(across))
     twist = Rotation.from_rotvec(direction * math.radians(rng.uniform(-TWIST_RANGE_DEG, TWIST_RANGE_DEG)))
     return (twist * swing).as_matrix() @ current
+
+
+def drift_orientation(rng, current, heading, axis, tilt_limit_deg):
+    """The next key orientation of a smooth wander (2026-12-16): `current` (3x3) turned by
+    KEY_TURN_DEG about an axis that drifts a little from `heading` (unit rotation axis, world
+    frame), so the turn keeps its direction instead of turning a corner at every key. With a
+    tool `axis` (not Free) a turn that would lean the tool past `tilt_limit_deg` is steered back
+    towards down. Returns (orientation, new heading)."""
+    from scipy.spatial.transform import Rotation
+    start = np.asarray(heading, float)
+    for attempt in range(4):
+        heading = start + HEADING_DRIFT * rng.normal(size=3)
+        if axis is not None and tilt_limit_deg > 0:
+            # Steered towards down more the further the tool leans (gently near the middle,
+            # firmly near the cone's edge, more on each retry), so the wander curves away from
+            # the edge instead of bouncing off it.
+            pointing = current[:, axis]
+            back = np.cross(pointing, [0.0, 0.0, -1.0])  # Turning about this brings the axis down.
+            if np.linalg.norm(back) > 1e-9:
+                lean = tool_axis_tilt_deg(current, axis) / tilt_limit_deg
+                heading = heading + (attempt + 1) * STEER_BACK * lean ** 2 * back / np.linalg.norm(back)
+        heading /= np.linalg.norm(heading)
+        turn = Rotation.from_rotvec(heading * math.radians(rng.uniform(*KEY_TURN_DEG)))
+        candidate = turn.as_matrix() @ current
+        if axis is None or tool_axis_tilt_deg(candidate, axis) <= tilt_limit_deg:
+            return candidate, heading
+    # Still leaning too far: this key as an independent draw inside the cone.
+    return random_orientation(rng, axis, tilt_limit_deg, current), heading
+
+
+def turn_heading(before, after):
+    """The unit rotation axis (world frame) that turns orientation `before` to `after` (3x3)."""
+    from scipy.spatial.transform import Rotation
+    vector = (Rotation.from_matrix(after) * Rotation.from_matrix(before).inv()).as_rotvec()
+    length = np.linalg.norm(vector)
+    return None if length < 1e-9 else vector / length
 
 
 def random_turn(rng, current, max_turn_deg=FREE_TURN_DEG):
@@ -125,32 +166,79 @@ def waypoints(model, seed, tcp, offset, target_rotation, max_turn_deg=MAX_TURN_D
     return points
 
 
+def _right_jacobian_inverse(phi):
+    """Inverse right Jacobian of the rotation group at rotation vector `phi`: maps a body-frame
+    angular velocity to the rate of change of `phi` (R = R0 * exp(phi))."""
+    theta = float(np.linalg.norm(phi))
+    cross = np.array([[0.0, -phi[2], phi[1]], [phi[2], 0.0, -phi[0]], [-phi[1], phi[0], 0.0]])
+    if theta < 1e-6:
+        return np.eye(3) + 0.5 * cross
+    return (np.eye(3) + 0.5 * cross
+            + (1.0 / theta ** 2 - (1.0 + math.cos(theta)) / (2.0 * theta * math.sin(theta))) * cross @ cross)
+
+
+def hermite_turn(rotations, incoming=None, per_deg=10):
+    """Self-motion's smooth turn (2026-12-16) through `rotations` (scipy Rotation, the start
+    first), sampled `per_deg` times per degree: on each leg a cubic in the leg's rotation vector,
+    with the angular velocity at each key set from its neighbours (Catmull-Rom, time = turn
+    angle, so about one degree per unit everywhere). Only the keys next to a leg shape it, and
+    the start leaves along `incoming` (unit body-frame axis: the way the step before ended), so
+    consecutive steps join without a corner. Returns the samples (scipy Rotation)."""
+    from scipy.spatial.transform import Rotation
+    count = len(rotations)
+    legs = [(rotations[i].inv() * rotations[i + 1]).as_rotvec() for i in range(count - 1)]
+    lengths = [max(float(np.linalg.norm(leg)), 1e-6) for leg in legs]
+    speeds = []  # Angular velocity at each key, its own frame (rad per rad of turn).
+    for i in range(count):
+        if i == 0:
+            speeds.append(np.asarray(incoming, float) if incoming is not None else legs[0] / lengths[0])
+        elif i == count - 1:
+            speeds.append(-(rotations[i].inv() * rotations[i - 1]).as_rotvec() / lengths[-1])  # Arrives straight.
+        else:
+            before = -(rotations[i].inv() * rotations[i - 1]).as_rotvec() / lengths[i - 1]
+            after = (rotations[i].inv() * rotations[i + 1]).as_rotvec() / lengths[i]
+            speeds.append((before * lengths[i] + after * lengths[i - 1]) / (lengths[i - 1] + lengths[i]))
+    samples = [rotations[0]]
+    for i, (leg, length) in enumerate(zip(legs, lengths)):
+        start_rate = speeds[i] * length  # Per unit of the leg's own parameter u in [0, 1].
+        end_rate = _right_jacobian_inverse(leg) @ speeds[i + 1] * length
+        u = np.linspace(0.0, 1.0, max(2, int(math.ceil(math.degrees(length) * per_deg)) + 1))[1:, None]
+        h = ((u ** 3 - 2 * u ** 2 + u) * start_rate + (-2 * u ** 3 + 3 * u ** 2) * leg + (u ** 3 - u ** 2) * end_rate)
+        samples.append(rotations[i] * Rotation.from_rotvec(h))
+    return Rotation.concatenate(samples)
+
+
 def smooth_waypoints(model, seed, tcp, offset, keys, step_deg=CURVE_STEP_DEG, lead=None):
-    """Joint waypoints from `seed` along a smooth turn (rotation spline, even angular speed)
+    """Joint waypoints from `seed` along a smooth turn (hermite_turn, even angular speed)
     through the orientations `keys` (3x3 each), the pen tip fixed at `tcp`, one every
     `step_deg` of turn at most. `lead` (3x3): the orientation just before `seed` on the step
     before, so the turn starts the way that one ended (steps run on without a corner).
     Raises SelfMotionError as waypoints()."""
-    from scipy.spatial.transform import Rotation, RotationSpline
+    from scipy.spatial.transform import Rotation
     seed = np.asarray(seed, float)[:6]
     start = model.tcp_pose(dict(zip(NAMES, seed)))[:3, :3]
-    leading = [] if lead is None else [np.asarray(lead, float)]
-    rotations = Rotation.from_matrix(leading + [start] + [np.asarray(k, float) for k in keys])
-    turns = [math.degrees((a.inv() * b).magnitude()) for a, b in zip(rotations[:-1], rotations[1:])]
-    if max(turns[len(leading):]) > MAX_TURN_DEG + 1e-6:
+    rotations = Rotation.from_matrix([start] + [np.asarray(k, float) for k in keys])
+    if max(np.degrees((rotations[:-1].inv() * rotations[1:]).magnitude())) > MAX_TURN_DEG + 1e-6:
         raise SelfMotionError("the turn is too large")
-    times = np.concatenate([[0.0], np.cumsum(np.maximum(turns, 1e-3))])
-    spline = RotationSpline(times, rotations)
-    # Dense samples from the seed on, then points evenly spaced in turn (the spline's speed varies a little).
-    dense = np.linspace(times[len(leading)], times[-1], 40 * len(keys) + 1)
-    rotated = spline(dense)
-    along = np.concatenate([[0.0], np.cumsum(np.degrees((rotated[:-1].inv() * rotated[1:]).magnitude()))])
+    incoming = None
+    if lead is not None:
+        back = (rotations[0].inv() * Rotation.from_matrix(np.asarray(lead, float))).as_rotvec()
+        if np.linalg.norm(back) > 1e-9:
+            incoming = -back / np.linalg.norm(back)  # The way the step before ended (unit, start's frame).
+    dense = hermite_turn(rotations, incoming)
+    # Points evenly spaced in turn (the curve's speed varies a little).
+    along = np.concatenate([[0.0], np.cumsum(np.degrees((dense[:-1].inv() * dense[1:]).magnitude()))])
     count = max(1, math.ceil(along[-1] / step_deg))
     if count + 1 > MAX_CURVE_POINTS:
         raise SelfMotionError("the turn is too long for one free curve")
-    at = np.interp(np.linspace(0.0, along[-1], count + 1)[1:], along, dense)
+    # Between the two dense samples (about 0.1° apart) either side of each even step.
+    target = np.linspace(0.0, along[-1], count + 1)[1:]
+    after = np.clip(np.searchsorted(along, target), 1, len(dense) - 1)
+    share = np.clip((target - along[after - 1]) / np.maximum(along[after] - along[after - 1], 1e-12), 0.0, 1.0)
+    wanted = dense[after - 1] * Rotation.from_rotvec(
+        (dense[after - 1].inv() * dense[after]).as_rotvec() * share[:, None])
     points, q = [seed], seed
-    for rotation in spline(at).as_matrix():
+    for rotation in wanted.as_matrix():
         solved, position_error, rotation_error = model.solve_flange_pose(
             q, np.asarray(tcp, float) - rotation @ np.asarray(offset, float), rotation, 60,
             POSITION_TOLERANCE_M / 2, ROTATION_TOLERANCE_RAD / 2)
@@ -198,11 +286,23 @@ def plan_step(model, checker, seed, tcp, offset, axis, tilt_limit_deg, rng, limi
     lean = 0.0 if free else tool_axis_tilt_deg(current, axis)
     max_turn = MAX_TURN_DEG + max(0.0, lean - tilt_limit_deg)  # A start outside the cone may need a long way in.
     counts = [k for k in sorted({max(1, keys), 2, 1}, reverse=True) if k <= max(1, keys)]
+    incoming = None if lead is None else turn_heading(np.asarray(lead, float), current)
+    # The smooth wander needs room in the cone; from outside it (a pose set by hand) or with a
+    # narrow cone the keys are independent draws, as before.
+    wander = free or (tilt_limit_deg >= WANDER_MIN_TILT_DEG and lean <= tilt_limit_deg)
     for count in counts:
-        for _ in range(MAX_DRAWS // len(counts) + 1):
+        for draw in range(MAX_DRAWS // len(counts) + 1):
             chain, previous = [], current
+            # A smooth wander that goes on the way the step before turned (three draws in four), or
+            # from a random direction; single keys fall back to the old independent draws.
+            heading = incoming if incoming is not None and draw % 4 != 3 else rng.normal(size=3)
+            heading = heading / np.linalg.norm(heading)
             for _ in range(count):
-                previous = random_turn(rng, previous) if free else random_orientation(rng, axis, tilt_limit_deg, previous)
+                if count > 1 and wander:
+                    previous, heading = drift_orientation(rng, previous, heading, axis, tilt_limit_deg)
+                else:
+                    previous = random_turn(rng, previous) if free else random_orientation(
+                        rng, axis, tilt_limit_deg, previous)
                 chain.append(previous)
             try:
                 if count == 1:  # One orientation: the straight turn (also from outside the cone).
@@ -505,7 +605,9 @@ class SelfMotionTab(QWidget):
         if simulating and not self._waiting:
             return  # The step before is still playing.
         points, planned = self._ready.pop(0)
-        if not simulating and (window.snapshot is None or not window._can_run):
+        # Later steps join the open run, whose engine checks the controller before it sends
+        # (_can_run is False while a move is being sent, so a step ready then stopped the run).
+        if not simulating and (window.snapshot is None or (self.steps == 0 and not window._can_run)):
             self.stop("stopped: controller not ready")
             return
         self.steps += 1
@@ -513,7 +615,9 @@ class SelfMotionTab(QWidget):
         self.status.setText(f"{KIND}: {name}, a free curve through {len(points)} points")
         if simulating:
             self._waiting = False
-            window._start_preview(planned=planned, what=f"{KIND} {name}",
+            # Eased in at the start only: the steps run on at even speed (2026-12-16; each step
+            # used to start and stop gently, so the target slowed to rest at every join).
+            window._start_preview(planned=planned, what=f"{KIND} {name}", ease="in" if self.steps == 1 else "none",
                                   on_done=lambda end=points[-1]: self._step_done(end))
             return
         via, seconds = [[list(q) for q in points]], [planned[0][1]]

@@ -60,12 +60,17 @@ def total_s(planned):
     return sum(duration for _, duration in planned)
 
 
-def pose_at(planned, elapsed):
-    """Joint pose `elapsed` seconds into the planned moves (the end pose after them)."""
+def pose_at(planned, elapsed, ease="both"):
+    """Joint pose `elapsed` seconds into the planned moves (the end pose after them). `ease`:
+    "both" each move starts and stops gently; "in" starts gently and ends at its even speed
+    (the next move runs on, as Self-motion's blended steps do); "none" even speed throughout."""
     for frames, duration in planned:
         if elapsed < duration:
             f = elapsed / duration
-            f = f * f * (3 - 2 * f)  # Gentle start and stop.
+            if ease == "both":
+                f = f * f * (3 - 2 * f)  # Gentle start and stop.
+            elif ease == "in":
+                f = f * f * (2 - f)  # From rest to the move's even speed (slope 1 at the end).
             at = f * (len(frames) - 1)
             i = min(int(at), len(frames) - 2)
             return frames[i] + (frames[i + 1] - frames[i]) * (at - i)

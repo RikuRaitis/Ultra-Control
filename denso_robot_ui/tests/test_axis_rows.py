@@ -246,10 +246,12 @@ class AnglesTabTests(unittest.TestCase):
 
     def test_tool_tip_ball_marks_the_cartesian_target_point(self):
         window, view = self.window, self.window.robot_view
-        window.set_cartesian_at_tool(False)
+        from denso_robot_ui.tests import make_test_tool
+        window.tool_tab.select_none()  # No tool: the Cartesian point is the flange.
         tip = view.tool_tip_items[1].transform().column(3)
         np.testing.assert_allclose([tip.x(), tip.y(), tip.z()], view.model.tcp_pose(view.target)[:3, 3], atol=1e-6)
-        window.set_cartesian_at_tool(True)
+        window.tool_tab.load(make_test_tool())  # A tool: its TCP.
+        self.assertTrue(window.cartesian_at_tool())
         tip = view.tool_tip_items[1].transform().column(3)
         np.testing.assert_allclose([tip.x(), tip.y(), tip.z()], view.target_tcp_mm() / 1000, atol=1e-6)
 
@@ -476,7 +478,7 @@ class AnglesTabTests(unittest.TestCase):
 
     def test_simulated_pen_does_not_cover_the_tcp_marker(self):
         window, view = self.window, self.window.robot_view
-        window.set_cartesian_at_tool(True)
+        self.assertTrue(window.cartesian_at_tool())  # The test tool is loaded.
         view.set_plotter_layer("sim_pen", np.array([[300.0, 0, 50]]))
         self.assertTrue(view.tool_tip_items[1].visible())
         self.assertFalse(view.plotter_items["sim_pen"].visible())  # The red ball stays red.
@@ -517,7 +519,7 @@ class AnglesTabTests(unittest.TestCase):
 
     def test_tool_tip_ball_follows_the_tool_and_setting(self):
         window, view = self.window, self.window.robot_view
-        window.set_cartesian_at_tool(True)
+        self.assertTrue(window.cartesian_at_tool())  # The test tool is loaded.
         window.joint_spins[1].setValue(25)
         tip = view.tool_tip_items[1].transform().column(3)
         np.testing.assert_allclose([tip.x(), tip.y(), tip.z()], view.target_tcp_mm() / 1000, atol=1e-6)

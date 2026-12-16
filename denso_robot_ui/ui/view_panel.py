@@ -95,6 +95,9 @@ GROUPS = (
     ("drawing", "Drawing", (
         _line("paper", "Paper sheet", "#ffffff", 0.6, 1.5, "The paper size chosen in the Plotter tab "
                                                            "(Advanced settings), where the sheet lies. A visual aid only."),
+        _line("reach", "Reach limit", "#ff8c40", 0.7, 1.5, "Where the loaded tool's pen tip reaches the paper "
+                                                            "(Tool tab: Reach limit; the tool folder's reach.svg). A guide "
+                                                            "only: Generate checks every drawing."),
         _line("outline", "Paper outline", "#8cff73", 0.35, 1.0, "The placed drawing's bounding rectangle."),
         _line("drawing_line", "Line", "#66ff4d", 0.95, 2.0, "Straight lines in the SVG / DXF.", "dual"),
         _line("drawing_arc", "Arc", "#1ad9c4", 0.95, 2.0, "Circular arcs in the SVG / DXF.", "dual"),
@@ -262,6 +265,30 @@ def eye_icon(open_eye, size=16):
         for x, dx in ((mid - size * 0.28, -1.5), (mid, 0.0), (mid + size * 0.28, 1.5)):  # Lashes.
             y = mid + size * 0.2 if x != mid else mid + size * 0.27
             p.drawLine(QPointF(x, y), QPointF(x + dx, y + size * 0.17))
+    p.end()
+    return QIcon(pixmap)
+
+
+def xray_icon(xray, size=18):
+    """X-ray (2026-12-16): an orange line across a grey box, over it (on: lines show through the
+    robot) or cut where it passes behind it (off)."""
+    pixmap = QPixmap(size, size)
+    pixmap.fill(Qt.transparent)
+    p = QPainter(pixmap)
+    p.setRenderHint(QPainter.Antialiasing)
+    box = QRectF(size * 0.3, size * 0.2, size * 0.4, size * 0.6)
+    line = QColor(255, 140, 64)
+    p.setPen(QPen(line, 2.0, Qt.SolidLine, Qt.RoundCap))
+    y = size * 0.55
+    if not xray:  # Behind the box: only the parts either side show.
+        p.drawLine(QPointF(1.5, y), QPointF(box.left(), y))
+        p.drawLine(QPointF(box.right(), y), QPointF(size - 1.5, y))
+    p.setPen(QPen(QColor(235, 240, 245), 1.2))
+    p.setBrush(QColor(150, 155, 160, 110 if xray else 255))
+    p.drawRoundedRect(box, 2, 2)
+    if xray:  # Over the box.
+        p.setPen(QPen(line, 2.0, Qt.SolidLine, Qt.RoundCap))
+        p.drawLine(QPointF(1.5, y), QPointF(size - 1.5, y))
     p.end()
     return QIcon(pixmap)
 
