@@ -18,7 +18,7 @@ import math
 
 import numpy as np
 
-from .solve import (PEN_ANGLES_DEG, WRIST_SEEDS_DEG, pen_orientation, solve_track,
+from .solve import (J5_MIN_DEG, PEN_ANGLES_DEG, WRIST_SEEDS_DEG, pen_orientation, solve_track,
                     solve_track_best, wrist_travel_deg)
 
 SAMPLE_MM = 1.0        # Spacing of the points checked along the lines...
@@ -226,6 +226,10 @@ class ReachPlanner:
         self.last = None  # The plan solved last.
         self.missed = False  # A piece was left out because the pen could not get to its start.
         self.turn_up = self.turn_drawing = False  # As planned now (plan).
+        # Lift pen to change arm configuration: where the pen can't fly to the next piece in the
+        # arm's configuration (the other wrist, J6 a turn further, or no straight way), the arm
+        # changes configuration with a joint move at the pen-up height (_plan_for).
+        self.change_config = False
         self.total = sum(path_length(path) for path in paths)
         step = max(SAMPLE_MM, self.total / MAX_SAMPLES)
         self.lines = [_Line(i, path, step) for i, path in enumerate(paths)]
@@ -270,6 +274,7 @@ class ReachPlanner:
         exact = np.linalg.norm(tips - flange[:, :, None], axis=-1) < POSE_ERROR_M
         joints = np.degrees(joints)
         good = exact & within[..., None] & ((joints >= self.limits[:, 0]) & (joints <= self.limits[:, 1])).all(-1)
+        good &= np.abs(joints[..., 4]) >= J5_MIN_DEG  # Clear of the wrist singularity (solve.J5_MIN_DEG).
         return joints.astype(np.float32), good
 
     def _states(self, joints, good, angles):
@@ -283,18 +288,21 @@ class ReachPlanner:
     @staticmethod
     def _neighbours(count, steps):
         """(states, M) the states a state may come from with its pen angle `steps` away, and how
-        many steps each turns. Any wrist and turn of J6: the joint change decides."""
+        many steps each turns. The same wrist (sign of J5: a line or arc can't pass J5 = 0°,
+        RC7 error 607F), any turn of J6: the joint change decides."""
         steps = [0] if count == 1 else steps
-        angle = np.repeat(np.arange(count), 6)
-        table = np.stack([((angle + d) % count) * 6 + other for d in steps for other in range(6)], axis=1)
-        return table, np.repeat(steps, 6)
+        state = np.arange(count * 6)
+        angle, wrist = state // 6, state % 6 // 3
+        table = np.stack([((angle + d) % count) * 6 + wrist * 3 + turn for d in steps for turn in range(3)], axis=1)
+        return table, np.repeat(steps, 3)
 
     # ----- One line -----
-    def _draw(self, joints, good, landing, pos, near, first_piece):
+    def _draw(self, joints, good, landing, pos, near, first_piece, later=None):
         """The parts of a line to draw, [(first sample, last sample, state per sample)]: least
         line left out, then fewest lifts, then least turning. `landing`: the states the pen can
         come down in at each sample; `near`: the pen angle index the pen comes with
-        (`first_piece`: the plan's first, which may start at any)."""
+        (`first_piece`: the plan's first, which may start at any). `later`: the states the pen
+        can come down in once it has drawn and lifted (else `landing` throughout)."""
         count = joints.shape[1]
         angles = count // 6
         table, steps = self._neighbours(angles, [0, -1, 1] if self.turn_drawing else [0])
@@ -311,6 +319,7 @@ class ReachPlanner:
         lifted = np.full(len(joints), -1)
         up, offers = 0.0, air_cost(near)
         first_piece = False  # From here on the pen comes from a piece of this line.
+        fresh = True  # Nothing drawn yet: the pen comes down by `landing`, later by `later`.
         rows = np.arange(count)
         for s in range(len(joints)):
             if s:
@@ -330,7 +339,9 @@ class ReachPlanner:
             if cost[best] < up - 1e-9:
                 up, offers = cost[best], air_cost(angle[best])
                 lifted[s] = best
-            land = good[s] & landing[s] & (up + offers < cost - 1e-9)
+                fresh = False
+            mask = landing[s] if fresh or later is None else later[s]
+            land = good[s] & mask & (up + offers < cost - 1e-9)
             cost[land] = up + offers[land]
             came[s][rows[land]] = -2
         pieces, s = [], len(joints) - 1
@@ -476,7 +487,10 @@ class ReachPlanner:
             ranges[line.index] = (drawable[0], drawable[-1]) if len(drawable) else None
         remaining = [line for line in remaining if ranges[line.index] is not None]
         total = max(1, len(remaining))
-        while remaining:
+        deferred = []  # Lines the plot can't start on: reached later by a change of configuration.
+        while remaining or (deferred and tip is not None):
+            if tip is not None and deferred:
+                remaining, deferred = remaining + deferred, []
             self._check_cancelled()
             self.progress(int(share[0] + (share[1] - share[0]) * (1 - len(remaining) / total)))
             ends = [[line.points[ranges[line.index][k]] for k in (0, 1)] for line in remaining]
@@ -486,14 +500,20 @@ class ReachPlanner:
             parts = []
             landing = self._landing(line, angles, start_states, tip, state, up, ranges[line.index][int(flip)])
             if landing is None:
+                if tip is None and self.change_config:
+                    deferred.append(line)
                 continue
+            later = None
+            if tip is None and self.change_config:  # The first line: later landings may change configuration.
+                later = self._states(*self._poses(line.points + up), angles)[1]
             for _ in range(40):  # Until the plan of this line is free of collisions.
                 good = line.erode(line.reach & ~line.blocked)
                 order, pos = self._walk(line, good[:, angles].any(axis=2))
                 if flip:
                     order, pos = order[::-1], pos[::-1]
                 joints, good = self._states(line.joints[order], good[order], angles)
-                parts = self._draw(joints, good, landing[order], pos, near, tip is None)
+                parts = self._draw(joints, good, landing[order], pos, near, tip is None,
+                                   None if later is None else later[order])
                 if not self._block_collisions(line, order, angles, parts):
                     break
             for first, last, states in parts:
@@ -503,12 +523,23 @@ class ReachPlanner:
                 else:
                     way = self._flight(tip + up, start + up, state, int(states[0]), angles,
                                        line.points[order] + up, first)
+                    if way is None and self.change_config:
+                        q, _ = self._states(line.joints[order[first]][None], line.reach[order[first]][None], angles)
+                        # As high as each side lets the arm rise straight: the safe height, else the pen-up height.
+                        rise = [self.start_lift if self._states(*self._poses((p + self.normal * self.start_lift)[None]),
+                                                                angles)[1][0, k] else self.travel_lift
+                                for p, k in ((tip, state), (start, int(states[0])))]
+                        shown += self._step(state // 6, states[0] // 6, len(angles))
+                        way = "joint"
                     if way is None:  # The pen cannot get there: planned again without (plan), else left out.
                         landing_angle = int(angles[states[0] // 6])
                         line.blocked[order[first], landing_angle] |= self.turn_up
                         self.missed = self.missed or self.turn_up
                         continue
-                    travel, shown = self._unwrapped(way, shown, len(angles), angles)
+                    if way == "joint":
+                        travel = None
+                    else:
+                        travel, shown = self._unwrapped(way, shown, len(angles), angles)
                 profile = [[0.0, shown]]
                 for s in range(1, len(states)):
                     shown += self._step(states[s - 1] // 6, states[s] // 6, len(angles))
@@ -517,6 +548,8 @@ class ReachPlanner:
                 pieces.append({"line": line.index, "from": float(pos[first]), "to": float(pos[last]),
                                "angles": [[at, base + TURN_STEP_DEG * step] for at, step in _corners_only(profile)],
                                "travel": travel})
+                if tip is not None and way == "joint":
+                    pieces[-1].update(joint=True, seed=q[0, states[0]].astype(float).tolist(), rise=rise)
                 tip, state = line.points[order[last]], int(states[-1])
                 near, position = state // 6, tip
                 if len(pieces) == 1:
@@ -579,7 +612,12 @@ class ReachPlanner:
                     landing[:pick + 1] |= np.isfinite(np.array(self._fly(raised[pick::-1], angles, costs, True)[0]))[::-1]
                     untried &= ~landing.any(axis=1)
                     break
-        return landing[nearest] if landing.any() else None
+        flown = landing[nearest] if landing.any() else None
+        if self.change_config:  # Any configuration at the pen-up height (a joint move there).
+            jump = self._states(*self._poses(raised), angles)[1][nearest]
+            if jump.any():
+                return jump if flown is None else flown | jump
+        return flown
 
     def _flight(self, a, b, state, target, angles, along, first):
         """The pen-up way from a (in `state`) to b (in `target`), or None."""
@@ -618,8 +656,8 @@ class ReachPlanner:
         if turn_pen:
             candidates = [(most, range(len(self.angles)), wrist, favourite) for wrist in (0, 1)]
         else:
-            # Either wrist may come into play on the way (J5 passes 0°), so the bound takes both.
-            candidates = sorted(((either[a], [a], wrist, a)
+            # The wrist (sign of J5) stays the same, unless the arm may change configuration in the air.
+            candidates = sorted(((either[a] if self.change_config else reach[a][wrist], [a], wrist, a)
                                  for a in fixed for wrist in (0, 1)), key=lambda c: -c[0] - reach[c[3]][c[2]] * 1e-3)
         best = self.plan() if turn_pen else None
         self.turn_up, self.turn_drawing = turn_up, turn_drawing
@@ -711,13 +749,14 @@ PLAN_ROUNDS = 12  # Planned again this many times around what the solver or the 
 
 
 def solve_reachable(planner, rebuild, common, turn_up=False, turn_drawing=False, along=False, whole=False, check=None,
-                    round_started=lambda: None):
+                    round_started=lambda: None, change_config=False):
     """Plan, build the track (`rebuild(plan)`) and solve and check it as a whole, until every
     waypoint passes. `common`: tool offset, pen axis, pen direction and joint limits. `whole`
     (Skip unreachable lines off): only a plan that draws everything will do. Returns (solution,
     track), the solution's `plan` set; (None, None) when nothing (or not everything) can be
     drawn. Raises Cancelled."""
     model, cancelled, progress = planner.model, planner.cancelled, planner.progress
+    planner.change_config = change_config and not along  # Lift pen to change arm configuration.
     solution = track = None
     for _ in range(PLAN_ROUNDS):
         round_started()

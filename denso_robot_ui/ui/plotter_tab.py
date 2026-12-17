@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog
 
 from ..robot.denso_client import CORNER_PASS_MM_PER_N, MAX_PASS_N
 from .form_grid import align_columns
+from .setting_help import SettingsForm, set_usable
 from .. import config
 from .axis_row import JOG_STEPS, AxisRow
 from .plot_progress import PlotProgressOverlay
@@ -68,7 +69,7 @@ class TrackWorker(QThread):
 
     def __init__(self, model, track, tool_offset_m, pen_axis, pen_direction, parent=None,
                  collision_checker=None, show_search=False, turn_track=None, rebuild=None, along=False,
-                 skip=False, turn_up=False, turn_drawing=False):
+                 skip=False, turn_up=False, turn_drawing=False, change_config=False):
         super().__init__(parent)
         self.model = model
         self.common = (np.array(tool_offset_m), pen_axis, np.array(pen_direction), dict(config.JOINT_LIMITS))
@@ -77,6 +78,7 @@ class TrackWorker(QThread):
         self.along = along  # Rotate pen along line: solve only turn_track, its pen angles following the line.
         self.rebuild = rebuild  # _track_builder's tracks, also given a plan (reach.py).
         self.skip, self.turn_up, self.turn_drawing = skip, turn_up, turn_drawing  # What a plan may do.
+        self.change_config = change_config and not along  # Lift pen to change arm configuration.
         self.collision_checker = collision_checker
         self.show_search = show_search
         self._solved = []
@@ -121,7 +123,8 @@ class TrackWorker(QThread):
 
     def run(self):
         try:
-            solution = self._planned() if self.skip or self.turn_up or self.turn_drawing else self._whole()
+            planned = self.skip or self.turn_up or self.turn_drawing or self.change_config
+            solution = self._planned() if planned else self._whole()
             if solution is not None:
                 self.solved.emit(solution)
         except Cancelled:
@@ -158,7 +161,8 @@ class TrackWorker(QThread):
         solution, track = solve_reachable(
             planner, lambda plan: tracks(plan)[0], self.common, turn_up=self.turn_up,
             turn_drawing=self.turn_drawing, along=self.along, whole=not self.skip,
-            check=check if self.collision_checker is not None else None, round_started=self.planning.emit)
+            check=check if self.collision_checker is not None else None, round_started=self.planning.emit,
+            change_config=self.change_config)
         if solution is None and not self.skip:
             return whole  # Not the whole drawing even so: what is wrong at one pen angle.
         if solution is None:  # Nothing within reach.
@@ -289,20 +293,6 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
         spin.setSuffix(suffix); spin.setValue(value); spin.setAccessibleName(name)
         return spin
 
-    def _pairs(self, grid, pairs, start_row=0):
-        """Two label + widget pairs per row (a compact settings grid). Returns the next free row."""
-        for index, item in enumerate(pairs):
-            row, column = start_row + index // 2, (index % 2) * 2
-            if item is None:
-                continue  # An empty place.
-            label, widget = item
-            if label is None:
-                grid.addWidget(widget, row, column, 1, 2)
-            else:
-                grid.addWidget(QLabel(label), row, column); grid.addWidget(widget, row, column + 1)
-        grid.setColumnStretch(1, 1); grid.setColumnStretch(3, 1)
-        return start_row + (len(pairs) + 1) // 2
-
     def _build(self):
         layout = QVBoxLayout(self)
         # Layout: the drawing, where it goes on the paper and how it becomes moves.
@@ -362,12 +352,14 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
                                     decimals=2, step=0.05, name="Tolerance")
         self.tolerance.setToolTip(self.tr("How far the robot's lines and arcs may deviate from the drawing. Larger "
                                           "values give fewer, longer moves and a steadier pen; 0 keeps every point."))
-        self._pairs(g, (("X", self.place_spins["x"]), ("Y", self.place_spins["y"]),
-                        (self.tr("Rotation"), self.place_spins["rz"]), (self.tr("Scale"), self.scale),
-                        (self.tr("Tolerance"), self.tolerance), (self.tr("Pen axis"), self.pen_axis)), start_row=2)
+        # One setting per row with its effect and a ? (2026-12-17; were two pairs per row).
+        layout_form = SettingsForm(g); layout_form.row = 2
+        for label, widget, key in (("X", self.place_spins["x"], "x"), ("Y", self.place_spins["y"], "y"),
+                                   (self.tr("Rotation"), self.place_spins["rz"], "rotation"),
+                                   (self.tr("Scale"), self.scale, "scale")):
+            layout_form.add(label, widget, key)
+        self.forms = [layout_form]
 
-        # Paper height, given by hand (Touch off set it from the pen until 2026-12-11).
-        g.addWidget(self.z_row, 5, 0, 1, 4)
         # Pen Z: the pen tip's Z target, as the Cartesian Z row on the Angles & target tab (with
         # the jog steps); used to lower the pen onto the paper before Calibrate.
         name = self.tr("Pen Z")
@@ -382,23 +374,6 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
             "Lower the pen onto the paper (Pen Z or its jog steps), then press: the tool offset along the pen "
             "axis (Tool tab) is set so that the pen tip is at the paper height (actual robot when connected, "
             "otherwise the target), and the pen axis to the tool axis that points into the paper."))
-        # Two rows, to keep the panel narrow (2026-12-14): "Pen Z" and Calibrate, then the row's
-        # slider, value and jog steps.
-        label = self.pen_row.name_label
-        self.pen_row.layout().removeWidget(label)
-        label.setMinimumWidth(0); label.setMaximumWidth(16777215)
-        c = QHBoxLayout()
-        # The same setting as on the Settings tab: each follows the other.
-        setting = self.window.ground_check
-        self.ground_check = QCheckBox(setting.text())
-        self.ground_check.setToolTip(setting.toolTip() + self.tr(
-            " The Pen Z jog steps (+10, +1, −1, −10) here never check the ground."))
-        self.ground_check.setChecked(setting.isChecked())
-        self.ground_check.toggled.connect(setting.setChecked)
-        setting.toggled.connect(self.ground_check.setChecked)
-        c.addWidget(label); c.addStretch(1); c.addWidget(self.ground_check); c.addWidget(self.calibrate_button)
-        g.addLayout(c, 6, 0, 1, 4)
-        g.addWidget(self.pen_row, 7, 0, 1, 4)
         self._syncing_pen = False
 
         self.travel_lift = self._spin(0, 100, float(getattr(config, "PLOTTER_TRAVEL_LIFT_MM", 5.0)), " mm",
@@ -433,13 +408,14 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
             "2.5–3.6 mm.") + " " + conversion)
         self.travel_speed = self._spin(speed_mm_s(1), top, float(travel), " mm/s", decimals=0, step=10,
                                        name="Travel speed")
-        # Below its lowest speed the field shows "Draw speed": travel then uses the draw speed.
-        self.travel_speed.setSpecialValueText(self.tr("Draw speed"))
         self.travel_speed.setToolTip(self.tr(
-            "Speed of travel moves (pen up) between lines, and to the start and end. Turn it down below its "
-            "lowest speed for Draw speed: travel then uses the draw speed, the external speed is set once and "
-            "lines go through Robot_Move (different speeds send every line and arc through RobSlave).")
-            + " " + conversion)
+            "Speed of travel moves (pen up) between lines, and to the start and end, when Same as draw speed is "
+            "off (different speeds send every line and arc through RobSlave with a speed share).") + " " + conversion)
+        # Same as draw speed (2026-12-17): was the Travel speed field turned below its lowest speed.
+        self.same_speed = QCheckBox(self.tr("Same as draw speed"))
+        self.same_speed.setToolTip(self.tr(
+            "On (normal): travel moves use the draw speed; the external speed is set once and lines go through "
+            "Robot_Move."))
         self.plot_acceleration = self._spin(0, accel_mm_s2(100), float(accel), " mm/s²", decimals=0, step=250,
                                             name="Plot acceleration")
         self.plot_acceleration.setSpecialValueText(self.tr("Auto"))
@@ -457,15 +433,23 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
             "Show speeds and acceleration in mm/s and mm/s², or as % of the robot's maximum (what the "
             "controller takes). Switching converts the values.") + " " + conversion)
         # Draw speed for travel by default, unless saved settings already have two different speeds.
-        self._travel_at_draw = bool(getattr(config, "PLOTTER_SAME_SPEED", float(draw) == float(travel)))
-        self._pairs(q, ((self.tr("Draw speed"), self.draw_speed), (self.tr("Travel speed"), self.travel_speed),
-                        (self.tr("Acceleration"), self.plot_acceleration), (self.tr("Units"), self.speed_units)))
+        self.same_speed.setChecked(bool(getattr(config, "PLOTTER_SAME_SPEED", float(draw) == float(travel))))
+        speed_form = SettingsForm(q, tags=False)
+        speed_form.section(self.tr("Speed and smoothness"))
+        for label, widget, key in ((self.tr("Draw speed"), self.draw_speed, "draw_speed"),
+                                   (None, self.same_speed, "same_speed"),
+                                   (self.tr("Travel speed"), self.travel_speed, "travel_speed"),
+                                   (self.tr("Acceleration"), self.plot_acceleration, "acceleration"),
+                                   (self.tr("Units"), self.speed_units, "units")):
+            speed_form.add(label, widget, key)
+        self.forms.append(speed_form)
         self.speed_units.setCurrentIndex(max(0, self.speed_units.findData(
             getattr(config, "PLOTTER_SPEED_UNITS", "mm/s"))))
         self._set_units()
         self.speed_units.currentIndexChanged.connect(lambda *_: self._set_units())
 
-        run_box = QGroupBox(self.tr("Toolpath")); t = QGridLayout(run_box)
+        # The Toolpath page: no frame, no nested boxes (user, 2026-12-17).
+        run_box = QWidget(); t = QGridLayout(run_box); t.setContentsMargins(10, 4, 10, 4)
         self.generate_button = QPushButton(self.tr("Generate toolpath"))
         self.generate_button.setToolTip(self.tr(
             "Order the lines, add travel moves and solve every waypoint, choosing the pen angle with the "
@@ -486,16 +470,17 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
             "solved waypoints are drawn in turquoise and the first unreachable one in red. First every angle "
             "gets a quick check of the move targets; the one with the least wrist travel is then solved at "
             "every waypoint. Much slower than normal."))
-        # Speeds first, the buttons at the bottom of the box (2026-12-14).
-        t.addWidget(plot_box, 0, 0, 1, 2)
-        t.addWidget(self.generate_button, 1, 0); t.addWidget(self.start_button, 1, 1)
+        # The buttons first, then the speeds and the other settings (2026-12-17).
+        t.addWidget(self.generate_button, 0, 0); t.addWidget(self.start_button, 0, 1)
+        t.addWidget(plot_box, 1, 0, 1, 2)
         # Toolpath messages (status, pen-angle search, plot time estimate) go to the status bar
         # and the log file; the latest stays readable in these (hidden) lines.
         self.track_status = StatusLine(self.window.message, self.tr("Load a drawing to start."))
         self.search_label = StatusLine(self.window.message)
         self.estimate_label = StatusLine(self.window.message)
 
-        self.advanced = QGroupBox(self.tr("Advanced settings")); a = QGridLayout(self.advanced)
+        # The Toolpath page's other settings, under the speeds (a box of its own until 2026-12-17).
+        self.advanced = QWidget(); a = QGridLayout(self.advanced); a.setContentsMargins(0, 0, 0, 0)
         angle = getattr(config, "PLOTTER_SHARP_CORNER_DEG",  # Older name of the same angle.
                         getattr(config, "PLOTTER_BLEND_CORNER_DEG", MAX_BLEND_CORNER_DEG))
         self.sharp_corner = self._spin(5, 179, float(angle), " °",
@@ -564,12 +549,6 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
         self.line_moves.setToolTip(self.tr(
             "On (normal): straight lines in the drawing become Move L. Off (for testing, needs Free curves): "
             "they are drawn as free curves (Move S) too. Pen down, pen up and travel are always Move L."))
-        self.curves = QWidget()
-        move_types = QHBoxLayout(self.curves)
-        move_types.setContentsMargins(0, 0, 0, 0)
-        for box in (self.free_curves, self.arc_moves, self.line_moves):
-            move_types.addWidget(box)
-        move_types.addStretch()
         self.continuous = QCheckBox(self.tr("Blend moves"))
         self.continuous.setChecked(bool(getattr(config, "PLOTTER_CONTINUOUS", True)))
         self.continuous.setToolTip(self.tr("On (normal): moves along a line blend into each other (pass motion). "
@@ -616,6 +595,15 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
             "Turn pen while up and Turn pen while drawing the pen also turns to draw more. Only a "
             "toolpath that passes every check as a whole is plotted; the parts left out are red in the 3D view "
             "(View panel: Skipped lines)."))
+        self.change_config = QCheckBox(self.tr("Lift pen to change arm configuration"))
+        self.change_config.setChecked(bool(getattr(config, "PLOTTER_CHANGE_CONFIG", False)))
+        self.change_config.setToolTip(self.tr(
+            "Off (normal): the arm keeps one configuration (wrist side, J6 turn) for the whole drawing. On: where "
+            "a line can't go on in the arm's configuration (for example J5 would pass 0°, which the robot refuses "
+            "in a line), the pen lifts, the arm changes configuration with a joint move (PTP) at the Pen-up height "
+            "and the pen comes down again. Costs a pen lift and time each; the pieces meet exactly only if the "
+            "tool offset is exact. Where no configuration reaches (J5 near 0° in both), the line still can't be "
+            "drawn: use Skip unreachable lines. Not used with Rotate pen along line."))
         self.return_to_start = QCheckBox(self.tr("Return to start after plot"))
         self.return_to_start.setChecked(bool(getattr(config, "PLOTTER_RETURN_TO_START", True)))
         self.return_to_start.setToolTip(self.tr(
@@ -624,38 +612,62 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
             "Travel speed."))
         # The window's High path accuracy (Settings tab), shown here too: one setting (link_high_path_accuracy).
         self.high_path_accuracy = QCheckBox(self.tr("High path accuracy"))
-        row = self._pairs(a, ((self.tr("Pen-up height"), self.travel_lift), (self.tr("Safe height"), self.start_lift),
-                        (self.tr("Tilt X"), self.place_spins["rx"]), (self.tr("Tilt Y"), self.place_spins["ry"]),
-                        (self.tr("Sharp corner"), self.sharp_corner), (None, self.corner_stops),
-                        (None, self.corner_rounding), (self.tr("Corner distance"), self.corner_pass_box),
-                        (self.tr("Apply at"), self.corner_pass_scope), (None, self.pen_change_blend),
-                        (None, self.continuous), (None, self.return_to_start),
-                        (None, self.show_search), (None, self.turn_up), (None, self.turn_drawing),
-                        (None, self.rotate_along),
-                        (None, self.skip_unreachable), (None, self.high_path_accuracy),
-                        (None, self.commands_button)))
-        a.addWidget(QLabel(self.tr("Move types")), row, 0); a.addWidget(self.curves, row, 1, 1, 3)
+        # The Toolpath page's settings by purpose (2026-12-17; were one Settings page).
+        form = SettingsForm(a)
+        for label, widget, key in ((None, self.continuous, "blend_moves"),
+                                   (None, self.pen_change_blend, "blend_pen_changes"),
+                                   (None, self.return_to_start, "return_to_start")):
+            form.add(label, widget, key)
+        form.section(self.tr("Accuracy"))
+        # Move types, one row each (2026-12-17; were one row).
+        for label, widget, key in ((None, self.free_curves, "free_curves"), (None, self.arc_moves, "arc_moves"),
+                                   (None, self.line_moves, "line_moves"),
+                                   (self.tr("Tolerance"), self.tolerance, "tolerance"),
+                                   (self.tr("Sharp corner"), self.sharp_corner, "sharp_corner"),
+                                   (None, self.corner_stops, "corner_stops"),
+                                   (None, self.corner_rounding, "corner_rounding"),
+                                   (self.tr("Corner distance"), self.corner_pass_box, "corner_distance"),
+                                   (self.tr("Apply at"), self.corner_pass_scope, "apply_at"),
+                                   (None, self.high_path_accuracy, "high_path_accuracy")):
+            form.add(label, widget, key)
+        form.section(self.tr("Reach"))
+        for widget, key in ((self.skip_unreachable, "skip_unreachable"), (self.turn_up, "turn_up"),
+                            (self.turn_drawing, "turn_drawing"), (self.change_config, "change_config")):
+            form.add(None, widget, key)
+        form.section(self.tr("Special pens"))
+        form.add(None, self.rotate_along, "rotate_along")
+        form.section(self.tr("Diagnostics"))
+        form.add(None, self.show_search, "show_search")
+        form.add(None, self.commands_button, "command_list")
+        self.forms.append(form)
+        t.addWidget(self.advanced, 2, 0, 1, 2)
         paper_box = self._build_paper()
-        # Sub-tabs (2026-12-16; were boxes one under the other): each box on its own page, its
-        # title left out (the tab says it).
+        pen_box = self._build_paper_pen()
+        # Sub-tabs (2026-12-16; were boxes one under the other; three since 2026-12-17, the
+        # Settings page's settings moved to where they are used). The window's tab scrolls them
+        # (ScrollTabs: up and down only, its minimum width from the widest page).
         self.sub_tabs = QTabWidget()
         self.sub_tabs.setDocumentMode(True)
         self.sub_pages = {}
-        for key, box, name in (("layout", file_box, self.tr("Layout")), ("paper", paper_box, self.tr("Paper")),
-                               ("toolpath", run_box, self.tr("Toolpath")), ("settings", self.advanced, self.tr("Settings"))):
-            box.setTitle("")
+        for key, boxes, name in (("layout", (file_box,), self.tr("Layout")),
+                                 ("paper", (paper_box, pen_box), self.tr("Paper")),
+                                 ("toolpath", (run_box,), self.tr("Toolpath"))):
             page = QWidget(); page_layout = QVBoxLayout(page); page_layout.setContentsMargins(0, 4, 0, 0)
-            page_layout.addWidget(box); page_layout.addStretch()
+            for box in boxes:
+                if isinstance(box, QGroupBox) and box not in (paper_box, pen_box):
+                    box.setTitle("")
+                page_layout.addWidget(box)
+            page_layout.addStretch()
             self.sub_tabs.addTab(page, name)
             self.sub_pages[key] = page
         layout.addWidget(self.sub_tabs)
         self.continuous.toggled.connect(lambda *_: self._update_buttons())
         for widget in (self.draw_speed, self.travel_speed, self.plot_acceleration):
             widget.valueChanged.connect(lambda *_: self.show_moves() if self.solution is not None else None)
-        # Free curves end at sharp corners, so the angle shapes their track; otherwise it only
-        # decides the stops.
+        # Free curves end at sharp corners and Rotate pen along line turns the pen on the spot
+        # there, so the angle shapes their track; otherwise it only decides the stops.
         self.sharp_corner.valueChanged.connect(
-            lambda *_: self.invalidate_track() if self.curve_mode() == "spline"
+            lambda *_: self.invalidate_track() if self.curve_mode() == "spline" or self.rotate_along.isChecked()
             else self.show_moves() if self.solution is not None else None)
         for box in (self.continuous, self.corner_stops, self.corner_rounding, self.pen_change_blend):
             box.toggled.connect(lambda *_: self.show_moves() if self.solution is not None else None)
@@ -664,9 +676,10 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
         for signal in (self.corner_pass.valueChanged, self.corner_pass_scope.currentIndexChanged):
             signal.connect(lambda *_: self.show_moves() if self.solution is not None else None)
         self.corner_pass_scope.currentIndexChanged.connect(lambda *_: self._update_buttons())
-        self.setup_boxes = (file_box, plot_box, self.advanced)  # Locked while plotting.
+        self.setup_boxes = (file_box, plot_box, self.advanced, pen_box)  # Locked while plotting.
         # Labels and fields start at the same place in every box.
-        align_columns([g, q, a, paper_box.layout()])
+        align_columns([form.grid for form in self.forms], label_columns=(SettingsForm.LABEL, SettingsForm.TAG),
+                      field_columns=(SettingsForm.FIELD,))
         self.pen_row.spin.valueChanged.connect(self._pen_z_changed)
         self.pen_row.step_requested.connect(lambda step: self.window.jog_step(
             self.window.xyz_rows[2], step, ignore_ground=True))  # To reach the paper for Calibrate.
@@ -683,16 +696,18 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
         self.turn_up.toggled.connect(lambda *_: self.invalidate_track())
         self.turn_drawing.toggled.connect(lambda *_: self.invalidate_track())
         self.rotate_along.toggled.connect(lambda *_: self.invalidate_track())
-        self.rotate_along.toggled.connect(self._turn_state)
-        self._turn_state()
+        self.rotate_along.toggled.connect(self._usable_state)
+        self.same_speed.toggled.connect(self._usable_state)
+        self.same_speed.toggled.connect(lambda *_: self.show_moves() if self.solution is not None else None)
         self.skip_unreachable.toggled.connect(lambda *_: self.invalidate_track())
+        self.change_config.toggled.connect(lambda *_: self.invalidate_track())
         self.free_curves.toggled.connect(self._line_moves_state)
         self._line_moves_state()
         for box in (self.free_curves, self.arc_moves, self.line_moves):
             box.toggled.connect(lambda *_: self.invalidate_track())
-            box.toggled.connect(self._accuracy_state)
+            box.toggled.connect(self._usable_state)
             box.toggled.connect(lambda *_: self._update_buttons())
-        self._accuracy_state()
+        self._usable_state()
         self.generate_button.clicked.connect(self.generate_or_cancel)
         self.commands_button.clicked.connect(self.show_commands)
         self.start_button.clicked.connect(self.go_to_start)
@@ -702,7 +717,38 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
         """Lines (L) can be off only with Free curves: something has to draw the straight lines."""
         if not self.free_curves.isChecked():
             self.line_moves.setChecked(True)
-        self.line_moves.setEnabled(self.free_curves.isChecked())
+        self._usable_state()
+
+    def _usable_state(self, *_):
+        """Settings that do nothing with the others as they are are greyed out, their tag saying
+        why (2026-12-17; one place for every such rule)."""
+        if not hasattr(self, "forms"):
+            return
+        tags = {widget: entry for form in self.forms for widget, entry in form.tags.items()}
+        along, free = self.rotate_along.isChecked(), self.free_curves.isChecked()
+        blending = self.continuous.isChecked()
+        rounding = blending and self.corner_rounding.isChecked()
+        sharp_rounding = rounding and not self.corner_pass_scope.currentData()
+        not_along = "Rotate pen along line is on"
+        set_usable(tags, self.free_curves, not along, not_along)
+        set_usable(tags, self.arc_moves, not along, not_along)
+        set_usable(tags, self.line_moves, free and not along, not_along if along else "Needs Free curves")
+        # Rotate pen along line draws with lines within Tolerance, also with Free curves on.
+        set_usable(tags, self.tolerance, along or not free, "Free curves are on")
+        for box in (self.turn_up, self.turn_drawing, self.change_config):
+            set_usable(tags, box, not along, not_along)
+        set_usable(tags, self.corner_rounding, blending, "Needs Blend moves")
+        set_usable(tags, self.pen_change_blend, blending, "Needs Blend moves")
+        set_usable(tags, self.corner_stops, blending and not rounding,
+                   "Needs Blend moves" if not blending else "Corner rounding is on")
+        set_usable(tags, self.corner_pass_box, rounding, "Needs Corner rounding")
+        self.corner_pass.setEnabled(rounding)
+        set_usable(tags, self.corner_pass_scope, rounding, "Needs Corner rounding")
+        # Used by free curves (where they end), Rotate pen along line (where the pen turns on the
+        # spot) and, with corner stops or rounding at sharp corners, by blending.
+        set_usable(tags, self.sharp_corner, free or along or (blending and (
+            sharp_rounding or not rounding and self.corner_stops.isChecked())), "Not used now")
+        set_usable(tags, self.travel_speed, not self.same_speed.isChecked(), "Same as draw speed is on")
 
     def curve_mode(self):
         """The toolpath mode from the Move types: "spline" with free curves, else "arc" with
@@ -717,24 +763,10 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
             return None
         return place_paths(self.drawing.paths, self.drawing.center, placement)
 
-    def _turn_state(self, *_):
-        """Rotate pen along line decides the pen angle itself."""
-        for box in (self.turn_up, self.turn_drawing):
-            box.setEnabled(not self.rotate_along.isChecked())
-
     def turning(self):
         """(Turn pen while up, Turn pen while drawing) as used: neither with Rotate pen along line."""
         along = self.rotate_along.isChecked()
         return self.turn_up.isChecked() and not along, self.turn_drawing.isChecked() and not along
-
-    def _accuracy_state(self, *_):
-        exact = self.curve_mode() == "spline"
-        self.tolerance.setEnabled(not exact)
-        self.tolerance.setToolTip(
-            "Free curves follow the drawing's own lines, arcs and curves (curves within 0.05 mm); "
-            "Tolerance applies when Free curves is off." if exact else
-            "How far the robot's lines and arcs may deviate from the drawing. Larger values give fewer, "
-            "longer moves and a steadier pen; 0 keeps every point.")
 
     def corner_pass_value(self):
         """(n, at every join) for Corner rounding, or (None, False) when it is off."""
@@ -932,17 +964,47 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
         self.paper_spins["y"].setToolTip(self.paper_spins["x"].toolTip())
         self.paper_spins["rz"].setToolTip(self.tr(
             "The paper's rotation about Z: 0° has the short side along robot X, 90° the long side."))
-        self.paper_under_drawing = QPushButton(self.tr("Paper under drawing"))
-        self.paper_under_drawing.setToolTip(self.tr("Centre the paper on the drawing and turn it with the drawing."))
-        self.paper_under_drawing.clicked.connect(self._paper_under_drawing)
-        self._pairs(grid, ((self.tr("Paper"), self.paper_size), (None, self.paper_under_drawing),
-                           (self.tr("Paper X"), self.paper_spins["x"]), (self.tr("Paper Y"), self.paper_spins["y"]),
-                           (self.tr("Paper rotation"), self.paper_spins["rz"])))
+        form = SettingsForm(grid, tags=False)
+        for label, widget, key in ((self.tr("Paper"), self.paper_size, "paper"),
+                                   (self.tr("Paper X"), self.paper_spins["x"], "paper_x"),
+                                   (self.tr("Paper Y"), self.paper_spins["y"], "paper_y"),
+                                   (self.tr("Paper rotation"), self.paper_spins["rz"], "paper_rotation")):
+            form.add(label, widget, key)
+        self.forms.append(form)
         self.paper_size.currentIndexChanged.connect(lambda *_: self._show_paper())
         for spin in (*self.paper_spins.values(), *(self.place_spins[k] for k in ("z", "rx", "ry"))):
             spin.valueChanged.connect(lambda *_: self._show_paper())
         self._show_paper()
         return box
+
+    def _build_paper_pen(self):
+        """The Paper page's second box (2026-12-17; were on the Layout and Settings pages): the
+        paper's height and tilt, the pen on it (Pen axis, Pen Z, Calibrate) and the pen's
+        heights over it."""
+        box = QGroupBox(self.tr("Paper height and pen")); grid = QGridLayout(box)
+        form = SettingsForm(grid, tags=False)
+        # Paper height, given by hand (Touch off set it from the pen until 2026-12-11). The
+        # rows' own names go to the label column, so they line up with the other labels.
+        form.add(self._take_name(self.z_row), self.z_row, "paper_height")
+        form.add(self.tr("Tilt X"), self.place_spins["rx"], "tilt_x")
+        form.add(self.tr("Tilt Y"), self.place_spins["ry"], "tilt_y")
+        form.add(self.tr("Pen axis"), self.pen_axis, "pen_axis")
+        form.add(self._take_name(self.pen_row), self.pen_row, "pen_z")
+        form.add(None, self.calibrate_button, "calibrate")
+        form.section(self.tr("Pen moves"))
+        form.add(self.tr("Pen-up height"), self.travel_lift, "pen_up_height")
+        form.add(self.tr("Safe height"), self.start_lift, "safe_height")
+        self.forms.append(form)
+        return box
+
+    @staticmethod
+    def _take_name(row):
+        """An AxisRow's name label, taken out of the row for a form's label column."""
+        label = row.name_label
+        row.layout().removeWidget(label)
+        label.setMinimumWidth(0); label.setMaximumWidth(16777215)
+        row.layout().setContentsMargins(0, 1, 0, 1)
+        return label
 
     def paper_placement(self):
         """Where the paper sheet lies: its centre and rotation, at the paper height and tilted
@@ -965,11 +1027,6 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
 
     def _show_paper(self):
         self.view.set_plotter_layer("paper", self.paper_outline())
-
-    def _paper_under_drawing(self):
-        drawing = self.placement()
-        for key in ("x", "y", "rz"):
-            self.paper_spins[key].setValue(getattr(drawing, key))
 
     def link_high_path_accuracy(self, box):
         """Make this tab's High path accuracy the same setting as the window's `box` (Settings
@@ -1269,7 +1326,8 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
                                   turn_track=self._turn_track,
                                   rebuild=tracks, skip=self.skip_unreachable.isChecked(),
                                   turn_up=self.turning()[0], turn_drawing=self.turning()[1],
-                                  along=self.rotate_along.isChecked())
+                                  along=self.rotate_along.isChecked(),
+                                  change_config=self.change_config.isChecked())
         worker = self.worker
         self.worker.planning.connect(lambda: setattr(self, "_work", "Finding the parts within reach:"))
         self.worker.planning.connect(lambda: self.track_status.show_progress("Finding the parts within reach…"))
@@ -1562,6 +1620,10 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
         # The pen follows the curves as drawn (free curves and arcs), not straight chords.
         at = min(max(position, 0.0), count - 1.0)
         pen = np.array([np.interp(at, self.display_index, self.display[:, k]) for k in range(3)])
+        if self.track.joint is not None and self.track.joint[index]:
+            # A joint move (Lift pen to change arm configuration): the pen swings with the arm.
+            offset = np.asarray(self.view.tool_offset, float)
+            pen = self.view.model.kinematics.forward(np.radians(joints)[None], offset)[0, :3, 3] * 1000.0
         self.view.set_plotter_layer("sim_pen", pen[None, :])
         self.view.set_plotter_layer("sim_trail", self._drawn_until(at, pen))
         self.track_status.show_progress(f"Simulating… {elapsed:.1f} of {timeline.total_s:.1f} s")
@@ -1624,16 +1686,7 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
         self.start_button.setEnabled(self.can_simulate() and self.sim is None if simulating else self.can_plot())
         for box in self.setup_boxes:
             box.setEnabled(not plotting)
-        blending = not plotting and self.continuous.isChecked()  # Without blending all stop.
-        rounding = blending and self.corner_rounding.isChecked()
-        self.corner_rounding.setEnabled(blending)
-        self.pen_change_blend.setEnabled(blending)
-        self.corner_stops.setEnabled(blending and not rounding)  # Corner rounding replaces the stops.
-        self.corner_pass.setEnabled(rounding); self.corner_pass_scope.setEnabled(rounding)
-        # Used by free curves (where they end) and, with corner stops or rounding, by blending.
-        sharp_rounding = rounding and not self.corner_pass_scope.currentData()
-        self.sharp_corner.setEnabled(not plotting and (self.curve_mode() == "spline" or (
-            self.continuous.isChecked() and (sharp_rounding or not rounding and self.corner_stops.isChecked()))))
+        self._usable_state()  # The boxes above lock everything while plotting.
         self.generate_button.setEnabled(self.drawing is not None and not plotting)
         self.commands_button.setEnabled(self.solution is not None and self.solution.reachable and not busy)
 
@@ -1693,4 +1746,5 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
                 "PLOTTER_TURN_PEN_DRAWING": self.turn_drawing.isChecked(),
                 "PLOTTER_ROTATE_ALONG_LINE": self.rotate_along.isChecked(),
                 "PLOTTER_SKIP_UNREACHABLE": self.skip_unreachable.isChecked(),
+                "PLOTTER_CHANGE_CONFIG": self.change_config.isChecked(),
                 "PLOTTER_TOOLPATH": self._toolpath_setting()}

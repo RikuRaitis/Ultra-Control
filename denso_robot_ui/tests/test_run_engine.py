@@ -87,12 +87,69 @@ class QueueHoldTests(unittest.TestCase):
         self.seq["started_at"][1] = time.monotonic() - (2.0 - QUEUE_HOLD_MARGIN_S) - 0.01
         self.assertFalse(self.hold())
 
-    def test_no_hold_without_durations_or_with_a_move_already_queued(self):
+    def test_no_hold_without_durations(self):
         self.engine._curve_requests += 1
-        self.seq["sent"] = 2
+        self.seq["durations"] = None
         self.assertFalse(self.hold())
-        self.seq["sent"], self.seq["durations"] = 1, None
+
+    def test_a_move_behind_a_queued_one_waits_for_that_ones_end(self):
+        """Robot 2026-12-17 (V2b): with step 6 already queued behind step 5, step 7 went to the
+        worker at once; it went in when step 5 ended and waited a whole step behind step 6, so
+        RobSlave refused Stop for 2 s. It now waits until shortly before step 6's planned end."""
+        self.seq.update({"index": 1, "sent": 2, "durations": [None, 2.0, 3.0, 1.0]})
+        now = time.monotonic()
+        self.seq["started_at"][1] = now - 1.9  # Move 1 nearly done: move 2 waits 3 s behind it.
+        self.assertTrue(self.hold())
+        self.seq["started_at"][1] = now - (2.0 + 3.0 - STOP_QUEUE_AHEAD_S) - 0.01
         self.assertFalse(self.hold())
+        self.seq["durations"] = [None, 2.0, None, 1.0]  # The queued move's time unknown: as before.
+        self.assertFalse(self.hold())
+        self.seq.update({"durations": [None, 0.1, 0.1, 1.0]})  # Short moves still go out at once.
+        self.seq["started_at"][1] = now
+        self.assertFalse(self.hold())
+
+    def test_a_free_curve_has_started_only_near_the_end_of_the_one_before(self):
+        """Robot 2026-12-17 (V2b): a free curve can pass near the next one's target, and the
+        joint-distance test then counted the next move as started (and its hold) far too early."""
+        start, end, after = [0.0] * 6, [10.0, 0, 0, 0, 0, 0], [12.0, 0, 0, 0, 0, 0]
+        loop = [start, [11.5, 5.0, 0, 0, 0, 0], [11.5, -5.0, 0, 0, 0, 0], end]  # Passes by `after` early.
+        engine = SimpleNamespace(_show_joint_target=Mock(), _update_sequence_status=Mock(),
+                                 _mark_started=RunEngineMixin._mark_started)
+        seq = {"index": 1, "sent": 2, "joints": [start, end, after], "paths": [None, "spline", "linear"],
+               "vias": [None, loop, None], "started_at": {1: time.monotonic()}, "durations": None}
+        engine.sequence = seq
+        RunEngineMixin._track_chain(engine, (11.6, 1.0, 0, 0, 0, 0))  # Near `after`, early on the curve.
+        self.assertEqual(seq["index"], 1)
+        RunEngineMixin._track_chain(engine, (10.5, -0.2, 0, 0, 0, 0))  # The curve's end.
+        self.assertEqual(seq["index"], 2)
+
+    def test_a_move_running_ahead_of_plan_releases_the_hold(self):
+        """Robot 2026-12-17 (B8): Self-motion steps ran 2-5x faster than planned and the arm stood
+        still at every join; the feedback ends the hold once the move's end is near."""
+        start, via_end = [0.0] * 6, [40.0, 0, 0, 0, 0, 0]
+        self.seq.update({"joints": [start, via_end, [50.0, 0, 0, 0, 0, 0]], "paths": [None, "spline", "spline"],
+                         "vias": [None, [start, [20.0, 0, 0, 0, 0, 0], via_end], None],
+                         "durations": [None, 4.0, 1.0]})
+        now = time.monotonic()
+        self.seq["started_at"][1] = now - 0.6
+        self.assertTrue(self.hold())  # No feedback yet: as planned.
+        self.seq["live"] = (now, (10.0, 0, 0, 0, 0, 0))  # A quarter done in 0.6 s: 1.8 s left.
+        self.assertTrue(self.hold())
+        self.seq["live"] = (now, (36.0, 0, 0, 0, 0, 0))  # 90% done in 0.6 s: about 0.07 s left.
+        self.assertFalse(self.hold())
+        self.seq["live"] = (now, (2.0, 0, 0, 0, 0, 0))  # Too little done to tell: as planned.
+        self.assertTrue(self.hold())
+
+    def test_a_move_running_behind_plan_keeps_the_hold(self):
+        """Past the planned end but only half done: the next move would wait half a move."""
+        start, end = [0.0] * 6, [40.0, 0, 0, 0, 0, 0]
+        self.seq.update({"joints": [start, end, [50.0, 0, 0, 0, 0, 0]], "paths": [None, "linear", "linear"],
+                         "vias": [None, None, None], "durations": [None, 2.0, 1.0]})
+        now = time.monotonic()
+        self.seq["started_at"][1] = now - 2.0
+        self.assertFalse(self.hold())  # No feedback: as planned, the end is near.
+        self.seq["live"] = (now, (20.0, 0, 0, 0, 0, 0))  # Half done in 2 s: 2 s left.
+        self.assertTrue(self.hold())
 
     def test_a_queued_move_starts_at_the_earlier_of_feedback_and_plan(self):
         started = time.monotonic() - 5.0

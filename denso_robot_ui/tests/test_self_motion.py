@@ -216,6 +216,34 @@ class PlanningTests(unittest.TestCase):
         self.assertAlmostEqual(speed("in", 1.999), 5.0, delta=0.05)  # ... to the even speed.
         self.assertLess(speed("both", 1.99), 0.2)      # Other moves still stop gently.
 
+    def test_a_step_is_paced_by_the_flange_as_the_robot_runs_it(self):
+        """Robot 2026-12-17 (B8): the RC7 runs a free curve at the flange's linear speed, whatever
+        the joints do; a step takes its flange path at the run's speed, and Simulate plays the
+        flange at an even speed."""
+        seed = self.seed(0)
+        tcp = tip(self.model, seed)
+        points, planned = sm.plan_step(self.model, self.checker, seed, tcp, OFFSET, 0, 30.0,
+                                       np.random.default_rng(2), LIMITS, None, 40.0)
+        seconds = planned[0][1]
+        path_mm = sm.flange_path(self.model, points)[-1]
+        self.assertGreaterEqual(seconds, path_mm / 40.0 - 1e-9)
+        times = np.linspace(0.0, seconds, 401)
+        along = sm.flange_path(self.model, [motion_preview.pose_at(planned, t, "none") for t in times])
+        self.assertLess(np.abs(along - along[-1] * times / seconds).max(), 0.01 * along[-1])
+
+    def test_one_run_speed_turns_the_tool_as_the_plot_model_does(self):
+        """Robot 2026-12-17: a speed share per step stopped the RC7 (60D0); the run's one speed
+        keeps the tool turning, on its lever round the pen tip, at the plot model's turn rate."""
+        from denso_robot_ui.plotter.timing import SPEED_MM_S_PER_PERCENT, TURN_DEG_S_PER_PERCENT
+        lever = np.array([0.0741, 0.0, 0.0224])  # HorizontalHolder: about 77 mm.
+        speed = sm.run_speed(10.0, lever)
+        self.assertAlmostEqual(speed, 5.1, delta=0.05)
+        turn = np.degrees(speed * SPEED_MM_S_PER_PERCENT / (np.linalg.norm(lever) * 1000))
+        self.assertAlmostEqual(turn, 10.0 * TURN_DEG_S_PER_PERCENT, delta=0.5)
+        self.assertEqual(sm.run_speed(10.0, [0.0, 0.0, 0.174]), 10.0)  # A long lever: the speed itself.
+        self.assertEqual(sm.run_speed(10.0, [0.0, 0.0, 0.0]), 1.0)  # Never under 1% ...
+        self.assertEqual(sm.run_speed(0.5, [0.0, 0.0, 0.0]), 0.5)  # ... unless the speed itself is.
+
     def test_legs_are_short_enough_for_the_tolerance(self):
         for turn in (1.0, 20.0, 60.0):
             legs = sm.leg_count(turn, OFFSET)
@@ -397,6 +425,11 @@ class SelfMotionWindowTests(unittest.TestCase):
         self.assertFalse(tab.running)
         self.wait_for(lambda: window.sequence is None and not window.move_pending)
         self.assertEqual({path for _, path in sent}, {"spline"})
+        # One speed for the whole run, no speed share on any step (2026-12-17: a share per step
+        # changed RobSlave's SPEED during a passed move and the controller stopped, 60D0).
+        self.assertEqual(run["speed"], sm.run_speed(window.speed.value(), window.robot_view.tool_offset))
+        self.assertIsNone(run["shares"])
+        self.assertTrue(client.shares and all(v is None for v in client.shares))
         for joints, _ in sent:
             self.assertLess(np.linalg.norm(self.tip(joints) - start) * 1000, TOLERANCE_MM)
             self.assertLessEqual(tool_axis_error(window.robot_view.model, joints, 2), 30.0 + 0.5)

@@ -7,7 +7,7 @@ import time
 import numpy as np
 from PySide6.QtCore import QTimer, Slot
 from . import motion_preview
-from ..plotter.timing import SPLINE_SLOTS, speed_mm_s
+from ..plotter.timing import JOINT_SPEED_DEG_S, SPLINE_SLOTS, speed_mm_s
 
 LOG = logging.getLogger(__name__)
 SEQUENCE_REACHED_DEG = 0.1  # Every joint within this of the point before moving on.
@@ -39,9 +39,19 @@ QUEUE_HOLD_MARGIN_S = 0.15
 # before the running move's planned end; Stop then waits at most about this long. Moves shorter
 # than this are queued at once, as before.
 STOP_QUEUE_AHEAD_S = 0.5
-# Simulate preview of Move: joint speeds J1-J6 at 100%. J6 measured on the robot (30 deg/s at
-# 10% on the way to the start, 2026-12-14); J1-J5 an estimate that matches short joint moves.
-PREVIEW_JOINT_SPEED_DEG_S = np.array([180.0, 180.0, 180.0, 180.0, 180.0, 300.0])
+# A hold ends early when the feedback shows the running move further on than planned: its
+# remaining time is then estimated from the share of its joint path already done (at least
+# PROGRESS_MIN_SHARE of it, so the estimate is steady). Robot, 2026-12-17 (B8): Self-motion steps
+# ran 2-5x faster than planned and the arm stood still at every join, up to 1.7 s. Only when the
+# move is ahead of plan; the next move is still queued no earlier than about the margin before
+# the running one's end, so Stop stays as quick as with the planned hold.
+PROGRESS_MIN_SHARE = 0.2
+# A queued free curve has started only once the arm is this far along the one before it (its
+# own joint path). The joint-distance test alone fired early on Self-motion's curves, which
+# don't run straight in joint space (robot, 2026-12-17 V2b).
+SPLINE_DONE_SHARE = 0.9
+# Simulate preview of Move: joint speeds J1-J6 at 100% (plotter/timing.py, also for a plot's joint moves).
+PREVIEW_JOINT_SPEED_DEG_S = JOINT_SPEED_DEG_S
 
 
 class RunEngineMixin:
@@ -219,6 +229,8 @@ class RunEngineMixin:
         seq["last_joints"] = None
         seq["sent"] = seq["index"]
         seq.setdefault("started_at", {})[seq["index"]] = time.monotonic()
+        if seq["index"] == 0 and self.snapshot:
+            seq["first_from"] = list(self.snapshot.joints[:6])  # Where the first move starts.
         self._update_sequence_status()
         self.move_pending = True; self._update_controls()
         path = seq["paths"][seq["index"]] if "paths" in seq else self.path_type.currentData()
@@ -315,25 +327,78 @@ class RunEngineMixin:
     def _hold_queue(self, seq):
         """True while the next move should wait (see QUEUE_HOLD_MARGIN_S while a free curve
         is being defined, STOP_QUEUE_AHEAD_S otherwise); a timer then tries again at the
-        planned time."""
-        durations, running = seq.get("durations"), seq["index"]
-        if not durations or seq["sent"] != running or durations[running] is None:
+        planned time. The next move waits behind the last move sent: the running one, or the one
+        already queued behind it (then until shortly before *that* move's planned end: handed to
+        the worker earlier, it went in the moment the running move ended and waited a whole move,
+        so RobSlave refused Stop; robot, 2026-12-17 V2b)."""
+        durations, running, behind = seq.get("durations"), seq["index"], seq["sent"]
+        if not durations or behind not in (running, running + 1) \
+                or any(durations[i] is None for i in range(running, behind + 1)):
             return False
         started = seq.get("started_at", {}).get(running)
         if started is None:
             return False
         defining = self._definitions_pending()
         margin = QUEUE_HOLD_MARGIN_S if defining else STOP_QUEUE_AHEAD_S
-        remaining = started + durations[running] - margin - time.monotonic()
+        queued_s = sum(durations[running + 1:behind + 1])  # The move already waiting, if any.
+        planned = started + durations[running] + queued_s - margin - time.monotonic()
+        # The feedback, once a share of the running move is done, says when it really ends: earlier
+        # (B8: steps 2-5x faster than planned) or later (a slow move must not let the next one
+        # wait a whole move behind it).
+        ahead = RunEngineMixin._remaining_from_feedback(seq, running, started)
+        remaining = planned if ahead is None else ahead + queued_s - margin
         if remaining <= 0:
+            if ahead is not None and planned > 0:
+                LOG.info("Next move queued from the feedback: move %d ends in about %.2f s, %.2f s before "
+                         "its planned end", behind + 1, max(ahead + queued_s, 0.0),
+                         planned + margin - max(ahead + queued_s, 0.0))
             return False
-        if seq.get("hold_for") != running:
-            seq["hold_for"] = running
+        if seq.get("hold_for") != (running, behind):
+            seq["hold_for"] = (running, behind)
             LOG.info("Next move held %.2f s %s (move %d of %.2f s)", remaining,
                      "while a free curve is defined" if defining else "so Stop stays quick",
-                     running + 1, durations[running])
+                     behind + 1, durations[behind])
             QTimer.singleShot(int(remaining * 1000) + 1, lambda: self.sequence is seq and self._continue_chain())
         return True
+
+    @staticmethod
+    def _remaining_from_feedback(seq, index, started):
+        """Seconds left of running move `index` (one sent from its start), from the last feedback
+        (seq["live"]: time and joints) and the share of the move's joint path done since `started`;
+        None while less than PROGRESS_MIN_SHARE of it is done or without feedback."""
+        live = seq.get("live")
+        if live is None or live[0] <= started:
+            return None
+        share = RunEngineMixin._progress_share(seq, index, live[1])
+        if share is None or share < PROGRESS_MIN_SHARE:
+            return None
+        return (live[0] - started) * (1.0 - share) / share - (time.monotonic() - live[0])
+
+    @staticmethod
+    def _progress_share(seq, index, joints):
+        """Share (0-1) of move `index`'s joint path (through a free curve's or arc's points) done
+        at `joints`: the nearest point on that path; None without a start."""
+        start = seq["joints"][index - 1] if index > 0 else seq.get("first_from")
+        if start is None:
+            return None
+        via = (seq.get("vias") or [None] * (index + 1))[index]
+        path = (seq.get("paths") or [None] * (index + 1))[index]
+        corners = [start] + (list(via[1:]) if path == "spline" and via else [via] if path == "arc" and via else []) \
+            + [seq["joints"][index]]
+        corners = np.asarray([np.asarray(c, float)[:6] for c in corners])
+        legs = np.diff(corners, axis=0)
+        lengths = np.linalg.norm(legs, axis=1)
+        total = float(lengths.sum())
+        if total < 1e-6:
+            return None
+        here = np.asarray(joints, float)[:6]
+        best, done = np.inf, 0.0
+        for k, (leg, length) in enumerate(zip(legs, lengths)):
+            u = 0.0 if length < 1e-9 else float(np.clip((here - corners[k]) @ leg / length ** 2, 0.0, 1.0))
+            distance = float(np.linalg.norm(corners[k] + u * leg - here))
+            if distance < best:
+                best, done = distance, float(lengths[:k].sum() + u * length)
+        return done / total
 
     def _track_chain(self, joints):
         """Follow the robot through queued moves: it has started the next move once it
@@ -343,6 +408,10 @@ class RunEngineMixin:
             here, following = (np.asarray(seq["joints"][i][:6], float) for i in (seq["index"], seq["index"] + 1))
             if np.linalg.norm(np.asarray(joints[:6], float) - following) > np.linalg.norm(following - here) + 0.05:
                 break
+            if (seq.get("paths") or [None] * (seq["index"] + 1))[seq["index"]] == "spline":
+                share = RunEngineMixin._progress_share(seq, seq["index"], joints)
+                if share is not None and share < SPLINE_DONE_SHARE:
+                    break  # Still on the curve: it can pass near the next target (V2b).
             seq["index"] += 1
             self._mark_started(seq, seq["index"])
             if seq.get("on_move"):
@@ -447,6 +516,7 @@ class RunEngineMixin:
         seq = self.sequence
         if seq is None or seq["phase"] not in ("moving", "settling") or not motion:
             return
+        seq["live"] = (time.monotonic(), tuple(state.joints[:6]))
         if seq["index"] < seq.get("sent", seq["index"]):
             self._track_chain(state.joints)
         if not motion.moving and not self.move_pending:

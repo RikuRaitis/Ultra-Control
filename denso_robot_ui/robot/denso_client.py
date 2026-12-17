@@ -100,6 +100,7 @@ class DensoRobotClient:
             self._cleanup.append((c.variable_release, (self._joints,)))
             self._connected = True
             LOG.info("RC7M connected; pose and joint variables acquired")
+            self.internal_speed()  # Logged: a value under 100% slows every move (see there).
         except TimeoutError as exc:
             LOG.exception("Connection timed out waiting for b-CAP Service_Start")
             try:
@@ -629,9 +630,28 @@ class DensoRobotClient:
         """A plot starts (worker thread, before its free curves): curve numbers rotate from 1
         again, so curve k of the run gets number k (mod 20) and curve k + 20 reuses curve k's.
         The run engine relies on that to know when a number is free; a curve left half
-        defined by an earlier run is dropped."""
+        defined by an earlier run is dropped. The internal speed is read and logged."""
         self._spline_turn = 0
         self._partial.clear()
+        self.internal_speed()
+
+    def internal_speed(self):
+        """The robot's internal speed (%, @SPEED; None if it can't be read), logged, with a
+        warning under 100%. A move with a speed share sets RobSlave's SPEED and restores it
+        after; an error in between most likely left it at 24.6% (2026-12-17: 60D0, then V0's
+        jogs and V1 ran at a quarter of their speed until the controller was switched off).
+        Unverified: whether @SPEED read over b-CAP is RobSlave's own SPEED."""
+        try:
+            speed = float(self._robot_value("@SPEED"))
+        except Exception as exc:  # Refused or unreadable: only a check.
+            LOG.info("Internal speed (@SPEED) not read: %s", exc)
+            return None
+        if speed < 99.5:
+            LOG.warning("Internal speed (@SPEED) is %g%%: moves run at that share of the set speed. "
+                        "Switch the controller off and on to reset it.", speed)
+        else:
+            LOG.info("Internal speed (@SPEED) %g%%", speed)
+        return speed
 
     def prepare_spline(self, points, cancelled=lambda: False, budget_s=None, in_turn=False):
         """Define a free curve through joint `points` (the first is where it starts) and

@@ -148,5 +148,44 @@ class TimelineTests(unittest.TestCase):
         # 3.8 s), so the arm, there soon after, waits for it.
         self.assertGreater(three - free, 0.2)
 
+
+class TurnTests(unittest.TestCase):
+    """Tool turns: every turn, also about the flange's own axis (J6 alone, VerticalHolder), at
+    TURN_DEG_S_PER_PERCENT (robot V4, 2026-12-17: J6 30 deg/s at 10%)."""
+
+    @staticmethod
+    def forward(q):
+        """A toy wrist: J4 about the base x axis, then J6 about the flange's z axis."""
+        poses = np.repeat(np.eye(4)[None], len(q), axis=0)
+        for n, (j4, j6) in enumerate(zip(q[:, 3], q[:, 5])):
+            c4, s4, c6, s6 = math.cos(j4), math.sin(j4), math.cos(j6), math.sin(j6)
+            poses[n, :3, :3] = np.array([[1, 0, 0], [0, c4, -s4], [0, s4, c4]]) @ \
+                np.array([[c6, -s6, 0], [s6, c6, 0], [0, 0, 1]])
+        return poses
+
+    def test_turns_count_linear_and_arc_moves_only(self):
+        from types import SimpleNamespace
+        moves = [SimpleNamespace(path=path, joints=joints) for path, joints in (
+            ("joint", [0, 0, 0, 0, 0, 0]), ("linear", [0, 0, 0, 0, 0, 10]),  # J6 alone.
+            ("linear", [0, 0, 0, 10, 0, 10]),  # J4 alone.
+            ("spline", [0, 0, 0, 10, 0, 40]))]  # Free curves never count.
+        turns = timing.move_turns(self.forward, moves)
+        self.assertEqual(turns[0], 0.0)
+        self.assertAlmostEqual(turns[1], 10.0, places=6)
+        self.assertAlmostEqual(turns[2], 10.0, places=6)
+        self.assertEqual(turns[3], 0.0)
+
+    def test_a_turn_on_the_spot_takes_its_trapezoid(self):
+        from types import SimpleNamespace
+        track = SimpleNamespace(points=np.zeros((3, 3)))
+        moves = [SimpleNamespace(path="joint", point_index=0, drawing=True, blend=False, ahead=False),
+                 SimpleNamespace(path="linear", point_index=1, drawing=True, blend=False, ahead=False),
+                 SimpleNamespace(path="linear", point_index=2, drawing=True, blend=False, ahead=False)]
+        turned = plot_timeline(track, moves, 10, 10, 10, turns=[0.0, 9.0, 0.0]).durations[1]
+        rate, accel = timing.TURN_DEG_S_PER_PERCENT * 10, timing.TURN_DEG_S2_PER_PERCENT * 10
+        expected = 9.0 / rate + rate / accel if rate ** 2 / accel < 9.0 else 2 * math.sqrt(9.0 / accel)
+        self.assertAlmostEqual(turned, expected, places=6)
+
+
 if __name__ == "__main__":
     unittest.main()

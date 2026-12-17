@@ -84,25 +84,19 @@ class PlotRunMixin:
     def _set_units(self):
         """Show the speed fields in the chosen units, converting their values."""
         units = self.speed_units.currentData()
-        draw, travel, accel = self.speeds_mm_s()
-        same = self._travel_at_draw if not hasattr(self, "_units_set") else self.travel_at_draw_speed()
-        self._units_set = True
+        draw, travel, accel = self._field_speeds_mm_s()
         self._units = units
         percent = units == "%"
         spins = (self.draw_speed, self.travel_speed, self.plot_acceleration)
         for spin in spins:
             spin.blockSignals(True)
         for spin, value in ((self.draw_speed, draw), (self.travel_speed, travel)):
-            # Travel speed goes one step lower than draw speed: that value is "Draw speed".
-            below = 0.1 if spin is self.travel_speed else 0.0
             if percent:
-                spin.setDecimals(1); spin.setRange(1 - below, 100); spin.setSingleStep(5); spin.setSuffix(" %")
+                spin.setDecimals(1); spin.setRange(1, 100); spin.setSingleStep(5); spin.setSuffix(" %")
                 spin.setValue(speed_percent(value))
             else:
-                spin.setDecimals(0); spin.setRange(speed_mm_s(1) - 10 * below, speed_mm_s(100))
+                spin.setDecimals(0); spin.setRange(speed_mm_s(1), speed_mm_s(100))
                 spin.setSingleStep(10); spin.setSuffix(" mm/s"); spin.setValue(value)
-        if same:
-            self.travel_speed.setValue(self.travel_speed.minimum())
         spin = self.plot_acceleration
         if percent:
             spin.setDecimals(0); spin.setRange(0, 100); spin.setSingleStep(5); spin.setSuffix(" %")
@@ -114,19 +108,23 @@ class PlotRunMixin:
             spin.blockSignals(False)
 
     def travel_at_draw_speed(self):
-        """True when the Travel speed field shows "Draw speed" (turned below its lowest speed)."""
-        return self.travel_speed.value() <= self.travel_speed.minimum()
+        """True with Same as draw speed on: travel moves use the draw speed."""
+        return self.same_speed.isChecked()
 
-    def speeds_mm_s(self):
-        """(draw mm/s, travel mm/s, acceleration mm/s², 0 = Auto) from the fields in either units."""
+    def _field_speeds_mm_s(self):
+        """(draw, travel, acceleration) as the fields hold them, in mm/s and mm/s² (0 = Auto)."""
         draw, travel, accel = (self.draw_speed.value(), self.travel_speed.value(),
                                self.plot_acceleration.value())
-        if self.travel_at_draw_speed():
-            travel = draw
         if self._units == "%":
             draw, travel = speed_mm_s(draw), speed_mm_s(travel)
             accel = accel_mm_s2(accel) if accel else 0
         return draw, travel, accel
+
+    def speeds_mm_s(self):
+        """(draw mm/s, travel mm/s, acceleration mm/s², 0 = Auto) as plotted: travel at the draw
+        speed with Same as draw speed."""
+        draw, travel, accel = self._field_speeds_mm_s()
+        return draw, draw if self.travel_at_draw_speed() else travel, accel
 
     def speed_percents(self):
         """(draw %, travel %, acceleration %) for the controller; acceleration 0 is Auto."""
@@ -321,8 +319,15 @@ class PlotRunMixin:
         if self.actual_trail and np.linalg.norm(tip - self.actual_trail[-1]) < 0.05:
             return
         self.actual_trail.append(tip)
-        if len(self.actual_trail) >= 2:
-            self.view.set_plotter_layer("actual_trail", np.array(self.actual_trail))
+        self._trail_drawn = False
+
+    def draw_actual_trail(self):
+        """Draw the pen tip's actual track recorded so far (the window calls this at its display
+        rate, not at every feedback sample)."""
+        if getattr(self, "_trail_drawn", True) or len(self.actual_trail) < 2:
+            return
+        self._trail_drawn = True
+        self.view.set_plotter_layer("actual_trail", np.array(self.actual_trail))
 
     def run_ended(self, kind, text, problem):
         """A run ended. A plot that stopped on a problem (not the user's Stop) is shown
@@ -394,8 +399,9 @@ class PlotRunMixin:
     def _robot_move_sent(self, index):
         """Draw the lines finished so far while the robot runs the track."""
         if self._progress_plan is not None:
+            # The progress timer (4 Hz) shows it: a progress repaint over the 3D view per move took
+            # about 18 ms on the main thread (2026-12-17).
             self._progress_move = (index, time.monotonic())
-            self._update_progress()
         if index == 0 or self.track is None:
             return
         done = self._run_moves[index - 1].point_index

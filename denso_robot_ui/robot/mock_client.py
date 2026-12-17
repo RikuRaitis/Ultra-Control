@@ -132,6 +132,9 @@ class MockRobotClient:
     def begin_run(self):
         self.runs_begun = getattr(self, "runs_begun", 0) + 1
 
+    def internal_speed(self):
+        return 100.0
+
     def prepare_spline(self, points, cancelled=None, budget_s=None, in_turn=False):
         if not self._connected:
             raise MotionRejected("Robot is not connected")

@@ -9,8 +9,9 @@ import numpy as np
 from denso_robot_ui import config
 from denso_robot_ui.plotter.reach import (LIFT_COST_MM, ReachPlanner, cut_path, joined, left_out, path_length,
                                           solve_reachable, turns)
-from denso_robot_ui.plotter.solve import pen_orientation
-from denso_robot_ui.plotter.track import build_track
+from denso_robot_ui.plotter.solve import J5_MIN_DEG, _waypoint_problem, pen_orientation
+from denso_robot_ui.plotter.timing import JOINT_SPEED_DEG_S, plot_timeline
+from denso_robot_ui.plotter.track import build_track, robot_moves
 from denso_robot_ui.ui.robot_model import VP6242Model
 
 URDF = next(Path(__file__).resolve().parents[2].glob("**/vp6242*.urdf"))
@@ -99,6 +100,60 @@ class PlannerTests(unittest.TestCase):
         self.assertGreater(drawn[:, 0].max(), 424.0)
         self.assertLess(drawn[:, 0].max(), 431.0)
         np.testing.assert_allclose(drawn[:, 1:], 0.0, atol=1e-9)  # Still the same line.
+
+    def test_a_line_never_passes_the_wrist_singularity(self):
+        # With the pen on J6 pointing down, J5 passes 0° about 210 mm from the axis: the RC7
+        # refuses a line across it (607F, robot figure mismatch; robot, 2026-12-17).
+        solution, track = self.solve([line((300, 0, 0), (150, 0, 0))])
+        j5 = solution.joints[:, 4]
+        self.assertTrue((np.abs(j5) >= J5_MIN_DEG).all())
+        self.assertTrue((j5 > 0).all() or (j5 < 0).all())  # One wrist figure for the whole plot.
+        drawn = track.points[track.down]
+        self.assertGreater(drawn[:, 0].min(), 225.0)  # The far side of 0° is left out.
+        self.assertGreater(drawn[:, 0].max(), 295.0)
+
+    def test_lift_pen_to_change_arm_configuration(self):
+        # One line near the base, one far out: with the pen on J6 pointing down they need
+        # opposite signs of J5 (about 210 mm from the axis J5 is 0°).
+        paths = [line((140, -20, 0), (140, 20, 0)), line((320, 20, 0), (320, -20, 0))]
+        solution, track = self.solve(paths)  # Skip unreachable lines.
+        self.assertEqual(track.stroke_count, 1)  # One wrist: one line left out.
+        self.assertIsNone(track.joint)
+        solution, track = self.solve(paths, change_config=True)
+        self.assertEqual(track.stroke_count, 2)  # Both, the whole drawing.
+        self.assertEqual(int(track.joint.sum()), 1)
+        at = int(np.flatnonzero(track.joint)[0])
+        j5 = solution.joints[:, 4]
+        self.assertTrue(np.sign(j5[:at]).ptp() == 0 and np.sign(j5[at:]).ptp() == 0)
+        self.assertLess(j5[0] * j5[-1], 0.0)  # The wrist changed sides in the joint move.
+        self.assertTrue((np.abs(j5) >= J5_MIN_DEG).all())
+        moves = robot_moves(track, solution, continuous=True)
+        changes = [m for m in moves[1:] if m.path == "joint"]
+        self.assertEqual(len(changes), 1)
+        self.assertEqual(changes[0].point_index, at)
+        before = moves[moves.index(changes[0]) - 1]
+        self.assertFalse(before.blend)  # The arm stops before and after the joint move.
+        self.assertFalse(changes[0].blend)
+        # The joint move starts at the safe height (30 mm; the far line rises that far) and ends at the
+        # pen-up height (5 mm; 30 mm above the near line J5 is under 5°).
+        self.assertAlmostEqual(float(track.points[at, 2]), 5.0, places=6)
+        self.assertAlmostEqual(float(track.points[at - 1, 2]), 30.0, places=6)
+        # Planned and timed: the joint move lasts as long as its slowest joint needs at 10%.
+        timeline = plot_timeline(track, moves, 10.0, 10.0, 10.0)
+        number = moves.index(changes[0])
+        change = np.abs(np.subtract(changes[0].joints, moves[number - 1].joints))
+        self.assertGreaterEqual(timeline.durations[number], (change / (JOINT_SPEED_DEG_S * 0.1)).max() - 1e-9)
+
+    def test_the_solver_refuses_the_wrist_singularity(self):
+        limits = [LIMITS[f"J{i}"] for i in range(1, 7)]
+        point = np.zeros(3)
+        near = np.array([0.0, 40.0, 100.0, 0.0, 3.0, 0.0])
+        self.assertIn("wrist singularity", _waypoint_problem(0, point, near, 0.0, 0.0, limits, None, ""))
+        before, after = near.copy(), near.copy()
+        before[4], after[4] = 6.0, -6.0
+        self.assertIn("wrist flips", _waypoint_problem(1, point, after, 0.0, 0.0, limits, before, ""))
+        after[4] = 9.0
+        self.assertIsNone(_waypoint_problem(1, point, after, 0.0, 0.0, limits, before, ""))
 
     def test_a_line_that_comes_back_is_drawn_in_two_pieces(self):
         # A V whose tip is out of reach.

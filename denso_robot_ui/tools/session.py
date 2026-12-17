@@ -93,12 +93,16 @@ class Session:
     def time_to_still(self, timeout=15.0):
         """Seconds from now until the arm stands still, from fresh feedback samples only
         (2026-12-15: while halt() waited, no feedback came and the arm looked still); None if it
-        never does."""
+        never does, or when the connection is lost (no feedback: 2026-12-17 V2b crashed here)."""
         window, began = self.window, time.monotonic()
+        if window.snapshot is None:
+            return None
         joints, last = np.array(window.snapshot.joints[:6], float), window.snapshot
         since, fresh = None, 0
         while time.monotonic() < began + timeout:
             self.app.processEvents(); time.sleep(0.01)
+            if window.snapshot is None:
+                return None
             if window.snapshot is last:
                 continue
             last = window.snapshot

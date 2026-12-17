@@ -138,9 +138,9 @@ class AnglesTabTests(unittest.TestCase):
         self.assertAlmostEqual(window.robot_view.target["joint1"], window.joint_spins[0].value())
         self.assertEqual(window.execute.text(), "Simulate")
         execute_width = window.execute.width()
-        # Path type only counts on Angles & target and Points; speed and acceleration are always editable.
+        # Interpolation (on the Settings tab), speed and acceleration are editable on any tab while idle.
         window.tabs.setCurrentWidget(window.plotter)
-        self.assertFalse(window.path_type.isEnabled())
+        self.assertTrue(window.path_type.isEnabled())
         self.assertTrue(window.speed.isEnabled() and window.acceleration.isEnabled())
         window.tabs.setCurrentWidget(window.points_page)
         self.assertTrue(window.speed.isEnabled())
@@ -228,6 +228,49 @@ class AnglesTabTests(unittest.TestCase):
         self.assertAlmostEqual(moves[0][0][1], actual[1], places=1)  # The unsent edit is dropped.
         self.wait_idle()
 
+    def test_a_linear_move_never_takes_j5_across_zero(self):
+        """Robot 2026-12-17: joint jogs went out as Linear moves and J5 -6.9 -> +3.1 deg stopped
+        the RC7 (607F, the wrist figure changes); such a move is refused, a joint move is sent."""
+        window = self.window
+        moves = []
+        window.move_requested.connect(lambda *args: moves.append(args))
+        window.snapshot = SimpleNamespace(joints=(0.0, 30.0, 120.0, 0.0, -6.9, 0.0), motion=None)
+        window.have_state = True
+        messages = []
+        window.message = messages.append
+        window.path_type.setCurrentIndex(window.path_type.findData("linear"))
+        window._request_move((0.0, 30.0, 120.0, 0.0, 3.1, 0.0), "Jog step")
+        self.assertEqual(moves, [])
+        self.assertIn("607F", messages[-1])
+        self.assertFalse(window.move_pending)
+        window._request_move((0.0, 30.0, 120.0, 0.0, -9.0, 0.0), "Jog step")  # Same sign: sent.
+        self.assertEqual(len(moves), 1)
+        window.move_pending = False
+        window.path_type.setCurrentIndex(window.path_type.findData("joint"))
+        window._request_move((0.0, 30.0, 120.0, 0.0, 3.1, 0.0), "Jog step")  # A joint move may cross.
+        self.assertEqual(len(moves), 2)
+        window.move_pending = False
+
+    def test_during_a_run_feedback_is_followed_every_sample_and_shown_at_the_display_rate(self):
+        """Robot 2026-12-17 (B11): drawn at every feedback sample, the shown app sent plot moves
+        about 2x slower than the scripts. The run follows each sample; the screen catches up."""
+        from denso_robot_ui.robot.models import RobotState
+        from denso_robot_ui.ui.ultra_window import RUN_DISPLAY_MS
+        window = self.window
+        followed = []
+        window._run_feedback = lambda state, motion: followed.append(state.joints[0])
+        window.show_state(RobotState((0.0,) * 7, (1.0, 30.0, 120.0, 0.0, -20.0, 0.0)))
+        self.assertEqual(window.robot_view.current["joint1"], 1.0)  # No run: shown at once.
+        window.sequence = {"phase": "moving", "kind": "Points"}
+        for j1 in (2.0, 3.0, 4.0):
+            window.show_state(RobotState((0.0,) * 7, (j1, 30.0, 120.0, 0.0, -20.0, 0.0)))
+        self.assertEqual(followed, [1.0, 2.0, 3.0, 4.0])
+        self.assertEqual(window.snapshot.joints[0], 4.0)
+        self.assertEqual(window.robot_view.current["joint1"], 1.0)  # Shown less often during a run ...
+        QTest.qWait(RUN_DISPLAY_MS + 50)
+        self.assertEqual(window.robot_view.current["joint1"], 4.0)  # ... but the latest sample is shown.
+        window.sequence = None
+
     def test_plotter_pen_z_row_shows_and_moves_the_pen_tip(self):
         window, plotter = self.window, self.window.plotter
         # Paper height is given by hand: no actual box, no reset.
@@ -288,10 +331,11 @@ class AnglesTabTests(unittest.TestCase):
             window.close()
         with patch.object(config, "LAST_ROBOT_JOINTS", [999, 0, 0, 0, 0, 0], create=True):
             window = UltraWindow(MockRobotClient(), mock=True)  # Out of limits: ignored.
-        try:
-            self.assertIsNone(window._last_pose())
-        finally:
-            window.close()
+            try:
+                # Inside the patch: after it the saved pose is whatever an earlier test left.
+                self.assertIsNone(window._last_pose())
+            finally:
+                window.close()
 
     def click(self, row, button=Qt.LeftButton):
         from PySide6.QtGui import QMouseEvent

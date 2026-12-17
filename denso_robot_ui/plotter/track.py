@@ -545,6 +545,12 @@ class Track:
     # (M,) Rotate pen along line: the line's direction at each waypoint as a pen angle
     # (solve.pen_orientation, degrees, unwrapped); None when the pen keeps one angle.
     pen_angle: np.ndarray = None
+    # Lift pen to change arm configuration: (M,) True for a waypoint reached by a joint move
+    # (Move P) through the air, at the pen-up height; `seed` (M, 6) the plan's joints for it (NaN
+    # elsewhere): the arm configuration it lands in. None when there are none.
+    joint: np.ndarray = None
+    seed: np.ndarray = None
+    paper: tuple = None  # (unit normal, height along it, mm) of the paper: the pen's clearance.
 
     @property
     def draw_length_mm(self):
@@ -623,7 +629,9 @@ def build_track(strokes3d, normal, start_lift_mm, travel_lift_mm,
     `pieces` (Skip unreachable lines, reach.py: the plan's pieces, one per stroke): the strokes
     are drawn in the given order and direction, with the pen-up way and the pen angles of the
     plan (the track's `pen_angle`). A piece along which the pen turns is drawn as lines only,
-    with a waypoint at least every millimetre. `end_lift_mm`: the last lift, if not the start's.
+    with a waypoint at least every millimetre. `end_lift_mm`: the last lift, if not the start's. A piece with "joint" (Lift pen to change
+    arm configuration) is reached by one joint move (Move P) to above its start, in the arm
+    configuration of its "seed" joints, as high as each side rises straight ("rise"), and coming down.
     """
     normal = np.asarray(normal, dtype=float) / np.linalg.norm(normal)
     exact = splines and paths3d is not None and len(paths3d) > 0
@@ -646,6 +654,7 @@ def build_track(strokes3d, normal, start_lift_mm, travel_lift_mm,
     points = [ordered[0][0] + normal * start_lift_mm]
     down, key, number, via, curve = [False], [True], [1], [-1], [False]
     pen_angles = []  # With `pieces`.
+    joint_at, seeds = [], {}  # Joint moves: their waypoints and the plan's joints for them.
 
     def add(p, drawing, line, is_key):
         points.append(p)
@@ -678,7 +687,18 @@ def build_track(strokes3d, normal, start_lift_mm, travel_lift_mm,
         line = index + 1
         lift = start_lift_mm if index == 0 else travel_lift_mm
         travel = pieces[index]["travel"] if pieces is not None and index else None
-        if travel:
+        if pieces is not None and index and pieces[index].get("joint"):
+            # Up as far as the old configuration rises straight, across with one joint move, down
+            # in the new one ("rise": the heights on either side, the safe or the pen-up height).
+            rise = pieces[index].get("rise") or [travel_lift_mm, travel_lift_mm]
+            if rise[0] > travel_lift_mm + 1e-6:
+                go(ordered[index - 1][-1] + normal * rise[0], travel_step, False, line)
+                pen_angles += [pen_angles[-1]] * (len(points) - len(pen_angles))
+            add(stroke[0] + normal * rise[1], False, line, True)
+            lift = rise[1]
+            joint_at.append(len(points) - 1)
+            seeds[len(points) - 1] = pieces[index]["seed"]
+        elif travel:
             for x, y, z, angle in travel:
                 add(np.array([x, y, z]), False, line, True)
                 pen_angles.append(angle)
@@ -738,8 +758,16 @@ def build_track(strokes3d, normal, start_lift_mm, travel_lift_mm,
         go(stroke[-1] + normal * (end_lift if last else travel_lift_mm), travel_step, False, line)
         if pieces is not None:
             pen_angles += [angles[-1]] * (len(points) - len(pen_angles))
+    joint = seed = None
+    if joint_at:
+        joint, seed = np.zeros(len(points), bool), np.full((len(points), 6), np.nan)
+        joint[joint_at] = True
+        for at, joints in seeds.items():
+            seed[at] = np.asarray(joints, float)[:6]
+    paper = (normal, float(np.asarray(ordered[0][0], float) @ normal))
     return Track(np.array(points), np.array(down), len(ordered), np.array(key), np.array(number),
-                 np.array(via), np.array(curve), np.array(pen_angles) if pieces is not None else None)
+                 np.array(via), np.array(curve), np.array(pen_angles) if pieces is not None else None,
+                 joint, seed, paper)
 
 
 @dataclass
@@ -924,7 +952,10 @@ def robot_moves(track, solution, continuous=False, max_corner_deg=MAX_BLEND_CORN
         if not closed_curve and np.abs(joints - np.asarray(moves[-1].joints)).max() < MIN_MOVE_DEG:
             continue  # The controller rejects moves to the current position.
         via = int(track.via[index]) if track.via is not None else -1
-        if closed_curve:
+        if track.joint is not None and track.joint[index]:
+            moves.append(RobotMove(joints.tolist(), "joint", f"change arm configuration, {line}", int(index),
+                                   drawing=False))
+        elif closed_curve:
             pieces = _spline_moves(solution, moves[-1].point_index, int(index), label)
             for piece in pieces[:-1]:
                 piece.blend = True  # Split free curves flow into each other.
@@ -962,8 +993,8 @@ def _mark_pen_changes(track, moves, pen_pass=None):
         if pen_pass and (lands or lifts) and move.path != "joint":
             move.blend, move.ahead = int(pen_pass), False
             continue
-        if not move.drawing and not following.drawing and move.path == "linear":
-            move.blend = True
+        if not move.drawing and not following.drawing and move.path == "linear" and following.path == "linear":
+            move.blend = True  # Not into or out of a joint move: the arm stops before and after it.
         elif not move.blend and not (_on_paper(track, move) and _on_paper(track, following)):
             move.ahead = True
 

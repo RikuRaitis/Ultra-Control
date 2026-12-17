@@ -82,11 +82,8 @@ class QuickControlTests(unittest.TestCase):
 
     def test_only_the_plotters_pen_z_steps_ignore_the_ground(self):
         window, plotter = self.window, self.window.plotter
-        self.assertEqual(plotter.ground_check.isChecked(), window.ground_check.isChecked())
-        plotter.ground_check.setChecked(False)
-        self.assertFalse(window.ground_check.isChecked())  # One setting, shown twice.
+        self.assertFalse(hasattr(plotter, "ground_check"))  # Only on the Settings tab since 2026-12-17.
         window.ground_check.setChecked(True)
-        self.assertTrue(plotter.ground_check.isChecked())
         window.self_collision_guard.setChecked(True)
         window.collision_checker().set_tool_shapes([])
         self.connect()

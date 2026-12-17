@@ -16,14 +16,15 @@ import ezdxf
 import numpy as np
 from PySide6.QtCore import QPointF, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QLabel, QScrollArea
 
 from denso_robot_ui import config
 from denso_robot_ui.plotter.drawing import DrawingError, load_drawing, parse_dxf, parse_svg
 from denso_robot_ui.plotter.track import Placement, build_track, order_strokes, place, robot_moves, simplify
-from denso_robot_ui.plotter.solve import TrackSolution, pen_angle_deg
+from denso_robot_ui.plotter.solve import J5_MIN_DEG, TrackSolution, pen_angle_deg
 from denso_robot_ui.robot.mock_client import MockRobotClient
 from denso_robot_ui.ui.plotter_tab import TrackBuilder, TrackWorker
+from denso_robot_ui.ui.setting_help import HelpButton
 from denso_robot_ui.ui.ultra_window import UltraWindow
 from denso_robot_ui.ui.view_panel import default_styles
 
@@ -264,6 +265,13 @@ class PlotterTabTests(unittest.TestCase):
             "PLOTTER_PLACEMENT": {"x": 300, "y": 0, "z": 50},
             "PLOTTER_PAPER": None,
             "HIGH_PATH_ACCURACY": False,
+            # Not from the user's settings.json either (2026-12-17: Pen-up and Safe height 10 mm and
+            # Lift pen to change arm configuration on there failed two reach tests run alone).
+            "PLOTTER_START_LIFT_MM": 10.0,  # 30 mm starts these tests in the other wrist configuration.
+            "PLOTTER_TRAVEL_LIFT_MM": 5.0,
+            "PLOTTER_CHANGE_CONFIG": False,
+            "PLOTTER_TURN_PEN": False,
+            "PLOTTER_TOOLPATH": None,
         }
         with patch.multiple(config, create=True, **settings):
             self.window = UltraWindow(MockRobotClient(), mock=True)
@@ -304,8 +312,8 @@ class PlotterTabTests(unittest.TestCase):
         sides = np.linalg.norm(np.diff(plotter.paper_outline(), axis=0), axis=1)
         np.testing.assert_allclose(sorted(sides), [210, 210, 297, 297], atol=1e-6)
         np.testing.assert_allclose(np.ptp(corners[:, 0]), 297, atol=1e-6)  # 90°: the long side along X.
-        plotter._paper_under_drawing()
-        self.assertEqual([plotter.paper_spins[k].value() for k in ("x", "y", "rz")], [300, 0, 0])
+        for key, value in (("x", 300), ("y", 0), ("rz", 0)):
+            plotter.paper_spins[key].setValue(value)
         saved = plotter.settings()["PLOTTER_PAPER"]
         self.assertEqual(saved, {"size": "A4", "x": 300, "y": 0, "rz": 0})
 
@@ -315,7 +323,8 @@ class PlotterTabTests(unittest.TestCase):
         plotter = self.plotter
         plotter.load_file(str(self.svg))
         plotter.paper_size.setCurrentIndex(plotter.paper_size.findData("A3"))  # 297 x 420 mm.
-        plotter._paper_under_drawing()  # Centre (300, 0); the drawing lies inside it.
+        for key, value in (("x", 300), ("y", 0), ("rz", 0)):  # Under the drawing (300, 0).
+            plotter.paper_spins[key].setValue(value)
         drawing_before = plotter.placement()
         hits = []
 
@@ -720,14 +729,15 @@ class PlotterTabTests(unittest.TestCase):
         self.assertEqual(len(plotter.solution.joints), len(plotter.track.points))
 
     def test_rotate_pen_along_line_draws_a_gear_with_the_pen_on_j6(self):
-        """Tooth roots turn the pen 30 degrees in 1.4 mm, and this near the base J5 passes 0."""
+        """Tooth roots turn the pen 30 degrees in 1.4 mm. Placed where J5 stays clear of 0°: nearer the
+        base (x 193) J5 passes 0°, which the robot refuses in a line (607F, 2026-12-17)."""
         plotter, window = self.plotter, self.window
         window.self_collision_guard.setChecked(False)
         for spin, value in zip(window.tool_offset, (0.0, 0.0, 160.0)):  # As VerticalHolder.
             spin.setValue(value)
         plotter.pen_axis.setCurrentIndex(plotter.pen_axis.findData(2))
         plotter.load_file(str(Path(__file__).parents[2] / "testdata" / "involute-gear-20-teeth.dxf"))
-        for name, value in (("x", 193.0), ("y", 35.7), ("z", 0.0), ("rz", 90.0)):
+        for name, value in (("x", 300.0), ("y", 0.0), ("z", 0.0), ("rz", 90.0)):
             plotter.place_spins[name].setValue(value)
         plotter.scale.setValue(150.0)
         plotter.rotate_along.setChecked(True)
@@ -738,9 +748,9 @@ class PlotterTabTests(unittest.TestCase):
         self.assertTrue(solution.along_line)
         self.assertEqual(len(solution.joints), len(track.points))
         self.assertLessEqual(np.abs(np.diff(track.pen_angle)).max(), 10.0 + 1e-6)
-        self.assertLess(solution.joints[:, 4].min(), 0.0)  # J5 passes 0 ...
-        self.assertGreater(solution.joints[:, 4].max(), 0.0)
-        self.assertLess(np.abs(solution.joints[:, 3]).max(), 5.0)  # ... and J4 stays still.
+        self.assertGreaterEqual(np.abs(solution.joints[:, 4]).min(), J5_MIN_DEG)  # One wrist figure.
+        self.assertTrue((solution.joints[:, 4] > 0).all() or (solution.joints[:, 4] < 0).all())
+        self.assertLess(np.abs(solution.joints[:, 3]).max(), 5.0)  # J4 stays still.
         self.assertLessEqual(np.abs(np.diff(solution.joints, axis=0)).max(), 15.0)
         # Every turning waypoint ends a robot move, so the pen stays on the line.
         moves = plotter.robot_moves(solution)
@@ -1281,16 +1291,18 @@ class PlotterTabTests(unittest.TestCase):
                          (200.0, 400.0, 0.0))
         self.assertEqual(tab.draw_speed.suffix(), " mm/s")
         self.assertFalse(tab.travel_at_draw_speed())
-        tab.travel_speed.setValue(tab.travel_speed.minimum())  # Below its lowest speed: "Draw speed".
+        self.assertTrue(tab.travel_speed.isEnabled())
+        tab.same_speed.setChecked(True)  # Same as draw speed: the Travel speed field is greyed out.
         self.assertTrue(tab.travel_at_draw_speed())
-        self.assertEqual(tab.travel_speed.text(), "Draw speed")
+        self.assertFalse(tab.travel_speed.isEnabled())
         tab.draw_speed.setValue(120)
         self.assertEqual(tab.speed_percents()[:2], (15.0, 15.0))
         self.assertTrue(tab.settings()["PLOTTER_SAME_SPEED"])
-        tab.speed_units.setCurrentIndex(tab.speed_units.findData("%"))  # Stays Draw speed in %.
+        tab.speed_units.setCurrentIndex(tab.speed_units.findData("%"))  # Stays on in %.
         self.assertTrue(tab.travel_at_draw_speed())
-        tab.travel_speed.stepUp()
+        tab.same_speed.setChecked(False)
         self.assertFalse(tab.travel_at_draw_speed())
+        self.assertTrue(tab.travel_speed.isEnabled())
         self.assertFalse(tab.settings()["PLOTTER_SAME_SPEED"])
 
     def test_move_types_are_checkboxes(self):
@@ -1311,6 +1323,28 @@ class PlotterTabTests(unittest.TestCase):
         plotter.arc_moves.setChecked(True)
         self.assertEqual(plotter.curve_mode(), "arc")
 
+    def test_settings_rotate_pen_along_line_uses_stay_usable(self):
+        """Rotate pen along line uses Sharp corner (pen turns on the spot) and Tolerance (lines
+        only); the Move types do nothing with it (2026-12-17: Sharp corner and Tolerance were
+        greyed out, the Move types not)."""
+        plotter = self.plotter
+        plotter.continuous.setChecked(True)
+        plotter.corner_stops.setChecked(False); plotter.corner_rounding.setChecked(False)
+        set_curve_mode(plotter, "line")
+        self.assertFalse(plotter.sharp_corner.isEnabled())  # Nothing uses it.
+        plotter.free_curves.setChecked(True)
+        self.assertFalse(plotter.tolerance.isEnabled())  # Free curves follow the drawing.
+        plotter.rotate_along.setChecked(True)
+        self.assertTrue(plotter.sharp_corner.isEnabled() and plotter.tolerance.isEnabled())
+        self.assertFalse(plotter.free_curves.isEnabled() or plotter.arc_moves.isEnabled())
+        tag = plotter.findChild(QLabel, "tag_free_curves")
+        self.assertEqual(tag.text(), "Rotate pen along line is on")
+        plotter.rotate_along.setChecked(False)
+        self.assertTrue(plotter.free_curves.isEnabled())
+        self.assertNotEqual(tag.text(), "Rotate pen along line is on")
+        plotter.continuous.setChecked(False)
+        self.assertEqual(plotter.findChild(QLabel, "tag_corner_rounding").text(), "Needs Blend moves")
+
     def test_old_curves_setting_is_read(self):
         values = dict(config.__dict__)
         for key in ("PLOTTER_FREE_CURVES", "PLOTTER_ARC_MOVES"):
@@ -1325,28 +1359,41 @@ class PlotterTabTests(unittest.TestCase):
                     window.close()
 
     def test_tab_layout(self):
-        """Sub-tabs Layout, Paper, Toolpath (speeds, then buttons) and Settings (2026-12-16; were
-        boxes one under the other)."""
+        """Sub-tabs Layout, Paper and Toolpath (2026-12-17; a Settings page before): every setting
+        on the page where it is used, one per row with its effect and a ? button."""
         plotter = self.plotter
-        layout_box, speeds, advanced = plotter.setup_boxes
+        layout_box, speeds, advanced, pen_box = plotter.setup_boxes
         tabs = plotter.sub_tabs
-        self.assertEqual([tabs.tabText(i) for i in range(tabs.count())], ["Layout", "Paper", "Toolpath", "Settings"])
+        self.assertEqual([tabs.tabText(i) for i in range(tabs.count())], ["Layout", "Paper", "Toolpath"])
         pages = plotter.sub_pages
-        for widget in (plotter.place_spins["x"], plotter.scale, plotter.tolerance, plotter.pen_axis,
-                       plotter.calibrate_button, plotter.z_row, plotter.pen_row):
+        for widget in (plotter.place_spins["x"], plotter.place_spins["rz"], plotter.scale, plotter.file_edit):
             self.assertTrue(layout_box.isAncestorOf(widget) and pages["layout"].isAncestorOf(widget))
-        self.assertTrue(pages["paper"].isAncestorOf(plotter.paper_size))
+        for widget in (plotter.paper_size, plotter.z_row, plotter.place_spins["rx"], plotter.pen_axis,
+                       plotter.pen_row, plotter.calibrate_button, plotter.travel_lift,
+                       plotter.start_lift):
+            self.assertTrue(pages["paper"].isAncestorOf(widget), widget.accessibleName())
         self.assertTrue(pages["toolpath"].isAncestorOf(speeds) and speeds.isAncestorOf(plotter.draw_speed))
-        self.assertTrue(pages["toolpath"].isAncestorOf(plotter.generate_button))
-        for widget in (plotter.travel_lift, plotter.start_lift, plotter.commands_button, plotter.show_search):
-            self.assertTrue(plotter.advanced.isAncestorOf(widget) and pages["settings"].isAncestorOf(widget))
-        tabs.setCurrentWidget(pages["settings"])
+        for widget in (plotter.generate_button, plotter.tolerance, plotter.sharp_corner, plotter.skip_unreachable,
+                       plotter.rotate_along, plotter.show_search, plotter.commands_button, plotter.same_speed):
+            self.assertTrue(pages["toolpath"].isAncestorOf(widget))
+        # Every setting row has a ? with its card.
+        buttons = [b for b in plotter.findChildren(HelpButton)]
+        self.assertGreaterEqual(len(buttons), 35)
+        for button in buttons:
+            self.assertIn("<p>", button.toolTip())
+        tabs.setCurrentWidget(pages["toolpath"])
         self.assertTrue(plotter.advanced.isVisibleTo(plotter))
         # Toolpath messages go to the status bar (and the log), not the tab.
         self.assertFalse(plotter.track_status.isVisibleTo(plotter))
         plotter.track_status.setText("Toolpath test message")
         self.assertIn("Toolpath test message", self.window.status_message.text())
-        self.assertTrue(plotter.curves.isVisibleTo(plotter) and plotter.continuous.isVisibleTo(plotter))
+        self.assertTrue(plotter.free_curves.isVisibleTo(plotter) and plotter.continuous.isVisibleTo(plotter))
+        # No horizontal scroll bar: no scroll area of its own inside the window's tab, so the tab
+        # can't get narrower than the widest sub-tab needs (user, 2026-12-17).
+        self.assertEqual(plotter.findChildren(QScrollArea), [])
+        holder = self.window.tabs.scroll_area(self.window.tabs.indexOf(plotter))
+        for page in pages.values():
+            self.assertGreaterEqual(holder.minimumSizeHint().width(), page.minimumSizeHint().width())
         plotter.place_spins["z"].setValue(109.2)
         self.assertAlmostEqual(plotter.place_spins["z"].value(), 109.2)
 

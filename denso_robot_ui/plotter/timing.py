@@ -8,8 +8,9 @@ slow down at blended joins. A free
 curve that is not yet defined when the arm gets there waits for it.
 
 Calibrated on this RC7 / VP-6242: cruise 8 mm/s per % of speed (measured); acceleration,
-the pause after a stop and the blend factor fitted to 12 robot runs (2026-12-14: logo, T15,
-T20, T22, T23 at 10-30%), RMS error 5%. See Project_status.md 10.1.
+the blend factor fitted to 12 robot runs (2026-12-14: logo, T15, T20, T22, T23 at 10-30%),
+RMS error 5%; the least time per move and the pause after a stop refitted to 21 plot_check
+script runs (2026-12-17), RMS error 7%. See Project_status.md 10.1.
 """
 from __future__ import annotations
 
@@ -21,27 +22,34 @@ import numpy as np
 SPEED_MM_S_PER_PERCENT = 8.0     # Tool speed per percent of external speed.
 # Fitted to 12 robot runs on 2026-12-14 (logo, T15, T20, T22, T23 at 10-30%; Project_status 10.1):
 ACCEL_MM_S2_PER_PERCENT = 55.0   # Tool acceleration per percent of the acceleration setting.
-# Extra time after a full stop that was not sent ahead: the next move is sent only on MotionComp,
-# one send round (robot, app, 2026-12-16: gear with 84 corner stops, 35.1 s; 0 fitted 2026-12-14
-# on plot_check runs with fewer, longer moves).
-STOP_PAUSE_S = 0.1
+# Extra time after a full stop that was not sent ahead: the next move is sent only on MotionComp.
+# 0 fitted to the plot_check script runs (2026-12-14 and 2026-12-17); the app's 0.1 s (2026-12-16,
+# gear with 84 corner stops) came from its slower sending, which these constants do not model.
+STOP_PAUSE_S = 0.0
 BLEND_SPEED_FACTOR = 0.7         # Speed kept through a blended join.
 # RobSlave SetSplinePoint per point: 7.5–10.6 ms measured 2026-12-11; refit 2026-12-15 from the
 # first 20 curves of TestVectorImage (17.6 ms) and T24 (13.1 ms) to their mean.
 SPLINE_POINT_DEFINE_S = 0.015
 # Least time per move: RobSlave holds one move behind the running one, so a move shorter than a
-# send round leaves the arm waiting (and slowing or stopping) for the next. Fitted to the app's
-# plots of the gear DXF at 150% on 2026-12-16 (170 short arcs and lines, 10%: 21.9 / 25.7 s with
-# blended joins, sends 0.11 s apart, median); a plot_check script sent faster (2026-12-15: 412
-# Move L, one every 64 ms). With Corner rounding (@n) a short move takes longer still (32.4 s).
-MIN_MOVE_S = 0.14
-MIN_ROUNDED_MOVE_S = 0.19
+# send round leaves the arm waiting (and slowing or stopping) for the next. Refitted 2026-12-17 to
+# 21 plot_check script runs (logo, T7, T14, T15 wave, T24, T26, TestVectorImage, gear DXF at 150%
+# with 180 short moves: 20.3 s at 10%; 5-30%). The app sent about half as fast that day (T24:
+# 44.9 s against 22.3 s), so its plots were not used (0.14 / 0.19 s fitted to them 2026-12-16).
+# With Corner rounding (@n) a short move takes longer (C2, 12 rounded moves).
+MIN_MOVE_S = 0.095
+MIN_ROUNDED_MOVE_S = 0.13
 # Turning the tool: a Move L (or C) that changes the flange's orientation runs no faster than the
 # controller's rotation speed, and the line waits for it (robot T25, 2026-12-15: a 45° pen turn
 # took 1.57 s at 10% and 0.91 s at 20%, acceleration 20% both, with or without a 30 mm line).
 # Fitted as a trapezoid in degrees: 3.03 °/s per % of speed, 18 °/s² per % of acceleration.
 TURN_DEG_S_PER_PERCENT = 3.03
 TURN_DEG_S2_PER_PERCENT = 18.0
+# Turning about the flange axis alone (J6, VerticalHolder) runs at the same rate: robot V4,
+# 2026-12-17, gear with the pen turning at 10%: J6 30 deg/s (median). A slower J6 rule fitted to V1
+# was dropped: V1 most likely ran with RobSlave's internal speed left at 24.6% by a 60D0.
+# Joint moves (Move P): J1-J6 speeds at 100% (deg/s). J6 measured on the robot (30 deg/s at 10% on
+# the way to the start, 2026-12-14); J1-J5 an estimate that matches short joint moves. Simulate's too.
+JOINT_SPEED_DEG_S = np.array([180.0, 180.0, 180.0, 180.0, 180.0, 300.0])
 SPLINE_SLOTS = 20                # Free curves 1-20; the first 20 are defined before the first move,
                                  # each later one once the curve 20 before it has ended (run_engine).
 
@@ -224,6 +232,9 @@ def plot_timeline(track, moves, draw_speed, travel_speed, acceleration, turns=No
             continue
         time_at, duration, profile = _profile(max(length, 1e-6), v_max, v_join, v_out, accel)
         least = MIN_ROUNDED_MOVE_S if move.blend is not True and move.blend else MIN_MOVE_S
+        if move.path == "joint":  # Lift pen to change arm configuration: as long as its slowest joint needs.
+            change = np.abs(np.subtract(move.joints[:6], previous.joints[:6]))
+            least = max(least, float((change / (JOINT_SPEED_DEG_S * percent / 100.0)).max()))
         turn = turns[number] if turns is not None else 0.0
         if turn > 1e-3:  # The tool's turn, as its own trapezoid; blended ends keep turning.
             rate = TURN_DEG_S_PER_PERCENT * percent

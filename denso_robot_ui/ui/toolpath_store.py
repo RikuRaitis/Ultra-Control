@@ -74,6 +74,8 @@ class ToolpathStoreMixin:
             inputs.append("lines only, pen turns")
         if self.skip_unreachable.isChecked():
             inputs.append("skip unreachable lines")
+        if self.change_config.isChecked() and not self.rotate_along.isChecked():
+            inputs.append("lift pen to change arm configuration")
         if any(self.turning()):
             inputs.append(["turn pen while up / drawing", *self.turning()])
         if self.rotate_along.isChecked():  # Also on the whole drawing's key: never restore a fixed-angle toolpath.

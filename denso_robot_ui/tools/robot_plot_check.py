@@ -38,6 +38,9 @@ so several plots fit side by side on one sheet; --no-arcs plots curves as free c
 Corner rounding (numeric pass @n, Project_status.md 11.4 T20): --corner-rounding N sends @N at the
 sharp corners (--corner-scope all: at every join on the paper). 0 (default) leaves it off.
 --blend-pen-changes lands and lifts the pen with @1 instead of stopping (against ink dots).
+--change-config: Lift pen to change arm configuration.
+--high-path-accuracy on|off sets High path accuracy for the run (default: as saved in settings.json;
+it was on in nearly every robot run up to 2026-12-16). A negative --shift is written --shift=-30,-70.
 
 Reach (Project_status.md 11.4, T26): --skip-unreachable draws the parts within reach; --turn-up and
 --turn-drawing let the pen turn to draw more. --tool picks the tool on the flange, whatever is saved.
@@ -104,13 +107,19 @@ def blended_joins(track, moves):
     for move, following in zip(moves, moves[1:]):
         if move.blend and track.down[move.point_index] and track.down[following.point_index]:
             i = move.point_index
+            here = np.asarray(track.points[i][:3], dtype=float)
+            if joins and np.linalg.norm(here - joins[-1]["point"]) <= 1e-6:
+                continue  # Pen turns on the spot (rotate along) end on one spot: one join (B5, 2026-12-17).
             turn = None
-            if 0 < i < len(track.points) - 1:  # Turn between the track segments either side of the join.
-                a = np.subtract(track.points[i][:3], track.points[i - 1][:3])
-                b = np.subtract(track.points[i + 1][:3], track.points[i][:3])
-                if np.linalg.norm(a) * np.linalg.norm(b) > 0:
-                    cos = float(a @ b / (np.linalg.norm(a) * np.linalg.norm(b)))
-                    turn = round(float(np.degrees(np.arccos(min(max(cos, -1.0), 1.0)))), 1)
+            # Turn between the track segments either side of the join; skip points on the same spot.
+            back = next((np.asarray(track.points[k][:3], dtype=float) for k in range(i - 1, -1, -1)
+                         if np.linalg.norm(np.subtract(track.points[k][:3], here)) > 1e-6), None)
+            ahead = next((np.asarray(track.points[k][:3], dtype=float) for k in range(i + 1, len(track.points))
+                          if np.linalg.norm(np.subtract(track.points[k][:3], here)) > 1e-6), None)
+            if back is not None and ahead is not None:
+                a, b = here - back, ahead - here
+                cos = float(a @ b / (np.linalg.norm(a) * np.linalg.norm(b)))
+                turn = round(float(np.degrees(np.arccos(min(max(cos, -1.0), 1.0)))), 1)
             joins.append({"kind": f"{KINDS.get(move.path, move.path)}→{KINDS.get(following.path, following.path)}",
                           "line": move.label, "point": [float(v) for v in track.points[i][:3]], "turn_deg": turn})
     return joins
@@ -207,7 +216,15 @@ def parse_args():
                         help="Skip unreachable lines: draw the parts within reach, leave out the rest")
     parser.add_argument("--turn-up", action="store_true", help="Turn pen while up (between lines)")
     parser.add_argument("--turn-drawing", action="store_true", help="Turn pen while drawing")
+    parser.add_argument("--change-config", action="store_true",
+                        help="Lift pen to change arm configuration (a joint move in the air where a line needs it)")
+    parser.add_argument("--travel", type=float, metavar="PCT",
+                        help="Travel speed %% (default: the draw speed); unequal speeds send a speed share per move")
+    parser.add_argument("--timeout", type=float, metavar="S",
+                        help="Stop a run that takes longer than this, s (default: 5 x the estimate + 120, at least 600)")
     parser.add_argument("--tool", help="The tool on the flange, a folder of Plotter tools (default: the saved tool)")
+    parser.add_argument("--high-path-accuracy", choices=("on", "off"),
+                        help="High path accuracy on or off (default: as saved in settings.json)")
     return parser.parse_args()
 
 
@@ -293,10 +310,13 @@ def main():
                        (plotter.rotate_along, args.rotate_along),
                        (plotter.pen_change_blend, args.blend_pen_changes),
                        (plotter.return_to_start, True),
-                       (plotter.skip_unreachable, args.skip_unreachable), (window.self_collision_guard, True),
+                       (plotter.skip_unreachable, args.skip_unreachable), (plotter.change_config, args.change_config),
+                       (window.self_collision_guard, True),
                        (window.ground_check, True)):
         box.setChecked(value)
     plotter.sharp_corner.setValue(40)
+    if args.high_path_accuracy:
+        window.high_path_accuracy.setChecked(args.high_path_accuracy == "on")
     if args.lines_only:
         plotter.free_curves.setChecked(False)
         plotter.arc_moves.setChecked(False)
@@ -364,17 +384,22 @@ def main():
     results = []
     for number, (speed, accel) in enumerate(runs, 1):
         plotter.draw_speed.setValue(speed)
-        plotter.travel_speed.setValue(plotter.travel_speed.minimum())  # Travel at draw speed.
+        # Travel at draw speed unless --travel: then every move is sent with a speed share (60D0 check, 10.1).
+        plotter.same_speed.setChecked(not args.travel)
+        if args.travel:
+            plotter.travel_speed.setValue(args.travel)
         plotter.plot_acceleration.setValue(accel)
         spin(0.2)
         estimate = plotter.timeline.total_s
         say(f"--- Run {number}: speed {speed:g}%, acceleration {accel:g}%: estimate {estimate:.2f} s, "
             f"+{plotter.timeline.define_s:.2f} s defining free curves before the start")
         try:
-            plan, _, _ = plotter.run_plan(False, list(window.snapshot.joints[:6]))
+            plan, shares, external = plotter.run_plan(False, list(window.snapshot.joints[:6]))
         except Exception as exc:  # NoSafeStart
             abort(f"no safe way to the start: {exc}")
-        say(f"way to the start and plot: {len(plan)} moves")
+        say(f"way to the start and plot: {len(plan)} moves" + (
+            f"; external speed {external:g}%, speed shares sent {sorted({v for v in shares if v is not None})}%"
+            if shares else ""))
         lead, rest = plotter._plan_lead, len(plotter.robot_moves(plotter.solution)) - 1
         sim_to_start = simulated_s(window, window.snapshot.joints[:6], plan[:lead], speed)
         back = plan[lead + rest:]
@@ -411,7 +436,9 @@ def main():
                 app.processEvents(); time.sleep(0.01)
             spin(1.0)
             warnings[:] = [w for w in warnings if "stopped by user" not in w.lower()]  # The Stop pressed here.
-        wait(lambda: not plotter.plotting, 600, f"run {number} to finish")
+        # 600 s fixed stopped V1 (2026-12-17) at move 524/919: the VerticalHolder turned 4x slower than planned.
+        limit_s = args.timeout or max(600.0, 5 * estimate + 120)
+        wait(lambda: not plotter.plotting, limit_s, f"run {number} to finish")
         spin(1.0)
         if stopped is not None:
             late = sends_after(log_path, stopped) if log_path else []
@@ -442,6 +469,7 @@ def main():
                   "to_start_s": summary.get("to_start_s"), "return_s": summary.get("return_s"),
                   "simulated_to_start_s": round(sim_to_start, 2),
                   "simulated_return_s": None if sim_return is None else round(sim_return, 2),
+                  "high_path_accuracy": window.high_path_accuracy.isChecked(),
                   **report, "recording": new[-1].name}
         results.append(result)
         say(f"run {number}: {report.get('defined_ahead')} free curves defined before its first move")

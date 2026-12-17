@@ -10,6 +10,12 @@ import math
 import numpy as np
 
 MAX_JOINT_STEP_DEG = 15.0  # A larger change between neighbouring waypoints is a configuration jump.
+# Wrist singularity: |J5| must stay at least this far from 0°. A line or arc (Move L / C) can't
+# change the sign of J5 (the wrist figure): the RC7 refuses it with error 607F, robot figure
+# mismatch (robot, 2026-12-17); close to 0° J4 and J6 turn fast (DENSO: error 6080 possible).
+J5_MIN_DEG = 5.0
+JOINT_CLEAR_MM = 2.0  # Lift pen to change arm configuration: the pen tip stays this high during the joint move.
+JOINT_CHECK_STEPS = 24  # Poses checked along such a joint move.
 MAX_FAILURES = 20  # Unreachable waypoints are slow to solve; stop checking after this many.
 # Linear moves are straight for the J6 flange; if the tool turns during a move the pen
 # tip leaves the straight line. Larger deviations are reported as problems.
@@ -172,18 +178,21 @@ def solve_track(model, track, seed_deg, tool_offset_m, pen_axis, pen_direction, 
             rotation = pen_orientation(pen_axis, pen_direction, pen_angles[index])
             if index and abs(pen_angles[index] - pen_angles[index - 1]) > PEN_TURN_SHOWN_DEG:
                 turned_at.append(index)
+        joint_move = track.joint is not None and bool(track.joint[index]) and first_done
+        if joint_move and np.isfinite(track.seed[index]).all():
+            seed = np.asarray(track.seed[index], float)  # The plan's arm configuration after the joint move.
         if not first_done:
             first_done = True
             start, _, _ = model.solve_flange_pose(seed, point / 1000.0 - rotation @ offset, rotation,
                                                   START_ITERATIONS)
             seed = _wrap_wrist(start)  # Checked below like every waypoint.
-        elif pen_angles is not None:
+        elif pen_angles is not None and not joint_move:
             seed = _turn_flange(model, seed, rotation)
         if problem is None:
             values, position_error, rotation_error = model.solve_flange_pose(
-                seed, point / 1000.0 - rotation @ offset, rotation, POSE_ITERATIONS)
+                seed, point / 1000.0 - rotation @ offset, rotation, START_ITERATIONS if joint_move else POSE_ITERATIONS)
             problem = _waypoint_problem(index, point, values, position_error, rotation_error, limits,
-                                        None if screen else previous, "with the pen at the same angle")
+                                        None if screen or joint_move else previous, "with the pen at the same angle")
         if watch is not None:
             watch(index, None if problem is not None else values, problem)
         if problem is None:
@@ -214,6 +223,7 @@ def solve_track(model, track, seed_deg, tool_offset_m, pen_axis, pen_direction, 
         if extra is not None:
             keys[extra] = True
         _check_linear_moves(model, track, joints, tool_offset_m, ok, failed, problems, keys)
+        _check_joint_moves(model, track, joints, offset, ok, failed, problems)
     return TrackSolution(joints, ok, failed, problems, extra_keys=extra)
 
 
@@ -237,6 +247,12 @@ def _waypoint_problem(index, point, values, position_error, angle_error, limits,
     outside = [i for i, (v, (low, high)) in enumerate(zip(values, limits)) if not low <= v <= high]
     if outside:
         return f"waypoint {index + 1} needs J{outside[0] + 1} = {values[outside[0]]:.1f}° outside limits"
+    if abs(values[4]) < J5_MIN_DEG:
+        return (f"waypoint {index + 1} needs J5 = {values[4]:.1f}°, within ±{J5_MIN_DEG:g}° of the wrist "
+                f"singularity")
+    if previous is not None and values[4] * previous[4] < 0:
+        return (f"the wrist flips at waypoint {index + 1} (J5 {previous[4]:.1f}° → {values[4]:.1f}°): "
+                f"a line can't pass J5 = 0°")
     if previous is not None and np.abs(values - previous).max() > MAX_JOINT_STEP_DEG:
         return (f"arm configuration changes at waypoint {index + 1} "
                 f"(J{int(np.argmax(np.abs(values - previous))) + 1} jumps {np.abs(values - previous).max():.0f}°)")
@@ -552,6 +568,8 @@ def _check_linear_moves(model, track, joints, tool_offset_m, ok, failed, problem
             continue
         if track.curve is not None and track.curve[b]:
             continue  # Move S: the controller's free curve through the solved waypoints.
+        if track.joint is not None and track.joint[b]:
+            continue  # Move P: checked by _check_joint_moves.
         path = tool_path_mm(model, joints[a], joints[b], tool_offset_m, "linear")
         start, end = track.points[a], track.points[b]
         chord = end - start
@@ -567,3 +585,22 @@ def _check_linear_moves(model, track, joints, tool_offset_m, ok, failed, problem
             if len(problems) < 5:
                 problems.append(f"the pen leaves the straight line by {deviation:.1f} mm before waypoint "
                                 f"{b + 1} (the tool turns during the linear move)")
+
+
+def _check_joint_moves(model, track, joints, offset, ok, failed, problems):
+    """Lift pen to change arm configuration: along each joint move (joints interpolated, as the
+    controller's Move P) the pen tip stays JOINT_CLEAR_MM above the paper."""
+    if track.joint is None or track.paper is None:
+        return
+    normal, level = np.asarray(track.paper[0], float), float(track.paper[1])
+    for b in np.flatnonzero(track.joint):
+        a = b - 1
+        steps = np.linspace(0.0, 1.0, JOINT_CHECK_STEPS + 1)[:, None]
+        poses = joints[a] + (joints[b] - joints[a]) * steps
+        tips = model.kinematics.forward(np.radians(poses), offset)[:, :3, 3] * 1000.0
+        lowest = float((tips @ normal).min() - level)
+        if lowest < JOINT_CLEAR_MM:
+            ok[b], failed[b] = False, True
+            if len(problems) < 5:
+                problems.append(f"the pen comes within {lowest:.1f} mm of the paper while the arm changes its "
+                                f"configuration before waypoint {b + 1} (raise Pen-up height)")

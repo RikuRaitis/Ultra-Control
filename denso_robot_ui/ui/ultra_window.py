@@ -32,6 +32,11 @@ from .self_motion_tab import SelfMotionTab
 LOG = logging.getLogger(__name__)
 STATUS_HISTORY = 10
 COLLISION_PREVIEW_MS = 50  # Collision preview after the last target change in this time.
+# While a run goes, feedback is followed at every sample, but the display (3D robot, joint rows,
+# buttons) follows at most this often: drawn at every sample (about 50 Hz), the shown window's main
+# thread was busy all the time and the next moves went out late (robot, 2026-12-17 B11: T24 from the
+# app 44.9 s against 22.3 s from the script; median 0.27 s between sends against 0.15 s).
+RUN_DISPLAY_MS = 100
 WARNING_WORDS = re.compile(r"reject|fail|error|blocked|uncertain|unavailable|cancel|lost", re.IGNORECASE)
 # Interpolation choices (label marked for translation, value).
 PATH_TYPES = ((QT_TRANSLATE_NOOP("UltraWindow", "PTP (joint)"), "joint"),
@@ -131,6 +136,10 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         self._collision_timer.setSingleShot(True)
         self._collision_timer.setInterval(COLLISION_PREVIEW_MS)
         self._collision_timer.timeout.connect(self._collision_preview_due)
+        self._display_timer = QTimer(self)  # The latest feedback on screen while a run goes (RUN_DISPLAY_MS).
+        self._display_timer.setSingleShot(True)
+        self._display_timer.timeout.connect(self._show_state_display)
+        self._display_shown_at = 0.0
         self._collision_check_error = ""
         self._collision_pairs = ()
         self.sequence = None  # Active point run: joints, names, index, repeat, phase.
@@ -967,6 +976,14 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
     def _request_move(self, joints, what, path=None, ignore_ground=False):
         """Send a move to the robot with the Motion box's Speed and Interpolation (or `path`)."""
         path = path or self.path_type.currentData()
+        now = self.snapshot.joints if self.have_state and self.snapshot else None
+        if path == "linear" and now is not None and len(now) > 4 and float(now[4]) * float(joints[4]) < 0:
+            # The RC7 refuses a straight move that changes the wrist figure (J5's sign): error 607F
+            # (robot, 2026-12-17: joint jogs went out as Linear and stopped the controller).
+            self.message(f"{what} not sent: a Linear move can't take J5 across 0° ({float(now[4]):.1f}° → "
+                         f"{float(joints[4]):.1f}°; the controller stops with error 607F). Set Interpolation "
+                         "to Joint on the Settings tab.")
+            return
         LOG.info("%s: target %s, %s, speed %g%%", what, [round(j, 2) for j in joints], path, self.speed.value())
         self.move_pending = True
         self._update_controls()
@@ -996,21 +1013,38 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         self._update_controls()
     @Slot(object)
     def show_state(self,state):
-        self.snapshot=state;self.have_state=True; self.robot_view.set_current(state.joints)
+        self.snapshot=state;self.have_state=True
         self._last_actual = [float(v) for v in state.joints[:6]]  # Kept after a disconnect (saved on exit).
         if hasattr(self, "plotter"):
             self.plotter.record_actual(state.joints)
-        self._show_actual_rows()
         if not self.targets_initialized:
             self._copy_joint_targets(state.joints)
             self.targets_initialized=True
             self._schedule_points_view()  # Solve points from the live pose, as a run does.
+        self._advance_robot_step()
+        wait_ms = RUN_DISPLAY_MS - 1000.0 * (time.monotonic() - self._display_shown_at)
+        if self.sequence is None or wait_ms <= 0:
+            self._show_state_display()
+        elif not self._display_timer.isActive():
+            self._display_timer.start(max(1, int(wait_ms)))
+        self._run_feedback(state, state.motion)
+
+    def _show_state_display(self):
+        """The latest feedback on screen: 3D robot, joint rows, readiness and buttons."""
+        self._display_timer.stop()
+        self._display_shown_at = time.monotonic()
+        state = self.snapshot
+        if state is None:
+            return
+        self.robot_view.set_current(state.joints)
+        if hasattr(self, "plotter"):
+            self.plotter.draw_actual_trail()
+        self._show_actual_rows()
         m=state.motion
         self.readiness.setText(m.reason if m else "No motion readiness data")
-        self._advance_robot_step();self._update_controls()
+        self._update_controls()
         self.readiness.setToolTip(self.readiness.text())
         self.readiness.setVisible(not (m and (m.can_execute or m.moving)))
-        self._run_feedback(state, m)
     @Slot(str)
     def clear_state(self, reason="controller feedback lost"):
         self.stop_sequence(f"stopped: {reason}")
@@ -1076,9 +1110,10 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         self.high_path_accuracy.setEnabled(not busy and not moving and not running_any)
         if hasattr(self, "plotter"):  # Built after the Motion box.
             self.plotter.high_path_accuracy.setEnabled(self.high_path_accuracy.isEnabled())
-        # Path type, speed and acceleration apply to Angles & target and Points only.
+        # Interpolation applies to Angles & target and Points only, but lives on the Settings tab:
+        # editable whenever the arm is idle (2026-12-17: tied to those tabs, it could never be changed).
+        self.path_type.setEnabled(not busy and not moving and not running_any)
         motion_tab = self.tabs.currentWidget() in (self.joint_page, getattr(self, "points_page", None))
-        self.path_type.setEnabled(motion_tab and not busy and not moving and not running_any)
         on_self_motion = self.tabs.currentWidget() is self.self_motion
         # Speed and acceleration: always editable (2026-12-14); used by jogging targets, Points, poses and
         # Self-motion; the Plotter has its own.

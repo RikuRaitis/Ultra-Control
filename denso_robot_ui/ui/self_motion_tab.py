@@ -52,6 +52,7 @@ CURVE_STEP_DEG = 2.5          # Turn between the free curve's points (pen tip so
 MAX_CURVE_POINTS = 200        # The RC7 takes at most 200 points per free curve.
 PLAN_POLL_MS = 20             # How often the planning thread's result is looked for.
 STEPS_AHEAD = 2               # Execute: steps planned beyond the running one.
+PACED_PER_POINT = 16          # Simulate: joint poses per curve point measured to pace the flange evenly.
 
 
 class SelfMotionError(ValueError):
@@ -332,23 +333,61 @@ def plan_step(model, checker, seed, tcp, offset, axis, tilt_limit_deg, rng, limi
                     from scipy.spatial.transform import Rotation
                     ends = [model.tcp_pose(dict(zip(NAMES, q)))[:3, :3] for q in (points[0], points[-1])]
                     turn = math.degrees((Rotation.from_matrix(ends[0]).inv() * Rotation.from_matrix(ends[1])).magnitude())
-                return points, [(frames, step_seconds(model, points, turn, joint_speed_deg_s, linear_speed_mm_s))]
+                return points, [(paced_frames(model, curve_frames(points, PACED_PER_POINT), len(frames)),
+                                 step_seconds(model, points, turn, joint_speed_deg_s, linear_speed_mm_s))]
             reasons[problem] = reasons.get(problem, 0) + 1
     raise SelfMotionError(f"no valid target after {MAX_DRAWS} draws ("
                           + ", ".join(f"{text}: {count}" for text, count in sorted(reasons.items())) + ")")
 
 
-def step_seconds(model, points, turn_deg, joint_speed_deg_s, linear_speed_mm_s):
-    """Simulate: how long the robot takes for a step, as the plot timing model has it (7.2): the
-    flange's path at the linear speed, but no faster than the controller turns the tool
-    (TURN_DEG_S_PER_PERCENT; the linear speed gives the percent), nor than the joints."""
+def flange_path(model, joints):
+    """Cumulative length (mm) of the flange's path through joint poses `joints` (K x 6)."""
+    flange = model.kinematics.forward(np.radians(np.asarray(joints, float)[:, :6]))[:, :3, 3] * 1000.0
+    return np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(flange, axis=0), axis=1))])
+
+
+def paced_frames(model, frames, count=None):
+    """Simulate: `frames` resampled evenly along the flange's path, as the robot runs a free curve
+    (robot, 2026-12-17: the RC7 moves a Move S's flange at an even speed, the controller's tool
+    being the flange; its joints and the tool's turn speed up and slow down with it)."""
+    frames = np.asarray(frames, float)
+    along = flange_path(model, frames)
+    if len(frames) < 2 or along[-1] < 1e-6 or np.any(np.diff(along) < 0):
+        return frames
+    target = np.linspace(0.0, along[-1], count or len(frames))
+    # Equal lengths may repeat where the flange stands still: interpolate by frame number.
+    index = np.interp(target, along, np.arange(len(frames)), left=0.0, right=len(frames) - 1.0)
+    return np.column_stack([np.interp(index, np.arange(len(frames)), frames[:, k]) for k in range(6)])
+
+
+def run_speed(speed_percent, offset_m):
+    """The external speed (%) a Self-motion run uses, set once before its first step and
+    unchanged until Stop (robot, 2026-12-17: a speed share per step changed RobSlave's internal
+    SPEED while the step before was still running and the controller stopped with error 60D0,
+    level 4). The RC7 runs a free curve at the flange's linear speed (B8, 2026-12-17: about
+    80 mm/s at 10%, the joints up to 140 deg/s), so the run is slowed until the flange, swinging
+    round the fixed pen tip on its lever (the tool offset), turns the tool no faster than the
+    plot timing model's tool turn at `speed_percent` (TURN_DEG_S_PER_PERCENT). Never under 1%."""
     from ..plotter.timing import SPEED_MM_S_PER_PERCENT, TURN_DEG_S_PER_PERCENT
-    flange = np.array([model.tcp_pose(dict(zip(NAMES, q)))[:3, 3] for q in points]) * 1000.0
-    path_mm = float(np.linalg.norm(np.diff(flange, axis=0), axis=1).sum())
+    speed = float(speed_percent)
+    lever_mm = float(np.linalg.norm(np.asarray(offset_m, float))) * 1000.0
+    fraction = min(1.0, lever_mm * math.radians(TURN_DEG_S_PER_PERCENT) / SPEED_MM_S_PER_PERCENT)
+    return round(max(speed * fraction, min(speed, 1.0)), 1)
+
+
+def step_seconds(model, points, turn_deg, joint_speed_deg_s, linear_speed_mm_s):
+    """How long a step takes: the flange's path at the linear speed (the RC7 runs a free curve
+    at the flange's speed, B8 2026-12-17), but no faster than the plot timing model turns the
+    tool (TURN_DEG_S_PER_PERCENT; the linear speed gives the percent: a step that mostly twists
+    the tool about the pen moves the flange little), nor, when `joint_speed_deg_s` is given,
+    than the joints. Self-motion passes None: the controller does not slow a free curve for its
+    joints, so the run's speed is chosen instead (run_speed). Simulate plays this time."""
+    from ..plotter.timing import SPEED_MM_S_PER_PERCENT, TURN_DEG_S_PER_PERCENT
+    path_mm = float(flange_path(model, points)[-1])
     percent = max(linear_speed_mm_s / SPEED_MM_S_PER_PERCENT, 1e-6)
     along = float(np.abs(np.diff(np.asarray(points), axis=0)).sum(axis=0).max())
     return max(MIN_STEP_S, path_mm / max(linear_speed_mm_s, 1e-6), turn_deg / (TURN_DEG_S_PER_PERCENT * percent),
-               along / max(joint_speed_deg_s, 1e-6))
+               0.0 if joint_speed_deg_s is None else along / max(joint_speed_deg_s, 1e-6))
 
 
 _PLANNER = {}  # In the planning process: the robot model and checker, built once.
@@ -386,6 +425,7 @@ class SelfMotionTab(QWidget):
         self.window = window
         self.running = False
         self.steps = 0
+        self._speed = None  # The run's external speed (run_speed), set at start.
         self.tcp = None       # Fixed pen tip point (m, robot coordinates) of the run.
         self._exact = None    # Simulate: where the last step ended, unrounded (the joint spin boxes round to 0.01°).
         self.rng = np.random.default_rng()
@@ -474,6 +514,8 @@ class SelfMotionTab(QWidget):
         self.tcp =tool_pose(window.robot_view.model.tcp_pose(dict(zip(NAMES, joints))), offset)[:3, 3].copy()
         self.axis = (None, 2, 0, 1)[self.orientation.currentData()]
         self.running, self.steps, self._exact = True, 0, None
+        # One speed for the whole run, set before the first step and never changed while it runs.
+        self._speed = run_speed(window.speed.value(), offset)
         self._run += 1
         self._planned_end, self._lead, self._ready, self._waiting = list(joints), None, [], True
         self._checker_spec = (window.tool_wrist_check.isChecked(), window.ground_check.isChecked(),
@@ -482,7 +524,7 @@ class SelfMotionTab(QWidget):
         window.message(f"Self-motion started ({self.orientation.currentText()}{limit}, "
                        f"{'Simulate' if window.simulate_mode.isChecked() else 'Execute'}): "
                        f"pen tip at X {self.tcp[0] * 1000:.1f}, Y {self.tcp[1] * 1000:.1f}, "
-                       f"Z {self.tcp[2] * 1000:.1f} mm")
+                       f"Z {self.tcp[2] * 1000:.1f} mm, at {self._speed:g}%")
         window._update_controls()
         self._plan_next()
         self._poll.start()
@@ -527,12 +569,12 @@ class SelfMotionTab(QWidget):
     # still between steps at 20% when each step was planned after the one before had ended).
     def _plan_next(self):
         window = self.window
-        speed = window.speed.value()
+        speed = self._speed
         wrist, ground, shapes = self._checker_spec
         job = dict(urdf=str(window.robot_view.model.urdf_path), seed=[float(v) for v in self._planned_end],
                    tcp=np.asarray(self.tcp, float).copy(), offset=np.asarray(window.robot_view.tool_offset, float).copy(),
                    axis=self.axis, tilt=self.tilt.value(), limits=list(config.JOINT_LIMITS.values()),
-                   joint_speed=180.0 * speed / 100.0, linear_speed=speed_mm_s(speed), lead=self._lead,
+                   joint_speed=None, linear_speed=speed_mm_s(speed), lead=self._lead,
                    rng_seed=int(self.rng.integers(2 ** 63)), wrist_check=wrist, ground_check=ground, shapes=shapes)
         if self._pool is None:
             self._pool = ProcessPoolExecutor(max_workers=1)
@@ -621,10 +663,11 @@ class SelfMotionTab(QWidget):
                                   on_done=lambda end=points[-1]: self._step_done(end))
             return
         via, seconds = [[list(q) for q in points]], [planned[0][1]]
+        LOG.info("Self-motion %s: %d points, %.2f s planned at %g%%", name, len(points), seconds[0], self._speed)
         if self.steps == 1:
             window.start_moves(KIND, [name], [list(points[-1])], ["spline"], self.status, vias=via,
                                prechecked=True, first_prechecked=True, blends=[True], durations=seconds,
-                               open_end=True)
+                               open_end=True, speed=self._speed)
             if window.sequence is None:  # Rejected: the engine said why.
                 self.running = False
                 self._end_planning()

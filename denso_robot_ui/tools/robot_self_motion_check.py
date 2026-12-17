@@ -81,7 +81,7 @@ def main():
     from .. import config
     from ..plotter.solve import PEN_ANGLES_DEG, WRIST_SEEDS_DEG, _start_pose, pen_orientation
     from ..plotter.timing import speed_mm_s
-    from ..ui.self_motion_tab import J5_MIN_DEG, NAMES, plan_step
+    from ..ui.self_motion_tab import J5_MIN_DEG, NAMES, flange_path, plan_step, run_speed
     from .session import Session
 
     session = Session("Self-motion check", go=args.go, mock=args.mock, tool=args.tool)
@@ -114,14 +114,19 @@ def main():
     if hit or min(way) < min(MIN_HEIGHT_MM, way[0]) - 1.0:
         session.abort("the way to the start pose is not free; jog the arm up or nearer first")
 
+    speed = run_speed(args.speed, offset)
+    say(f"Self-motion runs at {speed:g}% external speed, set once before its first step (flange "
+        f"{speed_mm_s(speed):.0f} mm/s; no speed share or speed change between steps)")
     if not args.go:
         seed, rng, lead = list(pose), np.random.default_rng(1), None
         for step in range(1, args.steps + 2):  # The step Stop comes in too.
             points, planned = plan_step(model, window.collision_checker(), seed, point / 1000.0, offset, down,
                                         tab.tilt.value(), rng, list(config.JOINT_LIMITS.values()),
-                                        180.0 * args.speed / 100.0, speed_mm_s(args.speed), lead=lead)
+                                        None, speed_mm_s(speed), lead=lead)
             off = max(np.linalg.norm(tip_of(q) - point) for q in points)
-            say(f"step {step}: {len(points)} points, about {sum(p[1] for p in planned):.1f} s, pen tip within {off:.3f} mm")
+            seconds = sum(p[1] for p in planned)
+            say(f"step {step}: {len(points)} points, about {seconds:.1f} s, pen tip within {off:.3f} mm; flange "
+                f"{flange_path(model, points)[-1]:.0f} mm")
             seed = list(points[-1])
             lead = model.tcp_pose(dict(zip(NAMES, points[-2])))[:3, :3] if len(points) > 2 else None
         session.finish()
@@ -148,6 +153,9 @@ def main():
     session.spin(args.stop_after)
     tab.stop()
     still = session.time_to_still()
+    if window.snapshot is None or window.state != "Connected":
+        session.abort("the connection was lost after Stop (no feedback): check that the arm is still and the "
+                      "pendant for an error; the motors may still be on")
     session.spin(0.5)
     samples = window.worker.stop_recording()
     joins = sorted(at for index, at in run.get("started_at", {}).items() if index >= 1)
@@ -158,6 +166,10 @@ def main():
         say(f"run: {report['duration_s']} s, pen tip off by {report['tip_off_mm']} mm at most, longest standstill "
             f"{report['still_s']} s, median joint speed {report['median_deg_s']} °/s, slowest at each join "
             f"(share of the median): {report['join_speed']}")
+    starts = [at for _, at in sorted(run.get("started_at", {}).items())]
+    say(f"steps at {run.get('speed')}%, shares {run.get('shares')}: planned "
+        f"{[round(d, 2) for d in (run.get('durations') or [])][:len(starts)]} s, started after "
+        f"{[round(b - a, 2) for a, b in zip(starts, starts[1:])]} s")
     say(f"Stop {args.stop_after:g} s after step {seen} was sent: arm still after {'-' if still is None else f'{still:.2f}'} s, "
         f"pen tip {rest:.2f} mm from its point")
     good = report is not None and still is not None and still <= PASS_STOP_S and \

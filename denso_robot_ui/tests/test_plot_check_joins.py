@@ -5,7 +5,9 @@ from pathlib import Path
 
 import numpy as np
 
-from denso_robot_ui.tools.robot_plot_check import join_report
+from types import SimpleNamespace
+
+from denso_robot_ui.tools.robot_plot_check import blended_joins, join_report
 
 
 def _write(path, header, rows):
@@ -34,6 +36,20 @@ class JoinReportTests(unittest.TestCase):
         self.assertAlmostEqual(join["window_plan_s"], 0.2, delta=0.01)
         self.assertAlmostEqual(join["extra_s"], 6 / 20 + 4 / 50 - 0.2, delta=0.03)
         self.assertLess(join["closest_mm"], 0.01)
+
+
+    def test_a_pen_turn_on_the_spot_gives_one_join_with_its_turn(self):
+        # Robot 2026-12-17 (B5): the pen turns at a corner in steps that all end on one track point; the
+        # report listed that corner once per step with "turn None°".
+        points = [(0, 0, 0), (10, 0, 0), (10, 0, 0), (10, 0, 0), (10, 10, 0)]
+        track = SimpleNamespace(points=points, down=[True] * len(points))
+        moves = [SimpleNamespace(point_index=i, blend=True, path="linear", label="line 1/1") for i in (1, 2, 3, 4)]
+        joins = blended_joins(track, moves)
+        self.assertEqual([j["turn_deg"] for j in joins], [90.0])  # Points 1-3: one spot, one join.
+        moves = [SimpleNamespace(point_index=i, blend=True, path="linear", label="line 1/1") for i in (1, 1, 1, 4)]
+        joins = blended_joins(track, moves)
+        self.assertEqual(len(joins), 1)
+        self.assertEqual(joins[0]["turn_deg"], 90.0)
 
 
 if __name__ == "__main__":

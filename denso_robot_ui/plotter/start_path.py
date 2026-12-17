@@ -57,6 +57,8 @@ def start_moves(model, tool_offset_m, from_joints, start_joints, normal, paper_p
             return None
         if any(not low <= value <= high for value, (low, high) in zip(solved, limits)):
             return None
+        if solved[4] * joints[4] < 0:  # A line can't pass J5 = 0° (RC7 error 607F, figure mismatch).
+            return None
         return np.asarray(solved, float)
 
     corners = None if tool_points_mm is None else np.asarray(tool_points_mm, float) / 1000.0

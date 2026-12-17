@@ -41,13 +41,17 @@ class PlotProgressOverlay(QFrame):
 
     def set_progress(self, title, fraction, remaining_s):
         fraction = min(max(float(fraction), 0.0), 1.0)
+        # QProgressBar.setValue repaints at once, which over the 3D view took about 18 ms on the main
+        # thread; with updates off it only marks the bar for the next paint (2026-12-17).
+        self.bar.setUpdatesEnabled(False)
         self.bar.setValue(int(round(fraction * 1000)))
+        self.bar.setUpdatesEnabled(True)
         self.label.setText(self.tr("{title} {percent} % · {remaining} remaining").format(
             title=title, percent=int(fraction * 100), remaining=remaining_text(remaining_s)))
         if self.isHidden():
             self.show()
             self.place()
-        self.raise_()
+            self.raise_()
 
     def place(self):
         parent = self.parentWidget()
