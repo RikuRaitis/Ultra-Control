@@ -341,6 +341,10 @@ def main():
         plotter.corner_pass.setValue(args.corner_rounding * CORNER_PASS_MM_PER_N)
         plotter.corner_pass_scope.setCurrentIndex(1 if args.corner_scope == "all" else 0)
     plotter.speed_units.setCurrentIndex(plotter.speed_units.findData("%"))
+    top = max([value for run in runs for value in run] + [args.travel or 0])
+    if top > plotter.speed_top_percent():  # UI Settings' limit (20%): off for this run only.
+        plotter.speed_limit.setChecked(False)
+        say(f"speed limit off for this check: a run asks for {top:g}%")
     paper = plotter.place_spins["z"].value()
     plotter.load_file(str(Path(args.drawing)), quiet=True)
     plotter.place_spins["z"].setValue(paper + args.lift)

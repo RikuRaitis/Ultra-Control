@@ -23,6 +23,7 @@ from ..robot.denso_client import pass_text
 LOG = logging.getLogger("denso_robot_ui.ui.plotter_tab")  # The plotter's log lines keep one name.
 PLOT_KINDS = ("Plot", "Move to plot start")
 ACCEL_SAME = -1.0  # Plot acceleration's value for Same as draw speed (below Auto, 0).
+SPEED_LIMIT_PERCENT = 20.0  # UI Settings: the speed fields' top with Limit speed and acceleration on (user, 2026-12-18).
 
 
 def _runs(points, down, want_down):
@@ -91,15 +92,16 @@ class PlotRunMixin:
         self._travel_same = self._accel_same = None
         self._units = units
         percent = units == "%"
+        top = self.speed_top_percent()
         spins = (self.draw_speed, self.travel_speed, self.plot_acceleration)
         for spin in spins:
             spin.blockSignals(True)
         for spin, value in ((self.draw_speed, draw), (self.travel_speed, travel)):
             if percent:
-                spin.setDecimals(1); spin.setRange(1, 100); spin.setSingleStep(5); spin.setSuffix(" %")
+                spin.setDecimals(1); spin.setRange(1, top); spin.setSingleStep(5); spin.setSuffix(" %")
                 spin.setValue(speed_percent(value))
             else:
-                spin.setDecimals(0); spin.setRange(speed_mm_s(1), speed_mm_s(100))
+                spin.setDecimals(0); spin.setRange(speed_mm_s(1), speed_mm_s(top))
                 spin.setSingleStep(10); spin.setSuffix(" mm/s"); spin.setValue(value)
         # Travel speed one below its lowest speed: Same as draw speed.
         self.travel_speed.setMinimum(self._travel_floor() - 1)
@@ -107,15 +109,20 @@ class PlotRunMixin:
             self.travel_speed.setValue(self.travel_speed.minimum())
         spin = self.plot_acceleration
         if percent:
-            spin.setDecimals(0); spin.setRange(ACCEL_SAME, 100); spin.setSingleStep(5); spin.setSuffix(" %")
+            spin.setDecimals(0); spin.setRange(ACCEL_SAME, top); spin.setSingleStep(5); spin.setSuffix(" %")
             spin.setValue(accel_percent(accel) if accel else 0)
         else:
-            spin.setDecimals(0); spin.setRange(ACCEL_SAME, accel_mm_s2(100)); spin.setSingleStep(250)
+            spin.setDecimals(0); spin.setRange(ACCEL_SAME, accel_mm_s2(top)); spin.setSingleStep(250)
             spin.setSuffix(" mm/s²"); spin.setValue(accel)
         if accel_same:
             spin.setValue(ACCEL_SAME)
         for spin in spins:
             spin.blockSignals(False)
+
+    def speed_top_percent(self):
+        """The speed fields' top, % of the robot's maximum: SPEED_LIMIT_PERCENT with the limit on."""
+        limit = getattr(self, "speed_limit", None)
+        return SPEED_LIMIT_PERCENT if limit is not None and limit.isChecked() else 100.0
 
     def _travel_floor(self):
         """The lowest travel speed in the fields' units; below it is Same as draw speed."""

@@ -127,6 +127,9 @@ class _Line:
         return good & before & after
 
 
+CHUNK_VALUES = 200_000  # QuickCollisions._apart: projections worked out at once, at most.
+
+
 class QuickCollisions:
     """The self-collision guard's shapes checked for many poses at once, for planning only: two
     parts are apart when a face of either (or one of the guard's fixed directions) has the other
@@ -173,6 +176,14 @@ class QuickCollisions:
         except (QhullError, ValueError):
             return vertices
 
+    def _float32(self, vertices):
+        """`vertices` transposed in float32, kept for the next call."""
+        cache = self.__dict__.setdefault("_corners32", {})
+        key = id(vertices)
+        if key not in cache:
+            cache[key] = (vertices, np.ascontiguousarray(vertices.T, dtype=np.float32))
+        return cache[key][1]
+
     def _apart(self, poses, near, a, b, shapes, part=slice(None)):
         """`near` (pose rows) less those where a face of `a` or `b` of `shapes` (vertices, axes,
         reach per part) parts them."""
@@ -186,7 +197,15 @@ class QuickCollisions:
             back = np.swapaxes(r1, 1, 2)
             turn, shift = back @ r2, (back @ (p2 - p1)[:, :, None])[:, :, 0]
             along = axes[one][part]
-            lowest = (along @ turn @ vertices[other].T).min(axis=2) + shift @ along.T
+            # In float32 (10.1 #26: 2.6x faster; under a micrometre against the 4 mm gap, and the
+            # guard checks the finished toolpath in float64): the axes in the other part's frame
+            # against its corners.
+            local = (along @ turn).astype(np.float32)
+            corners = self._float32(vertices[other])
+            lowest = shift @ along.T
+            step = max(1, CHUNK_VALUES // (local.shape[1] * corners.shape[1]))  # Kept in the cache.
+            for i in range(0, len(near), step):
+                lowest[i:i + step] += (local[i:i + step] @ corners).min(axis=2)
             near = near[~(lowest - reach[one][part] > self.gap).any(axis=1)]
         return near
 

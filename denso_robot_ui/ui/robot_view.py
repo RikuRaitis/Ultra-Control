@@ -416,13 +416,13 @@ class RobotView(QWidget):
 
     def _apply_tool_box(self, index):
         style = self.style("tool_box" + OVERLAY_SUFFIXES[index])
-        alpha = self._robot_alpha[index] * style["opacity"]
+        alpha = style["opacity"]  # Its own opacity: shown also when the robot body is hidden.
         color = rgba(style["color"])
         colliding = index == 1 and "tool0" in self._target_collision_links
         if colliding:
             color = (1.0, 0.18, 0.12, 1.0)
-        # Parts: their own colour, as opaque as the robot they are on.
-        part_alpha = self._robot_alpha[index]
+        # Parts: their own colour, at the Tool item's opacity.
+        part_alpha = alpha
         part_shown = bool(style["visible"]) and part_alpha > 0.0
         for part_color, item in self.tool_part_items[index]:
             rgb = color[:3] if colliding else part_color[:3]
@@ -489,15 +489,16 @@ class RobotView(QWidget):
         self._apply_robot_overlays(index)
 
     def _apply_robot_overlays(self, index):
-        """Axes, TCP marker and joint centres of one robot; they fade with its body."""
-        suffix, alpha = OVERLAY_SUFFIXES[index], self._robot_alpha[index]
+        """Axes, TCP marker, tool and joint centres of one robot, each at its own opacity: they stay
+        shown when the robot body is hidden (0 %)."""
+        suffix = OVERLAY_SUFFIXES[index]
         flange = self.style("flange_axes" + suffix)
-        self.tcp_axis_items[index].setData(color=self._tool_axis_colors(alpha * flange["opacity"]),
+        self.tcp_axis_items[index].setData(color=self._tool_axis_colors(flange["opacity"]),
                                            width=flange["width"])
         self.tcp_axis_items[index].setVisible(flange["visible"])
         tcp = self.style("tcp_axes" + suffix)
-        self.tool_axis_items[index].setData(color=self._tool_axis_colors(alpha * tcp["opacity"]), width=tcp["width"])
-        self.tool_link_items[index].setData(color=(0.75, 0.75, 0.78, alpha * tcp["opacity"]))
+        self.tool_axis_items[index].setData(color=self._tool_axis_colors(tcp["opacity"]), width=tcp["width"])
+        self.tool_link_items[index].setData(color=(0.75, 0.75, 0.78, tcp["opacity"]))
         for item in (self.tool_axis_items[index], self.tool_link_items[index]):
             item.setVisible(tcp["visible"])
         marker = self.style("tcp_marker" + suffix)
@@ -505,9 +506,9 @@ class RobotView(QWidget):
         self._tool_tip_scale[index] = marker["size"] / (TOOL_TIP_RADIUS_M * 1000.0)
         self._tool_tip_visible[index] = marker["visible"]
         centres = self.style("joint_centers" + suffix)
-        self.joint_center_items[index].setData(color=rgba(centres["color"], alpha * centres["opacity"]),
+        self.joint_center_items[index].setData(color=rgba(centres["color"], centres["opacity"]),
                                                size=centres["size"], marker=centres["marker"])
-        self.joint_center_items[index].setVisible(centres["visible"] and alpha > 0.0)
+        self.joint_center_items[index].setVisible(centres["visible"])
         self._apply_tool_box(index)
         self.update_poses()
         self._show_tool_tips()
@@ -571,8 +572,8 @@ class RobotView(QWidget):
         self.panel.set_style("robot_target", **{self._robot_opacity_field(): alpha})
 
     def _show_tool_tips(self):
-        for item, alpha, shown in zip(self.tool_tip_items, self._robot_alpha, self._tool_tip_visible):
-            item.setVisible(shown and alpha > 0.0)
+        for item, shown in zip(self.tool_tip_items, self._tool_tip_visible):
+            item.setVisible(shown)
         pen = self.__dict__.get("_plotter_data", {}).get("sim_pen")
         if pen is not None and hasattr(self, "plotter_items"):
             self.set_plotter_layer("sim_pen", pen)  # Shown only while the target's TCP marker is not.

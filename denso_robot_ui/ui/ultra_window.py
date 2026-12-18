@@ -28,6 +28,7 @@ from .points_tab import PointsTab
 from .poses_box import PosesBox
 from .run_engine import RunEngineMixin
 from .self_motion_tab import SelfMotionTab
+from .text_tab import TextTab
 
 LOG = logging.getLogger(__name__)
 STATUS_HISTORY = 10
@@ -150,8 +151,8 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         # Needs the worker for its signals; built after it.
         self.test_tab = TestTab(self)
         self.tabs.addTab(self.test_tab, "Test")
-        for index, page in enumerate((self.joint_page, self.plotter, self.tool_page, self.points_page,
-                                      self.self_motion, self.settings_page, self.test_tab)):
+        for index, page in enumerate((self.joint_page, self.plotter, self.text_tab, self.tool_page,
+                                      self.points_page, self.self_motion, self.settings_page, self.test_tab)):
             self.tabs.tabBar().moveTab(self.tabs.indexOf(page), index)
         self.tabs.setCurrentWidget(self.joint_page)
         self.tabs.currentChanged.connect(self._tab_changed)
@@ -203,6 +204,8 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         self.plotter = PlotterTab(self)
         self.plotter.link_high_path_accuracy(self.high_path_accuracy)  # Also in its Advanced settings.
         self.tabs.addTab(self.plotter, "Plotter", footer=self.plotter.footer)
+        self.text_tab = TextTab(self)  # Text to plot (user, 2026-12-18): sent to the Plotter.
+        self.tabs.addTab(self.text_tab, self.tr("Text plotting"))
         for button in self.plotter.pen_row.step_buttons:
             button.setToolTip(button.toolTip() + JOG_HELP)
         self.plotter.sync_pen_row()
@@ -1256,6 +1259,7 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
             POINTS=[{"name": name, "x": x, "y": y, "z": z} for name, (x, y, z) in self.points()],
             PRESET_POSES=self.preset_poses(),
             **self.plotter.settings(),
+            **self.text_tab.settings(),
             **self.self_motion.settings(),
             **self.test_tab.settings(),
         )

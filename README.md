@@ -5,6 +5,8 @@ RC7M / NetwoRC b-CAP controller. The application combines live controller
 feedback with an interactive 3D robot view: the solid model is the latest
 polled robot pose and the translucent model is the unexecuted target pose.
 
+![Ultra Control: the 3D view with a generated toolpath on the paper, and the Plotter tab](docs/screenshot.png)
+
 Hardware: controller RC7M-VPG5/6CA-BP, serial no. 06N094 (2011), software 3.300M;
 robot VP-6242G; mini pendant MP7/8E3P4 (part 410100-1633). Details in
 [Project_status.md](Project_status.md), "Hardware".
@@ -197,7 +199,7 @@ preferences and are not restored.
   Motors, RobSlave and Safety; Simulate / Execute) is always visible at the top of the panel and
   **Execute** (path type, Move to target / Stop, speed limit, acceleration and the
   self-collision guard) at the bottom. Between them are the tabs (Angles & target,
-  which opens first, Plotter, Tool, Points, Test); each tab scrolls on its
+  which opens first, Plotter, Text plotting, Tool, Points, Self-motion, Settings, Test); each tab scrolls on its
   own and never sideways: the panel's minimum width follows the widest tab, and
   rows of buttons wrap when the panel is narrow. Why the
   controller is not ready, or that the guard blocks the target, shows in the status
@@ -229,6 +231,9 @@ preferences and are not restored.
     the TCP from Tool. *Paper height* is the paper height as a slider row (the
     same component as the Angles & target rows): its actual value is the pen tip's
     height and ↺ sets it to that height.
+  - **UI Settings** (at the bottom): *Limit speed and acceleration to 20%*, on by default:
+    Draw speed, Travel speed and Acceleration and their sliders end at 20% of the robot's
+    maximum. Off allows 100%.
   - **2D view:** the **3D / 2D** switch in the view's top-left corner sets the camera.
     *2D* looks straight down at the paper with a narrow lens and fits the drawing area,
     turned so the drawing reads as in the file (its X to the right, also when the paper
@@ -404,6 +409,14 @@ preferences and are not restored.
   RC7 then uses speed² / 100 (only 1% at 10% speed). Measured on a short plotter curve
   at 10% speed: 3.05 s on Auto, 0.78 s at 50%. Saved as `ACCELERATION_PERCENT`.
   See [Project_status.md](Project_status.md) for the measurements.
+- **Text plotting** tab: write text and plot it. Font, *Size* (the height of a capital
+  letter, mm), bold, italic, alignment and line spacing apply to the selected text; the
+  preview under the editor shows the pen's exact strokes and the text's size. Single-line
+  fonts (Sans, Serif, Script, Cursive, Gothic: the Hershey fonts, drawn stroke by stroke)
+  suit most text; *Outline font* traces one of the computer's fonts, both edges of every
+  stroke, for large headings. **Send to Plotter** loads the text as the Plotter's drawing
+  (`Text.svg`); place it, Generate and plot it there. **Save as SVG** saves the strokes.
+  The text is saved in settings (`TEXT_PLOT`).
 - **Test** tab (experimental): tries DENSO free-curve motion (`Move S`) on the RC7 and
   compares it with the Plotter's chain of linear moves (`@P` pass motion) on a small
   S-curve from the current position (orientation kept). Steps: **Use current position
@@ -436,7 +449,9 @@ operating mode, and speed limits.
 - `denso_robot_ui/` — application, RC7M client, UI, model, and tests.
   The main window is `ui/ultra_window.py`. Its run engine (point runs, plotter runs, Simulate
   preview) is `ui/run_engine.py`, its Execute state machine is `ui/execute_state.py`, and the Points
-  tab is `ui/points_tab.py`.
+  tab is `ui/points_tab.py`. The Text plotting tab is `ui/text_tab.py`, its layout
+  `plotter/text.py`, and its single-line fonts `fonts/hershey/` (the Hershey fonts; their
+  acknowledgement is in `fonts/hershey/hershey.txt`).
 - `vendor/orin_bcap/` — DENSO b-CAP client submodule.
 - `Ultra Control/` — preserved original standalone viewer source.
 - `diagnostics/` — read-only controller probes and diagnostic scripts/results.

@@ -153,6 +153,9 @@ PLOTTER_HELP = {
     # Other: diagnostics
     "show_search": ("Generate ↓", "Watch Generate try the pen angles in the 3D view.",
                     "Much slower than normal.", "Off", "", ""),
+    # UI Settings
+    "speed_limit": ("", "Draw speed, Travel speed and Acceleration go up to 20% of the robot's maximum; their "
+                    "sliders end there.", "Off: up to 100%; faster, corners and arcs less accurate.", "On", "", ""),
     "command_list": ("", "Shows every request the plot will send to the controller, in order. Nothing is sent.",
                      "", "", "Needs a toolpath.", ""),
 }

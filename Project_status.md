@@ -3,26 +3,18 @@
 
 ## 1. Questions & ToDo (user only, Claude does not edit)
 
-After current task is done. Update and prepare test plan in project_status.md 11.4. Minimize need for tool changes. Prefer Horizontal holder when possible (it is mechanically more robust and accurate). Prepare test to adjust "Estimated pen track". Do as many test as possible to one paper (with offset). A4 paper with 20% safety margin.
-
-
 ## 2. Issues (user only, Claude does not edit)
 
-- Generally speaking the improvements needed in pen plotting is not speed (anything between 2-10% is enough), but accuracy (cutting cornerss), non-constant speed (cannot be fully avouided) and especially unwanted stops/pauses during plotting are the areas we should improve
-
-- Currently we try to keep pen angle (around it own axis) fixed to keep curves smooth. Could we allow free movement of pen angle and still keep movement smooth? Would b-Cap Slave help with this one? If we ever implement/try this we need to implement it as a setting, sometimes it´s beneficial to keep angle fixed. Other related improvement is to add setting to keep pen angle perpendicular with drawing. This is usefull is the pen tip is not round.
 
 ## 3. Notes (user only, Claude does not edit)
 
 ## 4. Bigger Tasks (user only, Claude does not edit)
 
 # Plotter
-- Tool support: Tool needs to defined from pendant....
-- Plotter allow user to input text (with parameters like speed / acceleration, moves, ..)
-- Plotter improvement. How to avoid overshooting or cutting corners when plotting (especially with higher speeds). Could we adjust speed dynamically (inside moves or between moves). Find algorithm to define how "sharp" the curves are. How much direction changes in fucntion of time? Split "tight moves / corners" to own Move commands and control speed move by move? Define by testing what is maximum speed for each kind of curve? Give user new options to define speed "Dynamic - full speed in lines, slow down for bends, super slow on tight bends" or "Maximum accurate - Use the speed of lowest move in all moves". Both options can have then manual controls 1-100% to adjust, default program value could be 50% (and user can finetune it up and down).
+
 
 # Plasma cutter
-- Add suport for defining planes (to allow plotting to any plane, not just constant Z-plane). We need to figure out how to release motors & brakes for this
+
 
 ## 5. About this file
 
@@ -95,7 +87,7 @@ Safety stays as it is today: every path is checked before it is sent, Stop works
 - **Short lines:** three or more lines in a row under 2 mm each are refitted with arcs and lines within 0.05 mm (`SHORT_LINE_FIT_MM`): each queued move costs about 64 ms.
 - **Short blended moves** (the gear as 170 arcs and lines of 0.2–3 mm) draw smoothest and fastest with blended corners and no Corner rounding; stopping at every sharp corner costs +60% time.
 - **More than 20 free curves:** at most 20 are left when the curves are short; definitions during a plot wait behind queued moves.
-- **Corners** (photos of T14, 30 mm lines; 10.1 #29): plain blending (`@P`) cuts a 90° corner by about 1 mm at 10%, 3–5 mm at 20% and 4–6.5 mm from 30% on, where the blend takes the whole half move; 135° and hairpin turns more (5.5 and 7–9 mm from 20%). Lower acceleration cuts more; 10% speed with 30% acceleration is nearly sharp. On 30 mm lines the blends of neighbouring corners overlap, so the pen stays 1–3 mm inside the middle lines. Options:
+- **Corners** (photos of T14, 30 mm lines; accepted as it is, 16): plain blending (`@P`) cuts a 90° corner by about 1 mm at 10%, 3–5 mm at 20% and 4–6.5 mm from 30% on, where the blend takes the whole half move; 135° and hairpin turns more (5.5 and 7–9 mm from 20%). Lower acceleration cuts more; 10% speed with 30% acceleration is nearly sharp. On 30 mm lines the blends of neighbouring corners overlap, so the pen stays 1–3 mm inside the middle lines. Options:
   - *Stop corners sharper [angle]*: turns above it stop exactly (no visible ink dot).
   - *Round corners with [distance] @n* (needs Blend moves, off): DENSO numeric pass, 0.354 mm per n from a 90° corner (`@3` ≈ 1.0 mm, `@10` ≈ 3.5 mm); `@1` is the smallest. On the logo at 10% no visible or time difference from plain blending. Settings `PLOTTER_CORNER_ROUNDING`, `PLOTTER_CORNER_PASS_N`, `PLOTTER_CORNER_PASS_ALL`.
 - **Circles** r10 mm were drawn about 0.9 mm inside at 10% and 20% (photos 2026-12-18, rough).
@@ -112,6 +104,8 @@ Safety stays as it is today: every path is checked before it is sent, Stop works
 | S → S (queued) | About half speed |
 | L ↔ S at 15–22° turns | Slows to 0.3–0.5 of cruise, sometimes nearly to a stop; under 12° no slowdown |
 | Full stop (sharp corner, pen down / up) | Stop, then the next move |
+
+**Text plotting** (Text plotting tab, 2026-12-18): text with font, size (capital height in mm), bold, italic, alignment and line spacing per paragraph; the preview shows the pen's exact strokes. Single-line fonts are the Hershey fonts (`denso_robot_ui/fonts/hershey`, notice in `hershey.txt`; ASCII plus ä ö ü å é built from marks); *Outline font* traces one of the computer's fonts (both edges of each stroke, about twice the plot time). *Send to Plotter* loads the text as the drawing `Text.svg` (saved in settings like any drawing).
 
 **Practical:** avoid CPU-heavy jobs on the PC while plotting. The pen draws poorly near the inner edge of reach (about 120–150 mm from the robot's axis, HorizontalHolder); 30 mm further out it draws well (S10 / S11, 2026-12-18).
 
@@ -226,6 +220,10 @@ Terms follow industrial-robot (DENSO) and CNC / plotter usage. **Rule:** use the
 | Time remaining | Plot / simulation progress from the plot time estimate. |
 | Simulate / Execute | The mode: only the target moves, or the robot moves. |
 | Move button | The Simulate / Execute / Stop button under the tabs. |
+| Single-line font | A font drawn as single strokes (CNC engraving: stroke font, Hershey font); the pen draws each stroke once. |
+| Outline font | A normal computer font; the pen traces the outline of each letter. |
+| Text size | The height of a capital letter (cap height), mm. |
+| Limit speed and acceleration to 20% | *UI Settings* (Plotter tab): the speed fields and their sliders end at 20% of the robot's maximum. On by default. |
 
 ### 9.2 Spelling
 
@@ -248,12 +246,10 @@ Marked so far: Motion, Connection and status, Angles & target, View settings and
 
 | # | Item | Status |
 |---|---|---|
-| 4 | **Timing model.** Pass mark ±50% (16). 2026-12-18: every plot within −11% to +16% of its estimate. Simulate's ways to the start: some still about 2× the robot's on short ways (P1 0.20 s Simulate against 0.45 s measured, P2 0.71 / 1.33 s), long ones close (S10 3.61 / 3.50 s). | ⏳ Watch (12: warn over ±50% and 10 s) |
 | 25 | **Turn pen while up as the default?** Turning works on the robot (H1–H3 lifted; S10 / S11 on paper, no error), but at the inner edge of reach the pen drew poorly, and 30 mm further out the drawing needs no turning. Whether pieces drawn at two angles meet on paper is not judged yet. | ⏳ Robot (11.4 N4) |
-| 26 | **Generate is slow for a large drawing partly out of reach** with *Skip unreachable lines* and both turn settings on: the frog 566 s (2.4× faster than at first). Left: the reach planner 433 s (`_plan_for` 260 s), the final collision checks 177 s. | ⏳ Open |
+| 26 | **Generate is slow for a large drawing partly out of reach** with *Skip unreachable lines* and both turn settings on (frog, profiled 2026-12-18: 845 s; planner 709 s, of it collision tests 266 s; final collision check 198 s). Done 2026-12-18, same results: the final check tests poses in batches with the guard's own quick tests first (`clear_many`; 4× faster on a 3000-waypoint path), the planner's collision test runs in float32 in chunks (116 s → 48 s on the frog's 178 957 recorded poses). Frog on the mock, same script: 914 s before, 489 s after. Left: the planner's search itself (`_draw`, `_poses`, `_landing`, `_fly`). Wall times on this PC vary a lot between runs; compare old and new code in one run. | ⏳ Open |
 | 28 | **Moves with a speed share send slower** (B12: +48%, a move every 0.20 s). Cause not looked at; Travel = Draw kept (16). | ⏳ Open, low |
-| 29 | **Corner cutting against speed** (7.3 Corners). High path accuracy shows no clear gain. | Decision (user): slow down or stop at sharp corners? |
-| 32 | **Corners in free curves:** split at each corner (P9) or one free curve through them (P10): by eye on the photos the same (not measured). Later maybe a radius rule: a bend tighter than some radius inside one curve counts as a corner (with #29). | ⏳ Low |
+| 32 | **Corners in free curves:** split at each corner (P9) or one free curve through them (P10): by eye on the photos the same (not measured). Later maybe a radius rule: a bend tighter than some radius inside one curve counts as a corner. | ⏳ Low |
 | 33 | **Estimated pen track v2** (7.3): overlapping blends on short lines (hairpins about 1.5× the model) and the circles' 0.9 mm at 10% (lag or a calibration offset?) are not modelled; the (v² / a) ** 2.1 law is fitted on 30 mm lines only and predicts cuts of 10 mm at 30% on 60 mm lines (untested). | ⏳ Robot (11.4 N1–N3) |
 
 ### 10.2 Fixed, not yet committed
@@ -345,7 +341,7 @@ Working rules for Claude (and other coding agents). AGENTS.md points here.
   - Run controller and robot tests directly from scripts, so the user doesn't need to press buttons or use the UI. The user helps only where a photo or a human action is needed. Before anything that connects or moves the arm (dry runs included: they connect and start RobSlave), show the exact action and get the user's yes.
   - Record every robot finding here.
   - Give every robot test in the session plan (11.4) an estimated execution time (*Time (about)*: dry run, run, photos), and update it from the real runs (user, 2026-12-18).
-  - **Plot time: estimate / Simulate against the robot.** After every robot plot (script or the app's own, from `run.json` / `app.log`), compare the measured total plot time with the estimate. One line in the results is enough. **Warn the user when the difference is more than 50% and more than 10 s** (both), and add it to 10.1 #4.
+  - **Plot time: estimate / Simulate against the robot.** After every robot plot (script or the app's own, from `run.json` / `app.log`), compare the measured total plot time with the estimate. One line in the results is enough. **Warn the user when the difference is more than 50% and more than 10 s** (both), and add it to 10.1 as a new item.
 - **Robot know-how (keep in mind when planning or reading a run):**
   - One b-CAP client: check `logs/app.log` (Startup / Shutdown) that the app is closed before a script connects.
   - Scripts don't save settings (`os._exit`). "Saved plotter toolpath not rebuilt: IndexError" in a script's log is harmless.
@@ -437,4 +433,9 @@ The app shows a status read refused with an error code as "controller error (HRE
 | 2026-12-17 | Robot tests fit an A4 sheet at x 206, y 78.3 with a 20% margin. |
 | 2026-12-18 | Plotter tab on one page with sliders (replaces the three sub-tabs of 2026-12-17). |
 | 2026-12-18 | Self-motion is good enough (not a key feature): its check's limits loosened to pen tip 4 mm by the feedback and standstill 0.3 s. |
-| 2026-12-18 | Pushes go to a branch with a pull request; to `main` only when the user asks that time (as on 2026-12-18, twice). |
+| 2026-12-18 | Plot time estimate and Simulate are close enough (#4 closed): every plot on 2026-12-18 within −11% to +16%; no more timing tests. Simulate's ways to the start stay up to 0.6 s short at low acceleration. |
+| 2026-12-18 | Corner cutting at speed stays as it is (#29 closed): the user chooses with the settings (speed, acceleration, Stop corners sharper, Round corners). |
+| 2026-12-18 | Pushes go to a branch with a pull request; to `main` only when the user asks that time (as on 2026-12-18, three times). |
+| 2026-12-18 | Speed and acceleration limited to 20% by default (*UI Settings*, Plotter tab); off allows 100%. `robot_plot_check` turns it off for a run that asks for more. |
+| 2026-12-18 | View: a robot's axes, TCP marker, tool and joint centres keep their own opacity; hiding the robot body (0%) no longer hides them. The target's overlays default to 45% (what they showed before at the body's 55%). |
+| 2026-12-18 | Text plotting with the Hershey single-line fonts (free with their acknowledgement, kept in `fonts/hershey/hershey.txt`) and outline fonts from the computer. |

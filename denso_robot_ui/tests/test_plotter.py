@@ -16,7 +16,7 @@ import ezdxf
 import numpy as np
 from PySide6.QtCore import QPointF, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QLabel, QScrollArea, QToolButton, QWidget
+from PySide6.QtWidgets import QApplication, QCheckBox, QLabel, QScrollArea, QToolButton, QWidget
 
 from denso_robot_ui import config
 from denso_robot_ui.plotter.drawing import DrawingError, load_drawing, parse_dxf, parse_svg
@@ -1092,6 +1092,7 @@ class PlotterTabTests(unittest.TestCase):
 
     def test_go_to_start_in_simulate_mode_sets_the_target(self):
         window, plotter = self.window, self.plotter
+        plotter.speed_limit.setChecked(False)  # Speeds above the 20% limit.
         window.simulate_mode.setChecked(True)
         plotter.load_file(str(self.svg))
         self.assertFalse(plotter.start_button.isEnabled())  # No toolpath yet.
@@ -1243,6 +1244,7 @@ class PlotterTabTests(unittest.TestCase):
         """Drawing moves get their share of the run's external speed (the faster of the two);
         travel runs at full speed; the plot acceleration applies only during the run."""
         window, plotter = self.window, self.plotter
+        plotter.speed_limit.setChecked(False)  # Speeds above the 20% limit.
         client = window.client
         window.self_collision_guard.setChecked(False)
         window.acceleration.setValue(20)
@@ -1303,7 +1305,7 @@ class PlotterTabTests(unittest.TestCase):
                     "PLOTTER_SAME_SPEED", "PLOTTER_SAME_ACCELERATION", "PLOTTER_SPEED_UNITS"):  # Settings from before these keys.
             values.pop(key, None)
         old = {"PLOTTER_DRAW_SPEED_PERCENT": 10.0, "PLOTTER_TRAVEL_SPEED_PERCENT": 50.0,
-               "PLOTTER_ACCELERATION_PERCENT": 20}
+               "PLOTTER_ACCELERATION_PERCENT": 20, "PLOTTER_LIMIT_SPEED": False}  # 50%: above the 20% limit.
         with patch.dict(config.__dict__, values | old, clear=True):
             window = UltraWindow(MockRobotClient(), mock=True)
             try:
@@ -1314,8 +1316,33 @@ class PlotterTabTests(unittest.TestCase):
             finally:
                 window.close()
 
+    def test_speed_limit_caps_fields_and_sliders(self):
+        """UI Settings: Limit speed and acceleration to 20%, on by default (user, 2026-12-18)."""
+        from denso_robot_ui.plotter.timing import accel_mm_s2, speed_mm_s
+        tab = self.plotter
+        self.assertTrue(tab.speed_limit.isChecked())
+        self.assertIn(tab.speed_limit, tab.page_boxes["ui"].findChildren(QCheckBox))
+        tab.speed_units.setCurrentIndex(tab.speed_units.findData("mm/s"))
+        self.assertEqual(tab.draw_speed.maximum(), speed_mm_s(20))
+        self.assertEqual(tab.plot_acceleration.maximum(), accel_mm_s2(20))
+        slider = next(h.slider for h in tab.spin_sliders if h.spin is tab.draw_speed)
+        slider.setValue(slider.maximum())
+        self.assertEqual(tab.draw_speed.value(), speed_mm_s(20))
+        tab.speed_units.setCurrentIndex(tab.speed_units.findData("%"))
+        self.assertEqual((tab.draw_speed.maximum(), tab.travel_speed.maximum(), tab.plot_acceleration.maximum()),
+                         (20.0, 20.0, 20.0))
+        tab.speed_limit.setChecked(False)
+        self.assertEqual(tab.draw_speed.maximum(), 100.0)
+        tab.draw_speed.setValue(50); tab.plot_acceleration.setValue(40)
+        self.assertFalse(tab.settings()["PLOTTER_LIMIT_SPEED"])
+        tab.speed_limit.setChecked(True)  # Values above the limit come down to it.
+        self.assertEqual(tab.speed_percents()[0], 20.0)
+        self.assertEqual(tab.speed_percents()[2], 20.0)
+        self.assertTrue(tab.settings()["PLOTTER_LIMIT_SPEED"])
+
     def test_speed_units_and_same_speed(self):
         tab = self.plotter
+        tab.speed_limit.setChecked(False)  # Speeds above the 20% limit.
         tab.draw_speed.setValue(160); tab.travel_speed.setValue(400); tab.plot_acceleration.setValue(1100)
         tab.speed_units.setCurrentIndex(tab.speed_units.findData("%"))
         self.assertEqual((tab.draw_speed.value(), tab.travel_speed.value(), tab.plot_acceleration.value()),
@@ -1349,6 +1376,7 @@ class PlotterTabTests(unittest.TestCase):
     def test_acceleration_same_as_draw_speed(self):
         """Plot acceleration below Auto: Same as draw speed, the draw speed's % (user, 2026-12-18)."""
         tab = self.plotter
+        tab.speed_limit.setChecked(False)  # Speeds above the 20% limit.
         spin = tab.plot_acceleration
         spin.setValue(0)
         self.assertEqual(spin.text(), "Auto")
@@ -1529,15 +1557,15 @@ class PlotterTabTests(unittest.TestCase):
 
     def test_tab_layout(self):
         """One page (user, 2026-12-18; sub-tabs before): Drawing, Calibration, Toolpath, Paper sheet,
-        Paper height and pen; every setting one per row, its card on hover."""
+        Paper height and pen, UI Settings; every setting one per row, its card on hover."""
         plotter = self.plotter
         layout_box, speeds, advanced, pen_box, cal_box = plotter.setup_boxes
         self.assertFalse(hasattr(plotter, "sub_tabs"))
         boxes = plotter.page_boxes
         order = [plotter.layout().itemAt(i).widget() for i in range(len(boxes))]
-        self.assertEqual(order, [boxes[k] for k in ("drawing", "calibration", "toolpath", "paper", "pen")])
+        self.assertEqual(order, [boxes[k] for k in ("drawing", "calibration", "toolpath", "paper", "pen", "ui")])
         self.assertEqual([box.title() for box in order],
-                         ["Drawing", "Calibration", "Toolpath", "Paper sheet", "Paper height and pen"])
+                         ["Drawing", "Calibration", "Toolpath", "Paper sheet", "Paper height and pen", "UI Settings"])
         for widget in (plotter.place_spins["x"], plotter.place_spins["rz"], plotter.scale, plotter.file_edit):
             self.assertTrue(boxes["drawing"].isAncestorOf(widget))
         # Calibration: Pen Z (its Z and jog steps), Calibrate, Turn tool to its axis; no Pen axis.

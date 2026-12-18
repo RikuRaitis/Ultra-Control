@@ -56,6 +56,26 @@ class TrackSolution:
 COLLISION_STEP_DEG = 1.0  # Joint interpolation step between waypoints, as the live guard uses.
 
 
+CLEAR_BATCH = 256  # Waypoints whose poses check_track_collisions tests at once.
+
+
+def _substeps(joints, index):
+    """The poses check_track_collisions checks for waypoint `index`, in order."""
+    start, end = joints[max(index - 1, 0)], joints[index]
+    if not (np.isfinite(start).all() and np.isfinite(end).all()):
+        return []  # Left to the guard, as before.
+    steps = max(1, int(np.ceil(np.abs(end - start).max() / COLLISION_STEP_DEG))) if index else 1
+    return [start + (end - start) * step / steps for step in range(1, steps + 1)]
+
+
+def _clear_poses(clear_many, joints, first, end):
+    """{waypoint: [clear per substep]} for waypoints first..end-1 (checker.clear_many)."""
+    poses = {index: _substeps(joints, index) for index in range(first, end)}
+    rows = [pose for index in range(first, end) for pose in poses[index]]
+    flags = iter(clear_many(np.array(rows)) if rows else ())
+    return {index: [bool(next(flags)) for _ in poses[index]] for index in range(first, end)}
+
+
 def check_track_collisions(checker, track, solution, cancelled=lambda: False, progress=lambda percent: None,
                            first_only=False):
     """Self-collision check of a solved track, once, instead of before every move.
@@ -71,13 +91,23 @@ def check_track_collisions(checker, track, solution, cancelled=lambda: False, pr
     count = len(joints)
     last_percent = -1
     reported = set()
+    clear_many = getattr(checker, "clear_many", None) if hasattr(type(checker), "clear_many") else None
+    clear, batch_end = None, 0
     for index in range(count):
         if cancelled():
             return False
         start = joints[max(index - 1, 0)]
         end = joints[index]
         steps = max(1, int(np.ceil(np.abs(end - start).max() / COLLISION_STEP_DEG))) if index else 1
+        if clear_many is not None and index >= batch_end:
+            # The next waypoints' poses at once (10.1 #26): only those the quick tests can't
+            # clear go to the guard one by one.
+            batch_end = min(count, index + CLEAR_BATCH)
+            clear = _clear_poses(clear_many, joints, index, batch_end)
         for step in range(1, steps + 1):
+            flags = clear.get(index) if clear is not None else None
+            if flags and len(flags) == steps and flags[step - 1]:
+                continue
             pairs = checker.collisions(start + (end - start) * step / steps)
             if pairs:
                 solution.failed[index] = True

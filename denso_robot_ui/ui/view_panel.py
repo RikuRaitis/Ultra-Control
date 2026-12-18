@@ -74,11 +74,12 @@ def _marker(key, label, color, size, tooltip, opacity=1.0, marker="dot"):
                 {"visible": True, "opacity": opacity, "color": color, "marker": marker, "size": size}, tooltip)
 
 
-# Groups (key, title, items) in panel order. Target overlays default to 0.82 of the target
-# robot's opacity (0.45 at its default 0.55), as before.
+# Groups (key, title, items) in panel order. Overlays (axes, tool, joint centres) keep their own
+# opacity, independent of the robot body; the target's default 0.45 is what they had when they
+# still faded with its body (0.82 × 0.55).
 GROUPS = (
     _robot_group("", "Actual robot", 1.0, 1.0, "live"),
-    _robot_group("_target", "Target preview", 0.55, 0.82, "target preview"),
+    _robot_group("_target", "Target preview", 0.55, 0.45, "target preview"),
     ("scene", "Scene", (
         Item("grid", "Grid", "grid", {"visible": True, "opacity": 0.3, "color": "#ffffff"},
              "Ground grid, 5 × 5 cm squares."),

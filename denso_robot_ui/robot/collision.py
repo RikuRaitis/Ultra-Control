@@ -212,6 +212,90 @@ class SelfCollisionChecker:
                     collisions.add((GROUND, link))
         return tuple(sorted(collisions))
 
+    def _poses_many(self, joints):
+        """{link: (N, 4, 4) pose} of many poses (degrees, (N, 6)); model.forward_kinematics for
+        each row."""
+        model = self.model
+        names = {f"joint{i}": i - 1 for i in range(1, 7)}
+        count = len(joints)
+        poses = {model.root_link: np.tile(np.eye(4), (count, 1, 1))}
+        todo = [model.root_link]
+        while todo:
+            parent = todo.pop()
+            for joint in model.children.get(parent, []):
+                pose = poses[parent] @ joint.origin
+                if joint.joint_type in {"revolute", "continuous"} and joint.name in names:
+                    axis = np.asarray(joint.axis, float)
+                    norm = np.linalg.norm(axis)
+                    if norm:
+                        x, y, z = axis / norm
+                        skew = np.array([[0, -z, y], [z, 0, -x], [-y, x, 0]])
+                        angle = np.radians(joints[:, names[joint.name]])
+                        turn = np.tile(np.eye(4), (count, 1, 1))
+                        turn[:, :3, :3] += np.sin(angle)[:, None, None] * skew + (
+                            1 - np.cos(angle))[:, None, None] * (skew @ skew)
+                        pose = pose @ turn
+                poses[joint.child] = pose
+                todo.append(joint.child)
+        return poses
+
+    CLEAR_SLACK_M = 1e-9  # clear_many is this much stricter than collisions, against rounding.
+
+    def clear_many(self, joints):
+        """(N,) True where collisions(row) is certain to find nothing (with the ground, nothing
+        allowed below it): every pair is parted by collisions' own quick tests (bounding boxes,
+        box faces and edges, the fixed directions) and no link is below the ground, each with
+        CLEAR_SLACK_M to spare. False rows may still be clear: check them with collisions."""
+        joints = np.asarray(joints, float).reshape(-1, 6)
+        clear = np.isfinite(joints).all(axis=1)
+        if not len(joints):
+            return clear
+        poses = self._poses_many(np.where(clear[:, None], joints, 0.0))
+        envelopes, pairs = self._geometry
+        slack = self.CLEAR_SLACK_M
+        frames = []
+        for box in envelopes:
+            pose = poses[box.link]
+            rotation, position = pose[:, :3, :3], pose[:, :3, 3]
+            center = rotation @ box.center + position
+            extent = np.abs(rotation) @ box.half_size
+            frames.append((rotation, position, center, extent))
+        if self.ground_check:
+            for box, (rotation, position, _, _) in zip(envelopes, frames):
+                if box.link not in GROUND_FREE_LINKS:
+                    depth = -((box.vertices @ rotation[:, 2, :].T).T.min(axis=1) + position[:, 2])
+                    clear &= depth < GROUND_TOLERANCE_M - slack
+        gap = 2 * self.margin_m
+        for a, b in pairs:
+            rows = np.flatnonzero(clear)
+            if not len(rows):
+                break
+            ra, pa, ca, ea = (x[rows] for x in frames[a])
+            rb, pb, cb, eb = (x[rows] for x in frames[b])
+            apart = ((ca + ea + slack < cb - eb) | (cb + eb + slack < ca - ea)).any(axis=1)
+            # Box faces and edges (boxes_overlap): apart on any axis that is not near zero.
+            ta, tb = np.swapaxes(ra, 1, 2), np.swapaxes(rb, 1, 2)
+            axes = np.concatenate([ta, tb, np.cross(ta[:, :, None, :], tb[:, None, :, :]).reshape(-1, 9, 3)], axis=1)
+            used = np.linalg.norm(axes, axis=2) > 1e-10 * 2
+            distance = np.abs(np.einsum("nki,ni->nk", axes, cb - ca))
+            extent = (np.abs(axes @ ra) @ envelopes[a].half_size + np.abs(axes @ rb) @ envelopes[b].half_size)
+            apart |= (used & (distance > extent + 1e-10 + slack)).any(axis=1)
+            rest = ~apart
+            if rest.any():
+                # The fixed directions, turned with each part (collisions' third test).
+                sub = np.flatnonzero(rest)
+                directions = np.concatenate([self.directions @ ta[sub], self.directions @ tb[sub]], axis=1)
+                low, high = [], []
+                for index, rotation, position in ((a, ra[sub], pa[sub]), (b, rb[sub], pb[sub])):
+                    local = directions @ rotation  # Each direction in the part's own frame.
+                    projected = local @ envelopes[index].vertices.T
+                    shift = np.einsum("nki,ni->nk", directions, position)
+                    low.append(projected.min(axis=2) + shift)
+                    high.append(projected.max(axis=2) + shift)
+                apart[sub] = ((high[0] + gap + slack < low[1]) | (high[1] + gap + slack < low[0])).any(axis=1)
+            clear[rows[~apart]] = False
+        return clear
+
     def _overlap_depth(self, normals, offsets):
         """How deep (m, at most 1) a point can lie inside all the half-spaces; negative when they
         share no point. For the rare pose where the plain yes-or-no question ends without an answer

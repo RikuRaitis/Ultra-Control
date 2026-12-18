@@ -19,7 +19,7 @@ from .. import config
 from .axis_row import JOG_STEPS, AxisRow
 from .spin_slider import add_sliders
 from .plot_progress import PlotProgressOverlay
-from .plot_run import ACCEL_SAME, PlotRunMixin, _runs
+from .plot_run import ACCEL_SAME, SPEED_LIMIT_PERCENT, PlotRunMixin, _runs
 from .toolpath_store import ToolpathStoreMixin
 from ..plotter.pen_estimate import estimate_pen_track
 from ..plotter.drawing import DrawingError, parse_drawing
@@ -453,8 +453,18 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
         self.forms.append(speed_form)
         self.speed_units.setCurrentIndex(max(0, self.speed_units.findData(
             getattr(config, "PLOTTER_SPEED_UNITS", "mm/s"))))
+        # UI Settings (user, 2026-12-18): speed and acceleration at most SPEED_LIMIT_PERCENT, on
+        # by default; the fields and their sliders end there.
+        self.speed_limit = QCheckBox(self.tr("Limit speed and acceleration to {limit:g}%").format(
+            limit=SPEED_LIMIT_PERCENT))
+        self.speed_limit.setChecked(bool(getattr(config, "PLOTTER_LIMIT_SPEED", True)))
+        self.speed_limit.setToolTip(self.tr(
+            "On (normal): Draw speed, Travel speed and Acceleration go up to {limit:g}% of the robot's "
+            "maximum ({speed:g} mm/s, {accel:g} mm/s²). Off: up to 100%.").format(
+            limit=SPEED_LIMIT_PERCENT, speed=speed_mm_s(SPEED_LIMIT_PERCENT), accel=accel_mm_s2(SPEED_LIMIT_PERCENT)))
         self._set_units()
         self.speed_units.currentIndexChanged.connect(lambda *_: self._set_units())
+        self.speed_limit.toggled.connect(lambda *_: self._speed_limit_changed())
 
         # The Toolpath page: no frame, no nested boxes (user, 2026-12-17).
         run_box = QWidget(); t = QGridLayout(run_box); t.setContentsMargins(10, 4, 10, 4)
@@ -671,11 +681,12 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
         # scrolls it (ScrollTabs: up and down only, its minimum width from the page).
         toolpath_box = QGroupBox(self.tr("Toolpath")); QVBoxLayout(toolpath_box).addWidget(run_box)
         toolpath_box.layout().setContentsMargins(0, 0, 0, 0)
-        for box in (file_box, cal_box, toolpath_box, paper_box, pen_box):
+        ui_box = self._build_ui_settings()
+        for box in (file_box, cal_box, toolpath_box, paper_box, pen_box, ui_box):
             layout.addWidget(box)
         layout.addStretch()
         self.page_boxes = {"drawing": file_box, "calibration": cal_box, "toolpath": toolpath_box,
-                           "paper": paper_box, "pen": pen_box}
+                           "paper": paper_box, "pen": pen_box, "ui": ui_box}
         self.continuous.toggled.connect(lambda *_: self._update_buttons())
         for widget in (self.draw_speed, self.travel_speed, self.plot_acceleration):
             widget.valueChanged.connect(lambda *_: self.show_moves() if self.solution is not None else None)
@@ -878,6 +889,15 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
                 self.window.message(f"Drawing is larger than {MAX_STORED_BYTES // 1_000_000} MB; "
                                     "only its file path is saved in settings")
 
+    def load_drawing_data(self, name, data):
+        """Load a drawing made in the app (the Text tab's Text.svg): no file; it is saved in settings."""
+        self._startup_restored = True
+        if not self._set_drawing(name, data):
+            return False
+        self.file_path = ""
+        self._show_file()
+        return True
+
     def _file_typed(self):
         """Enter in the file field: load that path (a changed one), or show the current file again."""
         text = self.file_edit.text().strip().strip('"')
@@ -1023,6 +1043,23 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
         form.add(self.tr("Safe height"), self.start_lift, "safe_height")
         self.forms.append(form)
         return box
+
+    def _build_ui_settings(self):
+        """UI Settings (user, 2026-12-18), at the bottom of the page: limits on the fields."""
+        box = QGroupBox(self.tr("UI Settings")); grid = QGridLayout(box)
+        form = SettingsForm(grid, tags=False)
+        form.add(None, self.speed_limit, "speed_limit")
+        self.forms.append(form)
+        return box
+
+    def _speed_limit_changed(self):
+        """New top of the speed fields: values above it come down to it."""
+        self._set_units()
+        for holder in getattr(self, "spin_sliders", ()):
+            if holder.spin in (self.draw_speed, self.travel_speed, self.plot_acceleration):
+                holder.refresh()
+        if self.solution is not None:
+            self.show_moves()
 
     def _build_calibration(self):
         """Calibration (user, 2026-12-18): Pen Z with its jog steps (they move the target or the
@@ -1830,6 +1867,7 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
                 "PLOTTER_ACCELERATION_MM_S2": round(self.speeds_mm_s()[2], 3),
                 "PLOTTER_SAME_ACCELERATION": self.acceleration_at_draw_speed(),
                 "PLOTTER_SPEED_UNITS": self.speed_units.currentData(),
+                "PLOTTER_LIMIT_SPEED": self.speed_limit.isChecked(),
                 "PLOTTER_SAME_SPEED": self.travel_at_draw_speed(),
                 "PLOTTER_CONTINUOUS": self.continuous.isChecked(),
                 "PLOTTER_RETURN_TO_START": self.return_to_start.isChecked(),

@@ -457,6 +457,26 @@ class AnglesTabTests(unittest.TestCase):
         self.assertEqual((saved["robot"]["opacity"], saved["robot"]["opacity_2d"]), (0.8, 0.1))
         self.assertEqual((saved["robot_target"]["opacity"], saved["robot_target"]["opacity_2d"]), (0.4, 0.0))
 
+    def test_overlays_stay_shown_when_the_robot_body_is_hidden(self):
+        view = self.window.robot_view
+        self.app.processEvents()
+        for mode in ("2d", "3d"):
+            view.set_view_mode(mode)
+            for key in ("tcp_marker_target", "flange_axes_target", "tcp_axes_target", "tool_box_target",
+                        "joint_centers_target"):
+                view.set_item_visible(key, True)
+            view.set_target_opacity(0.0)
+            self.assertEqual(view._robot_alpha[1], 0.0, mode)
+            self.assertTrue(view.tool_tip_items[1].visible(), mode)
+            self.assertTrue(view.tcp_axis_items[1].visible(), mode)
+            self.assertTrue(view.tool_axis_items[1].visible(), mode)
+            self.assertTrue(view.joint_center_items[1].visible(), mode)
+            parts = [item for _, item in view.tool_part_items[1]]
+            edges, _ = view.tool_box_items[1]
+            self.assertTrue(any(item.visible() for item in parts) or edges.visible(), mode)
+            view.set_item_visible("tcp_marker_target", False)
+            self.assertFalse(view.tool_tip_items[1].visible(), mode)
+
     def test_panel_width_stays_the_same(self):
         view = self.window.robot_view
         self.window.resize(1400, 900)
@@ -530,8 +550,8 @@ class AnglesTabTests(unittest.TestCase):
         self.assertTrue(view.plotter_items["sim_pen"].visible())  # No marker: the dot shows the pen.
         view.set_tool_tip_visible(True, 1)
         self.assertFalse(view.plotter_items["sim_pen"].visible())
-        view.set_target_opacity(0.0)  # The marker hides with its robot.
-        self.assertTrue(view.plotter_items["sim_pen"].visible())
+        view.set_target_opacity(0.0)  # The marker stays without its robot body: the ball stays red.
+        self.assertFalse(view.plotter_items["sim_pen"].visible())
         view.set_target_opacity(0.55)
         self.assertFalse(view.plotter_items["sim_pen"].visible())
         # The marker at the flange, not at the pen (on the view: the window also clears the toolpath).
@@ -575,7 +595,7 @@ class AnglesTabTests(unittest.TestCase):
         self.assertFalse(any(item.visible() for item in view.tool_tip_items))
         view.set_tool_tip_visible(True)
         view.set_target_opacity(0.0)
-        self.assertFalse(view.tool_tip_items[1].visible())  # Hidden with its robot.
+        self.assertTrue(view.tool_tip_items[1].visible())  # Shown without its robot body.
         view.set_target_opacity(0.55)
         view.panel.set_style("tcp_marker_target", size=8.0, color="#00ff00")  # Radius in mm, colour.
         scale = view.tool_tip_items[1].transform()

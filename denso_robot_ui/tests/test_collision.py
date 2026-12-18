@@ -121,6 +121,33 @@ class CollisionGeometryTests(unittest.TestCase):
         self.assertTrue(any(expected))
 
 
+class ClearManyTests(unittest.TestCase):
+    """clear_many: the guard's quick tests for many poses at once (10.1 #26)."""
+
+    def test_clear_poses_are_clear_to_the_guard(self):
+        from denso_robot_ui import config
+        from denso_robot_ui.robot.collision import TOOL_BOX_MM
+        guard = SelfCollisionChecker(checker().model)
+        guard.set_tool_box(dict(TOOL_BOX_MM))
+        limits = np.array([config.JOINT_LIMITS[f"J{i}"] for i in range(1, 7)], float)
+        poses = np.random.default_rng(7).uniform(limits[:, 0], limits[:, 1], (400, 6))
+        poses = np.vstack([poses, COLLIDING, PATH_START, LINEAR_START, [np.nan] * 6])
+        clear = guard.clear_many(poses)
+        exact = np.array([np.isfinite(row).all() and not guard.collisions(row) for row in poses])
+        self.assertFalse((clear & ~exact).any())  # Never clear where the guard finds a collision.
+        self.assertGreater(clear.sum(), 0.8 * exact.sum())  # And most clear poses are found.
+        self.assertFalse(clear[-4] or clear[-1])
+
+    def test_batch_poses_match_the_model(self):
+        guard = checker()
+        poses = np.array([LINEAR_START, LINEAR_END, PATH_END])
+        many = guard._poses_many(poses)
+        for row, joints in enumerate(poses):
+            one = guard.model.forward_kinematics(guard._joint_dict(joints))
+            for link, pose in one.items():
+                np.testing.assert_allclose(many[link][row], pose, atol=1e-12)
+
+
 class CollisionWorkerTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

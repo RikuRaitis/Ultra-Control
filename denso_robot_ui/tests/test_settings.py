@@ -77,6 +77,7 @@ class SettingsTests(unittest.TestCase):
                     window.plotter.travel_lift.setValue(7)
                     window.plotter.arc_moves.setChecked(True)  # Not from the local settings.json.
                     window.plotter.free_curves.setChecked(False)
+                    window.plotter.speed_limit.setChecked(False)  # Saved off: 280 mm/s is above 20%.
                     window.plotter.draw_speed.setValue(280)
                     window.plotter.travel_speed.setValue(720)
                     window.plotter.plot_acceleration.setValue(2000)
@@ -117,6 +118,7 @@ class SettingsTests(unittest.TestCase):
                 self.assertIn("toolpath", saved["VIEW_PANEL"]["collapsed_groups"])
                 self.assertEqual(saved["PLOTTER_TRAVEL_LIFT_MM"], 7)
                 self.assertEqual((saved["PLOTTER_FREE_CURVES"], saved["PLOTTER_ARC_MOVES"]), (False, True))
+                self.assertFalse(saved["PLOTTER_LIMIT_SPEED"])
                 self.assertEqual(saved["PLOTTER_DRAW_SPEED_MM_S"], 280)
                 self.assertEqual(saved["PLOTTER_TRAVEL_SPEED_MM_S"], 720)
                 self.assertEqual(saved["PLOTTER_ACCELERATION_MM_S2"], 2000)
