@@ -124,6 +124,10 @@ GROUPS = (
         _line("skipped", "Skipped lines", "#ff4040", 0.9, 2.0,
               "The parts of the drawing left out of the toolpath because the robot cannot reach them "
               "(Skip unreachable lines)."),
+        _line("pen_estimate", "Estimated pen track", "#ffd24d", 1.0, 2.0,
+              "Where the pen is likely to draw with the current settings: corners cut by blending (@P, "
+              "from speed and acceleration) or by Round corners (@n), arcs and curves drawn a little inside "
+              "at speed. Fitted to a few photos on paper (2026-12-17); an estimate, not measured."),
         _marker("pen_turns", "Pen angle changes", "#ffe14d", 7.0,
                 "Waypoints where the pen turns about its own axis (Turn pen while up / while drawing).", marker="diamond"),
     )),

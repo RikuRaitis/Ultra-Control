@@ -1,10 +1,10 @@
 """Tabs whose pages scroll on their own: the tab bar stays in view and only a page that is
 taller than the space scrolls. Pages never scroll sideways; each page's minimum width
-sets the panel's minimum width."""
+sets the panel's minimum width. A page may have a footer that stays in view under it."""
 from __future__ import annotations
 
 from PySide6.QtCore import QSize, Qt
-from PySide6.QtWidgets import QFrame, QScrollArea, QTabWidget
+from PySide6.QtWidgets import QFrame, QScrollArea, QTabWidget, QVBoxLayout, QWidget
 
 
 class PageScroll(QScrollArea):
@@ -24,14 +24,30 @@ class PageScroll(QScrollArea):
         return QSize(max(hint.width(), width), hint.height())
 
 
-class ScrollTabs(QTabWidget):
-    """QTabWidget that wraps each page in a PageScroll. widget(), currentWidget(),
-    indexOf() and setCurrentWidget() work with the pages themselves."""
+class PageHolder(QWidget):
+    """A PageScroll with a footer under it that does not scroll."""
 
-    def addTab(self, page, title):
-        return super().addTab(PageScroll(page), title)
+    def __init__(self, page, footer):
+        super().__init__()
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        self.scroll = PageScroll(page)
+        layout.addWidget(self.scroll, 1)
+        layout.addWidget(footer)
+
+
+class ScrollTabs(QTabWidget):
+    """QTabWidget that wraps each page in a PageScroll (with `footer`, a PageHolder).
+    widget(), currentWidget(), indexOf() and setCurrentWidget() work with the pages
+    themselves; scroll_area() gives the PageScroll."""
+
+    def addTab(self, page, title, footer=None):
+        return super().addTab(PageScroll(page) if footer is None else PageHolder(page, footer), title)
 
     def _page(self, holder):
+        if isinstance(holder, PageHolder):
+            return holder.scroll.widget()
         return holder.widget() if isinstance(holder, PageScroll) else holder
 
     def widget(self, index):
@@ -41,7 +57,8 @@ class ScrollTabs(QTabWidget):
         return self._page(super().currentWidget())
 
     def scroll_area(self, index):
-        return super().widget(index)
+        holder = super().widget(index)
+        return holder.scroll if isinstance(holder, PageHolder) else holder
 
     def indexOf(self, page):
         for index in range(self.count()):

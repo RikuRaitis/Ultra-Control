@@ -595,10 +595,16 @@ class SelfMotionTab(QWidget):
                                                                 "warm_up": True})
 
     def shutdown(self):
-        """The window closes: end the planning process."""
+        """The window closes: end the planning process. It is ended outright: a script that exits
+        with os._exit leaves the pool's own shutdown undone and the process running (2026-12-18:
+        17 left over from the robot scripts)."""
         if self._pool is not None:
+            processes = list((getattr(self._pool, "_processes", None) or {}).values())
             self._pool.shutdown(wait=False, cancel_futures=True)
             self._pool = None
+            for process in processes:
+                if process.is_alive():
+                    process.terminate()
 
     def _poll_planning(self):
         """Timer: take a finished plan, hand it on, and plan the next step when one is needed."""

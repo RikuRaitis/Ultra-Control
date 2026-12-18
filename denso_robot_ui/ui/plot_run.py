@@ -22,6 +22,7 @@ from ..robot.denso_client import pass_text
 
 LOG = logging.getLogger("denso_robot_ui.ui.plotter_tab")  # The plotter's log lines keep one name.
 PLOT_KINDS = ("Plot", "Move to plot start")
+ACCEL_SAME = -1.0  # Plot acceleration's value for Same as draw speed (below Auto, 0).
 
 
 def _runs(points, down, want_down):
@@ -85,6 +86,9 @@ class PlotRunMixin:
         """Show the speed fields in the chosen units, converting their values."""
         units = self.speed_units.currentData()
         draw, travel, accel = self._field_speeds_mm_s()
+        same = self.travel_at_draw_speed() if self._travel_same is None else self._travel_same  # Saved, at start.
+        accel_same = self.acceleration_at_draw_speed() if self._accel_same is None else self._accel_same
+        self._travel_same = self._accel_same = None
         self._units = units
         percent = units == "%"
         spins = (self.draw_speed, self.travel_speed, self.plot_acceleration)
@@ -97,34 +101,51 @@ class PlotRunMixin:
             else:
                 spin.setDecimals(0); spin.setRange(speed_mm_s(1), speed_mm_s(100))
                 spin.setSingleStep(10); spin.setSuffix(" mm/s"); spin.setValue(value)
+        # Travel speed one below its lowest speed: Same as draw speed.
+        self.travel_speed.setMinimum(self._travel_floor() - 1)
+        if same:
+            self.travel_speed.setValue(self.travel_speed.minimum())
         spin = self.plot_acceleration
         if percent:
-            spin.setDecimals(0); spin.setRange(0, 100); spin.setSingleStep(5); spin.setSuffix(" %")
+            spin.setDecimals(0); spin.setRange(ACCEL_SAME, 100); spin.setSingleStep(5); spin.setSuffix(" %")
             spin.setValue(accel_percent(accel) if accel else 0)
         else:
-            spin.setDecimals(0); spin.setRange(0, accel_mm_s2(100)); spin.setSingleStep(250)
+            spin.setDecimals(0); spin.setRange(ACCEL_SAME, accel_mm_s2(100)); spin.setSingleStep(250)
             spin.setSuffix(" mm/s²"); spin.setValue(accel)
+        if accel_same:
+            spin.setValue(ACCEL_SAME)
         for spin in spins:
             spin.blockSignals(False)
 
+    def _travel_floor(self):
+        """The lowest travel speed in the fields' units; below it is Same as draw speed."""
+        return 1.0 if self._units == "%" else float(speed_mm_s(1))
+
     def travel_at_draw_speed(self):
-        """True with Same as draw speed on: travel moves use the draw speed."""
-        return self.same_speed.isChecked()
+        """True with Travel speed at Same as draw speed (below its lowest speed)."""
+        return self.travel_speed.value() < self._travel_floor()
+
+    def acceleration_at_draw_speed(self):
+        """True with Plot acceleration at Same as draw speed: the draw speed's %."""
+        return self.plot_acceleration.value() < 0
 
     def _field_speeds_mm_s(self):
-        """(draw, travel, acceleration) as the fields hold them, in mm/s and mm/s² (0 = Auto)."""
+        """(draw, travel, acceleration) as the fields hold them, in mm/s and mm/s² (0 = Auto);
+        Same as draw speed resolved."""
         draw, travel, accel = (self.draw_speed.value(), self.travel_speed.value(),
                                self.plot_acceleration.value())
+        same, accel_same = self.travel_at_draw_speed(), self.acceleration_at_draw_speed()
         if self._units == "%":
             draw, travel = speed_mm_s(draw), speed_mm_s(travel)
-            accel = accel_mm_s2(accel) if accel else 0
-        return draw, travel, accel
+            accel = accel_mm_s2(accel) if accel > 0 else 0
+        if accel_same:
+            accel = accel_mm_s2(speed_percent(draw))
+        return draw, draw if same else travel, accel
 
     def speeds_mm_s(self):
         """(draw mm/s, travel mm/s, acceleration mm/s², 0 = Auto) as plotted: travel at the draw
         speed with Same as draw speed."""
-        draw, travel, accel = self._field_speeds_mm_s()
-        return draw, draw if self.travel_at_draw_speed() else travel, accel
+        return self._field_speeds_mm_s()
 
     def speed_percents(self):
         """(draw %, travel %, acceleration %) for the controller; acceleration 0 is Auto."""
@@ -385,6 +406,7 @@ class PlotRunMixin:
                 "corner_rounding_n": self.corner_pass_value()[0],
                 "corner_rounding_every_join": self.corner_pass_value()[1],
                 "sharp_corner_deg": self.sharp_corner.value(),
+                "split_curve_deg": self.split_curve.value(),
                 "placement": self.placement().as_dict(),
                 "pen_angle_deg": getattr(self.solution, "pen_angle_deg", None),
                 "moves": [{"label": m.label, "path": m.path, "blend": bool(m.blend), "pass": pass_text(m.blend),

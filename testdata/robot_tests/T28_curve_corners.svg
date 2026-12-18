@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="90mm" height="120mm" viewBox="0 0 90 120">
+<!-- T28_curve_corners: curve → curve corners (two cubic curves meeting at a turn), for Split free curves at
+     (10.1 #32). One stroke each, top to bottom: turns of 0 (smooth, the reference), 45, 90 and 135 degrees;
+     each curve about 30 mm. Plot twice on top of each other: split at 30 deg (every corner its own free
+     curves) and at 170 deg (one free curve through each corner), Stop corners and Round corners off. -->
+<g fill="none" stroke="black" stroke-width="0.3">
+<path d="M 20.4254 -2.2073 C 28.6170 -7.9431 35.0000 15.0000 45.0000 15.0000 C 55.0000 15.0000 61.3830 -7.9431 69.5746 -2.2073"/>
+<path d="M 20.4254 27.7927 C 28.6170 22.0569 35.0000 45.0000 45.0000 45.0000 C 52.0711 37.9289 40.3614 17.1922 50.2094 15.4558"/>
+<path d="M 20.4254 57.7927 C 28.6170 52.0569 35.0000 75.0000 45.0000 75.0000 C 45.0000 65.0000 22.0569 58.6170 27.7927 50.4254"/>
+<path d="M 20.4254 87.7927 C 28.6170 82.0569 35.0000 105.0000 45.0000 105.0000 C 37.9289 97.9289 17.1922 109.6386 15.4558 99.7906"/>
+</g>
+</svg>

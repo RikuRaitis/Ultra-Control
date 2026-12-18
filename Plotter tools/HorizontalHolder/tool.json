@@ -1,7 +1,7 @@
 {
   "name": "HorizontalHolder",
   "tcp_mm": [
-    71.0,
+    79.7,
     6.031385485800714e-15,
     22.36906781186548
   ],
@@ -207,7 +207,7 @@
   "calibration": {
     "part": "HorizontalHolder_QuickToolPost_Pen_1_Pen.stl",
     "shift_mm": [
-      -27.5,
+      -18.8,
       0.0,
       0.0
     ]

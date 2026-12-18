@@ -202,7 +202,7 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         # Built last: it reports through the status bar while restoring the saved drawing.
         self.plotter = PlotterTab(self)
         self.plotter.link_high_path_accuracy(self.high_path_accuracy)  # Also in its Advanced settings.
-        self.tabs.addTab(self.plotter, "Plotter")
+        self.tabs.addTab(self.plotter, "Plotter", footer=self.plotter.footer)
         for button in self.plotter.pen_row.step_buttons:
             button.setToolTip(button.toolTip() + JOG_HELP)
         self.plotter.sync_pen_row()
@@ -1196,6 +1196,7 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         if hasattr(self, "plotter"):
             buttons.append(self.plotter.start_button)
             buttons += self.plotter.pen_row.step_buttons
+            buttons += [self.plotter.axis_button, self.plotter.calibrate_button]
         buttons += self.self_motion.move_buttons()
         if hasattr(self, "test_tab"):
             buttons += self.test_tab.move_buttons()

@@ -11,21 +11,22 @@ LABEL_COLUMNS = (0, 2)
 FIELD_COLUMNS = (1, 3)
 
 
-def _label_width(grid, column):
+def _label_width(grid, column, kinds=(QLabel,)):
     width = 0
     for index in range(grid.count()):
         row, col, _rows, cols = grid.getItemPosition(index)
         widget = grid.itemAt(index).widget()
-        if col == column and cols == 1 and isinstance(widget, QLabel) and not widget.isHidden():
+        if col == column and cols == 1 and isinstance(widget, kinds) and not widget.isHidden():
             width = max(width, widget.sizeHint().width())
     return width
 
 
-def align_columns(grids, label_columns=LABEL_COLUMNS, field_columns=FIELD_COLUMNS):
-    """Give the label columns of `grids` one width each and the field columns equal stretch."""
+def align_columns(grids, label_columns=LABEL_COLUMNS, field_columns=FIELD_COLUMNS, kinds=(QLabel,)):
+    """Give the label columns of `grids` one width each and the field columns equal stretch.
+    `kinds`: the widgets whose width counts in a label column (a checkbox before its field)."""
     grids = [grid for grid in grids if isinstance(grid, QGridLayout)]
     for column in label_columns:
-        width = max((_label_width(grid, column) for grid in grids), default=0)
+        width = max((_label_width(grid, column, kinds) for grid in grids), default=0)
         for grid in grids:
             grid.setColumnMinimumWidth(column, width)
             grid.setColumnStretch(column, 0)

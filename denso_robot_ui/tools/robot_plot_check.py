@@ -210,6 +210,10 @@ def parse_args():
     parser.add_argument("--no-free-curves", action="store_true",
                         help="Free curves (S) off: curves fitted with arcs and lines within the Tolerance")
     parser.add_argument("--tolerance", type=float, metavar="MM", help="Tolerance (simplify), mm")
+    parser.add_argument("--split-curve", type=float, metavar="DEG",
+                        help="Split free curves at this turn, degrees (T28 curve corners)")
+    parser.add_argument("--sharp-corner", type=float, metavar="DEG",
+                        help="Stop corners sharper (the box) than this angle, degrees (the box as saved)")
     parser.add_argument("--rotate-along", action="store_true",
                         help="Rotate pen along line (lines only; the pen turns with the line's direction)")
     parser.add_argument("--skip-unreachable", action="store_true",
@@ -328,6 +332,10 @@ def main():
         plotter.free_curves.setChecked(False)
     if args.tolerance is not None:
         plotter.tolerance.setValue(args.tolerance)
+    if args.split_curve is not None:
+        plotter.split_curve.setValue(args.split_curve)
+    if args.sharp_corner is not None:
+        plotter.sharp_corner.setValue(args.sharp_corner)
     plotter.corner_rounding.setChecked(args.corner_rounding > 0)
     if args.corner_rounding > 0:
         plotter.corner_pass.setValue(args.corner_rounding * CORNER_PASS_MM_PER_N)
@@ -385,9 +393,7 @@ def main():
     for number, (speed, accel) in enumerate(runs, 1):
         plotter.draw_speed.setValue(speed)
         # Travel at draw speed unless --travel: then every move is sent with a speed share (60D0 check, 10.1).
-        plotter.same_speed.setChecked(not args.travel)
-        if args.travel:
-            plotter.travel_speed.setValue(args.travel)
+        plotter.travel_speed.setValue(args.travel if args.travel else plotter.travel_speed.minimum())
         plotter.plot_acceleration.setValue(accel)
         spin(0.2)
         estimate = plotter.timeline.total_s

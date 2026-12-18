@@ -3,7 +3,8 @@
 
 ## 1. Questions & ToDo (user only, Claude does not edit)
 
-After current task is done. Update and prepare test plan in project_status.md 11.4. Minimize need for tool changes. Prefer Horizontal holder when possible (it is mechanically more robust and accurate)
+After current task is done. Update and prepare test plan in project_status.md 11.4. Minimize need for tool changes. Prefer Horizontal holder when possible (it is mechanically more robust and accurate). Prepare test to adjust "Estimated pen track". Do as many test as possible to one paper (with offset). A4 paper with 20% safety margin.
+
 
 ## 2. Issues (user only, Claude does not edit)
 
@@ -207,9 +208,9 @@ Terms follow industrial-robot (DENSO) and CNC / plotter usage. **Rule:** use the
 |---|---|
 | Joint (J1–J6) | One robot axis; its position is an angle in degrees. |
 | Flange | The J6 mounting face where the tool is attached. With No tool (Tool tab) the Cartesian X / Y / Z on Angles & target are the flange's; with a tool, its TCP's (2026-12-16; the Point selector TCP / Flange was removed). |
-| Plotter sub-tabs | Layout (the drawing and its placement), Paper (the sheet, paper height and tilt, the pen: Pen axis, Pen Z, Calibrate, Pen-up and Safe height) and Toolpath (Generate, then the settings in groups: Speed and smoothness, Accuracy, Reach, Special pens, Diagnostics) under the Plotter tab (2026-12-17; a fourth Settings sub-tab before). |
-| Effect tag, ? (Plotter settings) | Each setting row starts with a ? (at the left edge, so it stays in view in a narrow panel) and, on the Toolpath page below the speeds, ends with a short grey tag of its effect (Speed ↑, Accuracy ↓, Reach ↑: the effect of turning it on, or of a higher value) ; the ? shows what it does, its effect, the normal value, what it needs and the robot test result. A greyed-out setting's tag says why (for example *Needs Blend moves*). |
-| Same as draw speed | Plotter checkbox (on by default): travel moves at the draw speed; Travel speed is greyed out (2026-12-17; before, Travel speed turned below its lowest value showed "Draw speed"). |
+| Plotter page | One page (2026-12-18; Layout, Paper and Toolpath sub-tabs before): Drawing, Calibration, Toolpath (Speed and smoothness, Accuracy, Reach, Other), Paper sheet, Paper height and pen; Command list, Generate toolpath and Go to start always in view at the bottom. |
+| Help card (Plotter settings) | Hovering over a setting's label or field shows its card: what it does, its effect (Speed ↑, Accuracy ↓, Reach ↑: the effect of turning it on, or of a higher value), the normal value, what it needs and the robot test results. A setting that does nothing now is greyed out and its card says why first ("Not available: Needs Blend moves"). The Layout page still shows the effect as a short grey tag at the row's end; the Toolpath page has none, to be narrower (2026-12-17; ? buttons until 2026-12-18, tags on the Toolpath page until 2026-12-18). |
+| Draw (Travel speed, Acceleration) | The Travel speed field turned below its lowest speed (the default): travel moves at the draw speed (2026-12-18; a checkbox of its own 2026-12-17). Plot acceleration turned below Auto: the acceleration % is the draw speed's % (draw 5%: acceleration 5%; 2026-12-18). Shown as *Draw* (was *Same as draw speed*, user 2026-12-18). |
 | TCP (tool center point) | The working point of the tool: here the pen tip. |
 | Tool | What is mounted on the flange: a folder under `Plotter tools/`, or **No tool** (dropdown on the Tool tab) (TCP at the flange). Checked by the self-collision guard and drawn in the 3D view. |
 | Mounting | Position and rotation of the whole tool on the flange (rotations X, then Y, then Z). |
@@ -242,16 +243,18 @@ Terms follow industrial-robot (DENSO) and CNC / plotter usage. **Rule:** use the
 | Safe height | The pen height above the paper at the start and end. |
 | Pen-up height | Height of travel moves above the paper. |
 | Paper height | The Z of the paper surface (pen tip touching); default 0 mm. |
-| Paper sheet | A paper size (A5–A1, Letter, Legal) shown in the 3D view where the real sheet lies (Plotter tab, Paper sub-tab: Paper, Paper X / Y, Paper rotation; in the 3D view Shift + drag on the paper outside the drawing moves it, Shift + right-drag rotates it). A visual aid only. Not the same as Paper outline (the drawing's bounding rectangle). |
+| Paper sheet | A paper size (A5–A1, Letter, Legal) shown in the 3D view where the real sheet lies (Plotter tab, Paper sheet box: Paper, Paper X / Y, Paper rotation; in the 3D view Shift + drag on the paper outside the drawing moves it, Shift + right-drag rotates it). A visual aid only. Not the same as Paper outline (the drawing's bounding rectangle). |
 | X-ray (3D view) | The button next to 3D / 2D / ?: on, the drawing, toolpath, pen tracks, paper sheet, reach limit and Points path show through the robot (as before 2026-12-16); off, the robot hides them like real objects (also in 2D). Markers, axes and labels stay on top. Saved as `VIEW_XRAY`. |
 | Reach limit | The line in the 3D view around where the selected tool's pen tip can touch the paper (Tool tab, Reach limit box, Update reach limit; saved as `reach.svg` in the tool's folder). Worked out for the paper flat at the Plotter's paper height, the pen turned freely about its axis at each line's start (Turn pen while up on; Turn pen while drawing and Rotate pen along line off), joint limits and the quick self-collision check. A guide only: Generate checks every drawing. |
-| Pen Z | The pen tip's Z target on the Plotter tab, with jog steps. |
-| Calibrate (Plotter) | With the pen touching the paper: sets the tool offset along the pen axis so the pen tip is at the paper height. |
-| Drawing (Plotter) | The file path row with Browse; the drawing's size below it. |
-| Layout (Plotter sub-tab) | The drawing and its placement (X, Y, Rotation, Scale). |
-| Tolerance | How far a simplified toolpath may deviate from the drawing. |
-| Sharp corner | The turn angle where moves split; *Stop at sharp corners* decides whether the arm stops there. |
-| Corner rounding | DENSO numeric pass `@n`: the arm blends near the corner without stopping. *Corner distance* sets it in mm (0.354 mm per n). |
+| Pen Z | The pen tip's Z target (Plotter tab, Calibration), with jog steps that move straight away, not checked against the paper. |
+| Calibrate (Plotter) | With the pen touching the paper: sets the tool offset along the pen axis so the pen tip is at the paper height. Execute: from the robot's pen tip; Simulate: from the target's. |
+| Turn tool to its axis | Plotter tab, Calibration: turns the tool so that its Orientation axis (Tool tab) points straight down, the pen tip staying. |
+| Estimated pen track | A line in the 2D / 3D view (View panel): where the pen is likely to draw with the current settings, corners cut and curves drawn inside at speed. An estimate (v1), not measured mm. |
+| Drawing box (Plotter) | The drawing file (whole file name, the folder's start shortened), its size, and its placement (X, Y, Rotation, Scale). |
+| Tolerance | How far the toolpath may deviate from the drawing where curves are fitted with lines and arcs. Shows N/A when nothing uses it (Free curves on, unless Rotate pen along line or Turn pen while drawing with Skip unreachable lines). |
+| Sharp corner | A join that turns more than the angle in *Stop corners sharper [angle]* (one row since 2026-12-18; *Sharp corner* and *Stop at sharp corners* before): ticked, the arm stops there; Round corners at sharp corners and Rotate pen along line use the angle too. Turns inside one smooth curve or arc never count. |
+| Split free curves at | Plotter, Accuracy: where the drawing's curve segments meet at a sharper turn, the free curve ends and a new one starts (2026-12-18; the Sharp corner angle before). Joins between a curve and a line or arc always end it. Needs Free curves. |
+| Corner rounding | DENSO numeric pass `@n`: the arm blends near the corner without stopping. Plotter row *Round corners with [distance] @n at [Sharp corners / Every join]* (one row since 2026-12-18; *Corner rounding*, *Corner distance* and *Apply at* before): the distance in mm, 0.354 mm per n. |
 | Blend pen down and up | The pen lands and lifts while the arm moves (numeric pass `@1`), instead of stopping on the paper. |
 | Pen angle | The pen's turn about its own axis. *Turn pen while up* / *Turn pen while drawing*: the pen may turn where one angle does not reach everything. |
 | Rotate pen along line | The pen turns with the line's direction, keeping one angle to the line (CNC: tangential tool control, as a tangential knife). For a flat or square pen tip. |
@@ -288,11 +291,12 @@ Marked so far: Motion, Connection and status, Angles & target, View settings and
 |---|---|---|
 | 4 | **Timing model.** Pass mark ±50% of the robot (user, 2026-12-17; 16). Refit 2026-12-17 to the script runs (`logs/plots/plot_check_20261217-*.json`); the J6 turn rule fitted to V1 was taken out (V1 ran at a 24.6% internal speed, 7.2). The afternoon's runs, measured against today's estimate: V3 gear −10.5%, V4 gear with the pen turning +6%, V5 pen turns on the spot +5% / +7%, T1 −6.7% / −2.0%, T23 −4.8% / −15.9%, B11 from the app +3%: all well inside ±50%. Simulate's ways to the start ran up to 57% longer than on the robot (median +43%, 23 recordings of 2026-12-17): its joint moves took J4 and J5 at 180 °/s at 100%, the robot turned them about as fast as J6 (J4 203° in 7.1 s at 10%). **Fixed 2026-12-17, ⏳ to confirm on the next robot runs:** J4 and J5 300 °/s (`JOINT_SPEED_DEG_S`, also the plot's joint moves); by hand from the recordings the long ways come out about 8% short, short ones still up to 30% long (their pen lifts). | ⏳ Watch (12: warn over ±50% and 10 s) |
 | 24 | **Self-motion: Stop** (7.4). V2 (VerticalHolder, 10%, one speed): no standstill at the joins, arm still 0.67 s after Stop. ❌ V2b (5%): RobSlave refused Stop for 2 s with two steps queued. **Fixed, ⏳ robot:** a move behind one already queued waits too, the feedback can lengthen a hold, a free curve counts as started only near the end of the one before (10.2). **Also:** the pen tip strays 2–3 mm from its point by the feedback, more at higher joint speed (V2, up to 3.2 mm): servo lag or samples not taken at one instant; feedback can't tell (unverified). | ⏳ Robot (11.4 S2–S6) |
-| 25 | **Turn pen while up as the default?** H1–H3 passed (11.2); H4 / H5 (on paper at the edge of reach) need paper bigger than A4. | ⏳ Needs A3 |
+| 25 | **Turn pen while up as the default?** H1–H3 passed (11.2). H4 / H5 (on paper where the pen must turn) moved onto A4 at the inner edge of reach (2026-12-18). | ⏳ Robot (11.4 S9–S11) |
 | 26 | **Generate is slow for a large drawing partly out of reach** with *Skip unreachable lines* and both turn settings on: the frog (128.9%, 4974 waypoints) took 9 min 46 s (2026-12-16, other jobs running). Profiled 2026-12-17 (frog, x 193, y −4, HorizontalHolder; times under the profiler): 1359 s in all, 781 s of it in the pen-angle search checking each candidate's collisions in full. **Partly fixed 2026-12-17:** candidates are checked only to their first collision, now 664 s in all, the search 126 s. Then the reach planner's quick collision check tries a coarse 26-face shape around each arm part first (same results): its checks 199 s → 109 s, **566 s in all** (2.4× faster than at first). What is left: the reach planner 433 s (`_plan_for` 260 s, its pose and landing searches), the final full collision checks 177 s. | ⏳ Open, more than half done |
 | 28 | **Moves with a speed share send slower:** B12 (Travel ≠ Draw speed) took 14.31 s against 9.65 s (+48%), a move every 0.20 s; no 60D0 or other error. Cause not looked at. Decision: keep Travel = Draw (16). | ⏳ Open, low |
 | 29 | **Corner cutting against speed** (C3 photos): a 90° corner cut about 1 mm at 10%, 3–5 mm at 20–30%; 135° and 170° turns much more. High path accuracy shows no clear gain. | Decision (user): slow down or stop at sharp corners? |
 | 30 | **Is `@SPEED` RobSlave's internal speed?** The app now reads it and warns under 100% (7.2); whether it is the value a share move changes is unverified. | ⏳ Robot (11.4 S1) |
+| 32 | **Corners in free curves.** *Split free curves at* (2026-12-18) is apart from the stop angle: whether splitting a free curve at a corner draws it sharper than one free curve through it is not measured (11.5 T28). Later maybe a **radius rule**: a bend tighter than some radius inside one smooth curve counts as a corner too (today it never does; with #29). | ⏳ Robot (11.5 T28) |
 
 ### 10.2 Fixed, not yet committed
 
@@ -307,7 +311,7 @@ Prepared in advance so a session with the controller can start straight away. Dr
 - Someone at the pendant, ready to stop.
 - Claude runs anything on the robot only after the user's explicit yes to the exact action shown. The app must be closed while Claude's scripts run (one b-CAP client).
 - Start at 10% speed with the pen lifted (5 mm unless the test says otherwise).
-- **Default test settings:** Move types S, C and L on; Blend moves on; Sharp corner 40°; Stop at sharp corners off; Return to start on.
+- **Default test settings:** Move types S, C and L on; Blend moves on; Stop corners sharper 40° off; Return to start on.
 - End of session: motors off, RobSlave stopped, disconnect.
 
 | File | Shape | Moves |
@@ -339,7 +343,7 @@ Details are in git history and the recordings (`logs/plots/`, `logs/probes/`); f
 - **Path from the feedback:** p95 0.02–0.9 mm; the samples over 0.5 mm are where the arm slows at blended corners and pen stops (corner cutting, #29).
 - **Speed shares:** in a plot no error (B12) but slow (#28); in Self-motion they stopped the controller with 60D0 (7.2).
 - **Holders:** HorizontalHolder's TCP X moved 71.0 → 79.7 mm over the day (pen remounted); VerticalHolder Z 159.0 mm (model 160.4). Calibrate after every remount.
-- **Not done:** H4 / H5 (A3), the pen-tip-on-J6 check (needs a stiffer holder and a photo).
+- **Not done:** H4 / H5 (now on A4, 11.4 S9–S11), the pen-tip-on-J6 check (needs a stiffer holder and a photo).
 
 Dropped: T16 the pen as the controller's tool (`robot_tool_check` stays); tests at 50–100% speed, T3, T5, T7 L → L dips, T13.
 
@@ -347,42 +351,73 @@ Dropped: T16 the pen as the controller's tool (`robot_tool_check` stays); tests 
 
 1. Close the app. `git pull`; if refused because of local changes, stop and let Claude look.
 2. Claude runs the steps of 11.4 with `--mock` (planning only): all plan.
-3. ⏳ Not yet run for this plan.
+3. ✅ Run 2026-12-18 with `--mock`, HorizontalHolder: S1–S11 and P1–P10 plan and finish; times as in the table (S7 now 23.2 s). Self-motion shows CHECK on the mock, as always (it doesn't follow a Move S).
 
 ### 11.4 Next session, step by step
 
-**Target:** close #24 (Self-motion's Stop, after the run-engine fix) and #30 (`@SPEED`), and check that the run-engine fix leaves plots as they were (Stop, free curves). **HorizontalHolder** stays on (calibrated 79.7 mm, 2026-12-17): no holder change. Claude runs every step from a script, reads the result and says pass or fail. You are needed at the pendant the whole time, and by hand only in A and where it says **You**.
+**Target:** close #24 (Self-motion's Stop, after the run-engine fix), #30 (`@SPEED`) and #25 (H4 / H5 on A4); check that the run-engine fix leaves plots as they were (Stop, free curves); measure what the **Estimated pen track** (v1) needs: corner cuts against speed and acceleration, how far inside a small circle the pen draws, and corners inside free curves (#32). **HorizontalHolder** the whole session (calibrated 79.7 mm, 2026-12-17; the stiffer and more accurate holder): no holder change. Claude runs every step from a script, reads the result and says pass or fail. You are needed at the pendant the whole time, and for two sheets of paper and their photos.
 
-- `PC` = `py -3 -X utf8 -m denso_robot_ui.tools.robot_plot_check --tool HorizontalHolder`; `SM` = `py -3 -X utf8 -m denso_robot_ui.tools.robot_self_motion_check --tool HorizontalHolder`. Guard and ground check on; High path accuracy as saved.
+- `PC` = `py -3 -X utf8 -m denso_robot_ui.tools.robot_plot_check --tool HorizontalHolder`; `SM` = `py -3 -X utf8 -m denso_robot_ui.tools.robot_self_motion_check --tool HorizontalHolder`. Guard and ground check on; High path accuracy as saved; test defaults (11.1): Blend moves on, Stop corners and Round corners off.
 - **How a step goes:** Claude shows the exact command, you say yes, Claude runs it: first without `--go` (connects, nothing moves), then with `--go`.
 - **If a step fails:** the script stops the arm, turns the motors off and disconnects. Note a pendant code before clearing it (14). If Stop fails, use the pendant's stop.
-- **Paper:** A4 on the saved outline (x 101–311, y −70 to 227); every drawing inside the 20% margin (x 143–269, y −10.8 to 167.4). Self-motion holds the pen tip 80 mm above the sheet.
-- **Pass marks:** time within ±50% of the estimate (16); Stop: arm still within 1 s; no standstill over 0.1 s between Self-motion steps.
+- **Paper:** A4 on the saved outline (x 101–311, y −70 to 227); every drawing inside the 20% margin (x 143–269, y −10.8 to 167.4), except S10–S11 (below). Self-motion holds the pen tip 80 mm above the sheet.
+- **Pass marks:** time within ±50% of the estimate (16); Stop: arm still within 1 s; no standstill over 0.1 s between Self-motion steps. The P steps have no pass mark: they measure.
+- **Dry runs:** every P step planned with `--mock` on 2026-12-18: all reachable with HorizontalHolder, J5 at least 79° from 0°, only the pen tip at the paper.
 
 **A. Setup (You, about 10 minutes)**
 
 1. Controller on, no error on the pendant, pendant in hand, nothing within the arm's reach.
-2. HorizontalHolder with a round pen; a fresh A4 sheet on the outline.
-3. Open the app (the Plotter tab now has three sub-tabs: Calibrate is on **Paper**). Settings: Interpolation Joint. Connect, Execute, 10%. Jog the pen to about x 155, y 150, lower it with Pen Z until it just touches, press **Calibrate**. Tell Claude tool X before → after (79.7 mm; over 5 mm change: stop and measure).
+2. HorizontalHolder with a round pen; **sheet 1: A4 mm paper** on the outline.
+3. Open the app. Settings: Interpolation Joint. Connect, Execute, 10%. Plotter tab, **Calibration** box: jog the pen to about x 155, y 150 (Angles & target), lower it with the Pen Z jog steps until it just touches, press **Calibrate**. Tell Claude tool X before → after (79.7 mm; over 5 mm change: stop and measure).
 4. Raise the pen at least 50 mm, close the app.
+
+**Sheet 1** (mm paper; robot X across the sheet, Y along it; centres of the drawings' ink, rotation 90°):
+
+| Robot y \ x | 164 | 206 | 248 |
+|---|---|---|---|
+| 12 | P1 T14 20/20 | P2 T14 30/10 | P3 T14 10/30 |
+| 56 | P4 T14 30/30 | P5 T14 40/40 | (free) |
+| 108 | P9 + P10 T28 on top (x 147–265, y 81–135) | | |
+| 152 | P6 circle r10, 10% | P7 r10, 20% | P8 r10, 30% |
 
 **S. Steps**
 
-| Step | Command | Closes | Pass |
-|---|---|---|---|
-| S1 Internal speed | `SM --steps 5 --speed 10 --at 240,100,80` (dry run: connects, nothing moves) | #30 | `app.log` shows "Internal speed (@SPEED) 100%". Under 100%: stop; controller off and on, then again. Not readable: note it, go on |
-| S2 Self-motion, Stop at the usual moment | `SM --steps 5 --speed 10 --at 240,100,80 --go` | #24 | PASS printed; still within 1 s of Stop; no "Stop request failed"; no standstill over 0.1 s. **You:** continuous motion, the pen tip stays on its point by eye |
-| S3 Stop early in a step | the same with `--stop-after 0.2` | #24 | As S2 |
-| S4 Stop late in a step | the same with `--stop-after 3` | #24 | As S2 |
-| S5 Faster steps | `SM --steps 5 --speed 20 --at 240,100,80 --go` | #24 | As S2 (more moves wait in the queue at 20%) |
-| S6 Plot Stop | `PC --at 206,78,90 --drawing testdata/robot_tests/T7_long_curve_and_chain.svg --scale 65 --runs 10/10 --stop-after 5 --go` (pen lifted 5 mm) | run engine | Arm still within 1 s of Stop, no move sent after it, no error |
-| S7 Many free curves | `PC --at 206,78,90 --drawing testdata/robot_tests/T24_many_curves.svg --scale 100 --runs 10/10 --go` (pen lifted) | run engine, #4 | Within ±50% of the estimate (2026-12-17: 22.34 s); "motion complete" under 15 times; no pause over 0.5 s |
-| S8 The new Plotter tab (**You** plot, Claude reads) | Open the app: Plotter, Layout: `T24_many_curves.svg`, scale 100%, X 206, Y 78, rotation 90°; Paper: Z 5 mm (pen lifted); Toolpath: test defaults (11.1), Generate, Execute. Close the app | #4 | Within ±50% of the app's estimate; tell Claude anything in the new layout that is unclear |
+| Step | Command | Closes | Pass | Run by | Photo needed |
+|---|---|---|---|---|---|
+| S1 Internal speed | `SM --steps 5 --speed 10 --at 240,100,80` (dry run: connects, nothing moves) | #30 | `app.log` shows "Internal speed (@SPEED) 100%". Under 100%: stop; controller off and on, then again. Not readable: note it, go on | Claude | No |
+| S2 Self-motion, Stop at the usual moment | `SM --steps 5 --speed 10 --at 240,100,80 --go` | #24 | PASS printed; still within 1 s of Stop; no "Stop request failed"; no standstill over 0.1 s. **You:** continuous motion, the pen tip stays on its point by eye | Claude | No |
+| S3 Stop early in a step | the same with `--stop-after 0.2` | #24 | As S2 | Claude | No |
+| S4 Stop late in a step | the same with `--stop-after 3` | #24 | As S2 | Claude | No |
+| S5 Faster steps | `SM --steps 5 --speed 20 --at 240,100,80 --go` | #24 | As S2 (more moves wait in the queue at 20%) | Claude | No |
+| S6 Plot Stop | `PC --at 206,78,90 --drawing testdata/robot_tests/T7_long_curve_and_chain.svg --scale 65 --runs 10/10 --stop-after 5 --go` (pen lifted 5 mm) | run engine | Arm still within 1 s of Stop, no move sent after it, no error | Claude | No |
+| S7 Many free curves | `PC --at 206,78,90 --drawing testdata/robot_tests/T24_many_curves.svg --scale 100 --runs 10/10 --go` (pen lifted) | run engine, #4 | Within ±50% of the estimate (2026-12-17: 22.34 s); "motion complete" under 15 times; no pause over 0.5 s | Claude | No |
+| S8 The new Plotter tab (**You** plot, Claude reads) | Open the app: Plotter tab (one page, sliders): Drawing: File `T24_many_curves.svg`, Scale 100%, X 206, Y 78, Rotation 90°; Paper height and pen: Paper height 5 mm (pen lifted); Toolpath: test defaults (11.1); Generate toolpath, Execute. Set Paper height back to 0 mm, close the app | #4 | Within ±50% of the app's estimate; tell Claude anything in the new layout that is unclear | You | No |
+| P1 Corners 20/20 | `PC --at 164,12,90 --drawing testdata/robot_tests/T14_corners.svg --scale 100 --runs 20/20 --lift 0 --go` | Pen estimate | Dry run: 1.40 s. Estimate cuts the 90° / 135° / 170° corners by 2.8 / 3.7 / 4.0 mm (C3 at 20%: about 3 mm at 90°) | Claude | No |
+| P2 Corners, speed only | `PC --at 206,12,90 --drawing testdata/robot_tests/T14_corners.svg --scale 100 --runs 30/10 --lift 0 --go` | Pen estimate | Dry run: 1.60 s. Estimate 4.1 / 5.4 / 5.8 mm. Against P3: does acceleration alone change the cut? | Claude | No |
+| P3 Corners, acceleration only | `PC --at 248,12,90 --drawing testdata/robot_tests/T14_corners.svg --scale 100 --runs 10/30 --lift 0 --go` | Pen estimate | Dry run: 1.99 s. Estimate 0.2 / 0.3 / 0.3 mm | Claude | No |
+| P4 Corners 30/30 | `PC --at 164,56,90 --drawing testdata/robot_tests/T14_corners.svg --scale 100 --runs 30/30 --lift 0 --go` | Pen estimate | Dry run: 1.08 s. Estimate 4.1 / 5.4 / 5.8 mm (C3 at 30%: about 5 mm at 90°) | Claude | No |
+| P5 Corners 40/40 | `PC --at 206,56,90 --drawing testdata/robot_tests/T14_corners.svg --scale 100 --runs 40/40 --lift 0 --go` | Pen estimate | Dry run: 0.92 s. Estimate the same as P4: the 30 mm lines keep the arm below its top speed. A bigger cut than P4 means the length cap is wrong | Claude | No |
+| P6 Circle r10 at 10% | `PC --at 164,152,90 --drawing testdata/robot_tests/T9_circle_r10.svg --scale 100 --runs 10/10 --lift 0 --go` | Pen estimate | Dry run: 1.59 s. Estimate 0.2 mm inside the circle | Claude | No |
+| P7 Circle r10 at 20% | `PC --at 206,152,90 --drawing testdata/robot_tests/T9_circle_r10.svg --scale 100 --runs 20/20 --lift 0 --go` | Pen estimate | Dry run: 1.04 s. Estimate 0.7 mm inside | Claude | No |
+| P8 Circle r10 at 30% | `PC --at 248,152,90 --drawing testdata/robot_tests/T9_circle_r10.svg --scale 100 --runs 30/30 --lift 0 --go` | Pen estimate | Dry run: 0.87 s. Estimate 1.5 mm inside | Claude | No |
+| P9 Free-curve corners, split | `PC --at 206,108,90 --drawing testdata/robot_tests/T28_curve_corners.svg --scale 100 --runs 10/10 --lift 0 --split-curve 30 --go` | #32 | Dry run: 6.96 s (+1.3 s defining curves). 7 free curves: each corner its own | Claude | No |
+| P10 Free-curve corners, not split, on top | `PC --at 206,108,90 --drawing testdata/robot_tests/T28_curve_corners.svg --scale 100 --runs 10/10 --lift 0 --split-curve 170 --go` | #32 | Dry run: 6.92 s (+1.5 s). 4 free curves through the corners. **You:** a different colour pen if you have one. Then the sheet-1 photos (below) | Claude | Yes: sheet 1 |
+| S9 H on A4, pen lifted | `PC --at 165,65,90 --drawing testdata/TestVectorImage_v1.dxf --scale 90 --runs 10/10 --skip-unreachable --turn-up --go` (pen lifted 5 mm) | #25 | Dry run: about 92% drawn in 2 pieces, pen angle changing about 25° (mock, 2026-12-18). Within ±50% of the estimate (mock: 14.3 s); no error. **You:** the pen turns only in the air | Claude | No |
+| S10 H4 on A4, on the paper | the same with `--lift 0` | #25 | As S9. Don't move the paper before S11 | Claude | No (photo after S11) |
+| S11 H5 on A4, on top | `PC --at 165,65,90 --drawing testdata/TestVectorImage_v1.dxf --scale 90 --runs 10/10 --skip-unreachable --turn-drawing --lift 0 --go` | #25 | Dry run: 1 piece, drawn while the pen turns. Within ±50% of the estimate (mock: 16.3 s). **You:** photo from straight above with the ruler, and close-ups where the pen was lifted in S10. Pass: the pieces meet and the two outlines lie within 0.5 mm; a gap means the pen tip is not where the tool's TCP says | Claude | Yes |
+
+**Sheet-1 photos (after P10):** from straight above with the ruler on the sheet, the whole sheet; then close-ups of each T14 (every corner in view), each circle and the T28 corners (45°, 90°, 135°). Claude reads the cuts off the mm grid (× 1.04, 12) and refits `plotter/pen_estimate.py`.
+
+**Sheet 2 for S9–S11:** a fresh plain A4 on the outline before S9. S9–S11 replace H4 / H5 on A3 (2026-12-18): the drawing (x 111–219, y −50 to 181) crosses the inner edge of reach (about 120 mm from the robot's axis), where one pen angle doesn't reach. **It goes outside the 20% margin on purpose** (the test is about that edge) but stays on the sheet.
 
 **D. End**
 
 1. You: raise the pen, motors off, no error on the pendant; controller off.
 2. Claude: records the results in 10.1 / 11.2 and removes closed items.
+
+### 11.5 Later tests (not in a session yet)
+
+None: the pen-estimate and T28 tests moved into 11.4 (P1–P10, 2026-12-18).
 
 ## 12. Agents
 
@@ -391,7 +426,7 @@ Working rules for Claude (and other coding agents). AGENTS.md points here.
 - **At the start of a session** read this file. **While working** keep sections 5–11 and 13–16 current: add findings as facts (with the source where it matters), mark ✅ / ❌ / ⏳, and remove what is fixed and committed or out of date. **Never edit sections 1–4:** they are the user's; read them only.
 - **Robot tests:**
   - When adding a test that needs the controller or robot (section 11), also write its script or test case right away, with a dry run, so a session with the controller is spent on testing only.
-  - Run controller and robot tests directly from scripts, so the user doesn't need to press buttons or use the UI. The user helps only where a photo or a human action is needed. Before anything that connects or moves the arm (dry runs included: they connect and start RobSlave), show the exact action and get the user's yes (Suunto AI policy).
+  - Run controller and robot tests directly from scripts, so the user doesn't need to press buttons or use the UI. The user helps only where a photo or a human action is needed. Before anything that connects or moves the arm (dry runs included: they connect and start RobSlave), show the exact action and get the user's yes.
   - Record every robot finding here.
   - **Plot time: estimate / Simulate against the robot.** After every robot plot (script or the app's own, from `run.json` / `app.log`), compare the measured total plot time with the estimate. No detailed analysis each time: one line in the results is enough. **Warn the user when the difference is more than 50% and more than 10 s** (both), and add it to 10.1 #4. Within that, the model is good enough (user, 2026-12-17: it can't be made perfect).
 - **Robot know-how (from the sessions; keep in mind when planning or reading a run):**
@@ -407,7 +442,14 @@ Working rules for Claude (and other coding agents). AGENTS.md points here.
 - **Robot feedback can't be trusted** for path accuracy (coarse, jittery samples with gaps). Use it for timing, stops and rough speed only; judge accuracy from ink on paper or the probe's fast `record`, and say so when a conclusion rests on feedback.
 - **Code review** (when asked), check at least: dead code and files; possible bugs; refactoring needs; where startup or execution can be made faster. Fix trivial bugs straight away; write the other findings to section 10.
 - **Fixing a bug listed here:** after it is fixed and verified, move it to 10.2, then out when committed. Ask the user to verify non-trivial fixes.
-- **Commit** this file with the normal commits, and update 10.2 when committing. When asked to commit and push, commit on `main` and push to `origin/main`; no feature branch unless asked.
+- **Commit** this file with the normal commits, and update 10.2 when committing.
+- **Always commit `settings.json` and changed `tool.json` files** with the other changes (user, 2026-12-18). First check that they hold only relative paths (the absolute-path check under *Before every push*); convert or remove any absolute path before staging them.
+- **Branches and pull requests** (the repository is public, 2026-12-18): never push to `main`. Commit on a branch (`git switch -c short-name`), push it (`git push -u origin short-name`) and open a pull request on GitHub (`gh pr create`, or the link git prints). Tell people who ask how to contribute to do the same (README, "Contributing").
+- **Before every push** (public repository):
+  - **No absolute paths** in tracked files, `settings.json` and `tool.json` included: `git grep -n -I -E "[A-Za-z]:[\\/][A-Za-z]|/Users/|/home/"` (fake paths in tests are fine). Convert a path inside the repository to a relative one (the app reads `PLOTTER_FILE` and `TOOL_PATH` relative to it: `robot/tool.py` `path_setting` / `folder_from_setting`), or remove it.
+  - **No personal or private data:** no email addresses (commits use the GitHub noreply address: check `git log -1 --format=%ae`), no passwords, tokens or keys, no names of people other than in authorship, no files from work or from others without the right to share them (third-party files keep their licence and source, as `testdata/ezdxf/LICENSE`).
+  - **Nothing generated:** `logs/`, plot recordings, `__pycache__`, profiling output (`prof*`) and scratch files stay out.
+  - Show the user the list of files and the branch before pushing.
 - **Settings:** every persistent setting goes in the repository-root `settings.json`, loaded at startup and saved on exit through `denso_robot_ui/config.py`. Wire new UI settings into both loading and saving; no other preferences file or registry. Keep transient robot state out of it. Preserve unrelated settings and replace the file atomically. Scripts that drive the app exit with `os._exit` so they don't save settings. **Exception:** a tool's own settings are tool data and go in its folder's `tool.json` (`robot/tool.py`, atomic replace); `settings.json` keeps only which tool was loaded (`TOOL_PATH`). Tests turn the Tool tab's autosave off (`tests/__init__.py`).
 - **UI text:** use the terms in section 9; propose the usual robotics / CNC / plotter term before using a non-standard one, and add agreed terms to section 9.
 - **Simulation:** mirror every change to real plotting in the simulation and the 3D view.

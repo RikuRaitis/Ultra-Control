@@ -75,9 +75,9 @@ class SettingsTests(unittest.TestCase):
                     view.panel.set_collapsed(True)
                     window.plotter.load_file(str(drawing))
                     window.plotter.travel_lift.setValue(7)
+                    window.plotter.arc_moves.setChecked(True)  # Not from the local settings.json.
                     window.plotter.free_curves.setChecked(False)
                     window.plotter.draw_speed.setValue(280)
-                    window.plotter.same_speed.setChecked(False)  # Its own travel speed.
                     window.plotter.travel_speed.setValue(720)
                     window.plotter.plot_acceleration.setValue(2000)
                     window.plotter.place_spins["rz"].setValue(30)

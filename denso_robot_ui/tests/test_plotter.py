@@ -16,7 +16,7 @@ import ezdxf
 import numpy as np
 from PySide6.QtCore import QPointF, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QLabel, QScrollArea
+from PySide6.QtWidgets import QApplication, QLabel, QScrollArea, QToolButton, QWidget
 
 from denso_robot_ui import config
 from denso_robot_ui.plotter.drawing import DrawingError, load_drawing, parse_dxf, parse_svg
@@ -24,7 +24,6 @@ from denso_robot_ui.plotter.track import Placement, build_track, order_strokes, 
 from denso_robot_ui.plotter.solve import J5_MIN_DEG, TrackSolution, pen_angle_deg
 from denso_robot_ui.robot.mock_client import MockRobotClient
 from denso_robot_ui.ui.plotter_tab import TrackBuilder, TrackWorker
-from denso_robot_ui.ui.setting_help import HelpButton
 from denso_robot_ui.ui.ultra_window import UltraWindow
 from denso_robot_ui.ui.view_panel import default_styles
 
@@ -250,8 +249,10 @@ class PlotterTabTests(unittest.TestCase):
             "PLOTTER_CORNER_PASS_ALL": False,
             "PLOTTER_BLEND_PEN_CHANGES": False,
             "PLOTTER_SHARP_CORNER_DEG": 40.0,
+            "PLOTTER_SPLIT_CURVE_DEG": 40.0,
             "PLOTTER_DRAW_SPEED_MM_S": 800.0,
             "PLOTTER_SAME_SPEED": False,
+            "PLOTTER_SAME_ACCELERATION": False,
             "PLOTTER_SPEED_UNITS": "mm/s",
             "PLOTTER_FREE_CURVES": True,
             "PLOTTER_ARC_MOVES": True,
@@ -783,6 +784,7 @@ class PlotterTabTests(unittest.TestCase):
 
     def test_calibrate_sets_the_pen_length_and_settings(self):
         plotter, view, window = self.plotter, self.window.robot_view, self.window
+        window.simulate_mode.click()  # Calibrate from the target.
         pen_down = [1.66, 64.83, 109.09, 13.55, -84.01, -1.43]  # Tool X points straight down.
         for spin, value in zip(window.tool_offset, (50.0, 0.0, 10.0)):  # Pen along tool X.
             spin.setValue(value)
@@ -801,9 +803,19 @@ class PlotterTabTests(unittest.TestCase):
         self.assertEqual(saved["PLOTTER_FILE"], str(self.svg))
         self.assertEqual(saved["PLOTTER_TRAVEL_LIFT_MM"], 7)
         self.assertEqual(saved["PLOTTER_PLACEMENT"]["x"], 300)
+        # Inside the repository the path is saved relative to it (no absolute paths in a public
+        # settings.json, 2026-12-18) and read back from there.
+        inside = Path(__file__).resolve().parents[2] / "testdata" / "robot_tests" / "T14_corners.svg"
+        plotter.load_file(str(inside))
+        self.assertEqual(plotter.settings()["PLOTTER_FILE"], "testdata/robot_tests/T14_corners.svg")
+        with patch.object(config, "PLOTTER_FILE", "testdata/robot_tests/T14_corners.svg", create=True), \
+                patch.object(config, "PLOTTER_DRAWING", None, create=True):
+            plotter._restore_drawing()
+        self.assertEqual(Path(plotter.file_path), inside)
 
     def test_calibrate_selects_the_axis_pointing_into_the_paper(self):
         plotter, view = self.plotter, self.window.robot_view
+        self.window.simulate_mode.click()  # Calibrate from the target.
         names = [f"joint{i}" for i in range(1, 7)]
         for spin, value in zip(self.window.tool_offset, (50.0, 0.0, 10.0)):  # Pen along tool X.
             spin.setValue(value)
@@ -854,6 +866,28 @@ class PlotterTabTests(unittest.TestCase):
         saved = plotter.settings()
         self.assertEqual((saved["PLOTTER_SIMPLIFY_MM"], saved["PLOTTER_STOP_AT_CORNERS"],
                           saved["PLOTTER_SHARP_CORNER_DEG"]), (0.3, True, 95))
+
+    def test_split_free_curves_angle_is_its_own(self):
+        """Split free curves at: where free curves end, apart from the stop angle (user, 2026-12-18)."""
+        plotter = self.plotter
+        set_curve_mode(plotter, "spline")
+        self.assertTrue(plotter.split_curve.isEnabled())
+        plotter.load_file(str(self.svg))
+        plotter.split_curve.setValue(70); plotter.sharp_corner.setValue(120)
+        with patch("denso_robot_ui.ui.plotter_tab.build_track", wraps=build_track) as build:
+            plotter.generate_track()
+            self.wait_for(lambda: build.called, timeout=30)
+            self.assertEqual(build.call_args.kwargs["corner_deg"], 70.0)
+        self.wait_for(lambda: plotter.worker is None)
+        self.assertIsNotNone(plotter.track)
+        plotter.sharp_corner.setValue(100)  # Only the stops: the free curves stay.
+        self.assertIsNotNone(plotter.track)
+        plotter.split_curve.setValue(60)
+        self.assertIsNone(plotter.track)
+        self.assertEqual(plotter.settings()["PLOTTER_SPLIT_CURVE_DEG"], 60)
+        set_curve_mode(plotter, "line")
+        self.assertFalse(plotter.split_curve.isEnabled())
+        self.assertIn("Needs Free curves", plotter.split_curve.toolTip())
 
     def test_corner_rounding_settings(self):
         plotter = self.plotter
@@ -1178,6 +1212,13 @@ class PlotterTabTests(unittest.TestCase):
         moves = robot_moves(plotter.track, plotter.solution, continuous=True)
         # The 3D view marks where one line flows into the next without stopping.
         self.assertTrue(window.robot_view.plotter_items["joins"].visible())
+        # The estimated pen track: the blended chain, its joins cut a little inside (pen_estimate).
+        estimate = window.robot_view._plotter_data["pen_estimate"]
+        self.assertTrue(window.robot_view.plotter_items["pen_estimate"].visible())
+        drawn = np.vstack([plotter.track.points[i] for i in range(len(plotter.track.points)) if plotter.track.down[i]])
+        self.assertEqual(len(estimate), 1)
+        low, high = drawn[:, :2].min(0), drawn[:, :2].max(0)
+        self.assertTrue((estimate[0][:, :2] >= low - 1e-6).all() and (estimate[0][:, :2] <= high + 1e-6).all())
         plotter.plot_or_stop()
         self.assertTrue(any("continuous" in text for text in window.recent_messages))
         self.wait_for(lambda: window.sequence is None, timeout=120)
@@ -1259,7 +1300,7 @@ class PlotterTabTests(unittest.TestCase):
     def test_speeds_in_percent_are_read_as_mm_s(self):
         values = dict(config.__dict__)
         for key in ("PLOTTER_DRAW_SPEED_MM_S", "PLOTTER_TRAVEL_SPEED_MM_S", "PLOTTER_ACCELERATION_MM_S2",
-                    "PLOTTER_SAME_SPEED", "PLOTTER_SPEED_UNITS"):  # Settings from before these keys.
+                    "PLOTTER_SAME_SPEED", "PLOTTER_SAME_ACCELERATION", "PLOTTER_SPEED_UNITS"):  # Settings from before these keys.
             values.pop(key, None)
         old = {"PLOTTER_DRAW_SPEED_PERCENT": 10.0, "PLOTTER_TRAVEL_SPEED_PERCENT": 50.0,
                "PLOTTER_ACCELERATION_PERCENT": 20}
@@ -1291,19 +1332,42 @@ class PlotterTabTests(unittest.TestCase):
                          (200.0, 400.0, 0.0))
         self.assertEqual(tab.draw_speed.suffix(), " mm/s")
         self.assertFalse(tab.travel_at_draw_speed())
-        self.assertTrue(tab.travel_speed.isEnabled())
-        tab.same_speed.setChecked(True)  # Same as draw speed: the Travel speed field is greyed out.
+        tab.travel_speed.setValue(tab.travel_speed.minimum())  # Below its lowest speed: Same as draw speed.
+        self.assertEqual(tab.travel_speed.text(), "Draw")
         self.assertTrue(tab.travel_at_draw_speed())
-        self.assertFalse(tab.travel_speed.isEnabled())
         tab.draw_speed.setValue(120)
         self.assertEqual(tab.speed_percents()[:2], (15.0, 15.0))
         self.assertTrue(tab.settings()["PLOTTER_SAME_SPEED"])
-        tab.speed_units.setCurrentIndex(tab.speed_units.findData("%"))  # Stays on in %.
+        tab.speed_units.setCurrentIndex(tab.speed_units.findData("%"))  # Stays so in %.
         self.assertTrue(tab.travel_at_draw_speed())
-        tab.same_speed.setChecked(False)
+        self.assertEqual(tab.travel_speed.text(), "Draw")
+        tab.travel_speed.setValue(30)
         self.assertFalse(tab.travel_at_draw_speed())
-        self.assertTrue(tab.travel_speed.isEnabled())
+        self.assertEqual(tab.speed_percents()[:2], (15.0, 30.0))
         self.assertFalse(tab.settings()["PLOTTER_SAME_SPEED"])
+
+    def test_acceleration_same_as_draw_speed(self):
+        """Plot acceleration below Auto: Same as draw speed, the draw speed's % (user, 2026-12-18)."""
+        tab = self.plotter
+        spin = tab.plot_acceleration
+        spin.setValue(0)
+        self.assertEqual(spin.text(), "Auto")
+        self.assertEqual(tab.speed_percents()[2], 0)
+        spin.stepDown()
+        self.assertEqual(spin.text(), "Draw")
+        self.assertTrue(tab.acceleration_at_draw_speed())
+        tab.speed_units.setCurrentIndex(tab.speed_units.findData("%"))
+        tab.draw_speed.setValue(5)
+        self.assertAlmostEqual(tab.speed_percents()[2], 5.0)
+        self.assertEqual(spin.text(), "Draw")  # Kept in %.
+        tab.draw_speed.setValue(30)
+        self.assertAlmostEqual(tab.speed_percents()[2], 30.0)
+        self.assertTrue(tab.settings()["PLOTTER_SAME_ACCELERATION"])
+        tab.speed_units.setCurrentIndex(tab.speed_units.findData("mm/s"))
+        self.assertTrue(tab.acceleration_at_draw_speed())
+        spin.setValue(1100)
+        self.assertEqual(spin.text().replace("\u00a0", " "), "1100 mm/s²")
+        self.assertFalse(tab.settings()["PLOTTER_SAME_ACCELERATION"])
 
     def test_move_types_are_checkboxes(self):
         plotter = self.plotter
@@ -1334,16 +1398,28 @@ class PlotterTabTests(unittest.TestCase):
         self.assertFalse(plotter.sharp_corner.isEnabled())  # Nothing uses it.
         plotter.free_curves.setChecked(True)
         self.assertFalse(plotter.tolerance.isEnabled())  # Free curves follow the drawing.
+        plotter.tolerance.setValue(0.35)
+        self.assertEqual(plotter.tolerance.text(), "N/A")
+        self.assertEqual(plotter.tolerance.value(), 0.35)  # Kept for when it is used again.
+        # With Free curves, the parts drawn while the pen turns are lines within Tolerance.
+        plotter.skip_unreachable.setChecked(True); plotter.turn_drawing.setChecked(True)
+        self.assertTrue(plotter.tolerance.isEnabled())
+        self.assertEqual(plotter.tolerance.text(), "0.35 mm".replace(".", plotter.tolerance.locale().decimalPoint()))
+        plotter.turn_drawing.setChecked(False)
+        self.assertFalse(plotter.tolerance.isEnabled())
         plotter.rotate_along.setChecked(True)
         self.assertTrue(plotter.sharp_corner.isEnabled() and plotter.tolerance.isEnabled())
         self.assertFalse(plotter.free_curves.isEnabled() or plotter.arc_moves.isEnabled())
-        tag = plotter.findChild(QLabel, "tag_free_curves")
-        self.assertEqual(tag.text(), "Rotate pen along line is on")
+        # No effect tags on the Toolpath page: the card says why (user, 2026-12-18).
+        self.assertIsNone(plotter.findChild(QLabel, "tag_free_curves"))
+        self.assertIn("Rotate pen along line is on", plotter.free_curves.toolTip())
         plotter.rotate_along.setChecked(False)
         self.assertTrue(plotter.free_curves.isEnabled())
-        self.assertNotEqual(tag.text(), "Rotate pen along line is on")
+        self.assertNotIn("Rotate pen along line is on", plotter.free_curves.toolTip())
+        self.assertIn("Accuracy ↑", plotter.free_curves.toolTip())  # The effect, in the card.
         plotter.continuous.setChecked(False)
-        self.assertEqual(plotter.findChild(QLabel, "tag_corner_rounding").text(), "Needs Blend moves")
+        self.assertIn("Needs Blend moves", plotter.corner_rounding.toolTip())
+        self.assertIn("Needs Blend moves", plotter.corner_pass.toolTip())  # Also on the fields of its row.
 
     def test_old_curves_setting_is_read(self):
         values = dict(config.__dict__)
@@ -1358,30 +1434,142 @@ class PlotterTabTests(unittest.TestCase):
                 finally:
                     window.close()
 
+    def test_path_field_shows_the_whole_file_name(self):
+        from denso_robot_ui.ui.path_edit import shortened
+        advance = len  # One pixel per character.
+        path = "C:/Users/someone/OneDrive/Desktop/Ultra Control/testdata/TestVectorImage_v1.dxf"
+        self.assertEqual(shortened(path, 200, advance), path)  # Fits: as it is.
+        short = shortened(path, 40, advance)
+        self.assertLessEqual(len(short), 40)
+        self.assertTrue(short.endswith("/TestVectorImage_v1.dxf") and short.startswith("C:/Us") and "…" in short)
+        field = self.plotter.file_edit
+        field.setText(path)
+        self.assertEqual(field.text(), path)  # The full path, whatever is shown.
+
+    def test_turn_tool_to_its_axis(self):
+        """Calibration: Turn tool to its axis sets the Orientation lock to the tool's axis (Simulate:
+        the target turns)."""
+        from types import SimpleNamespace
+        from denso_robot_ui.ui.button_styles import MOVE_COLORS, button_color
+        window, plotter = self.window, self.plotter
+        # One row, Calibrate on the right (user, 2026-12-18), coloured by mode as the move buttons.
+        self.assertIs(plotter.axis_button.parentWidget(), plotter.calibrate_button.parentWidget())
+        row = plotter.axis_button.parentWidget().layout()
+        self.assertLess(row.indexOf(plotter.axis_button), row.indexOf(plotter.calibrate_button))
+        self.assertIn("pen tip", plotter.calibrate_button.toolTip())
+        self.assertIn("Orientation", plotter.axis_button.toolTip())
+        window.execute_mode.click(); window._update_controls_now()
+        for button in (plotter.axis_button, plotter.calibrate_button):
+            self.assertEqual(button_color(button), MOVE_COLORS["execute"])
+        window.simulate_mode.click(); window._update_controls_now()
+        for button in (plotter.axis_button, plotter.calibrate_button):
+            self.assertEqual(button_color(button), MOVE_COLORS["simulate"])
+        window.axis_down.setCurrentIndex(0)
+        with patch.object(window.tool_tab, "tool", SimpleNamespace(down_axis=2)):
+            self.plotter.axis_button.click()
+        self.assertEqual(window.selected_down_axis(), 2)  # Tool Z down.
+        with patch.object(window.tool_tab, "tool", SimpleNamespace(down_axis=None)):
+            self.plotter.axis_button.click()
+        self.assertIn("Orientation is Free", window.recent_messages[-1])
+
+    def test_number_fields_have_sliders(self):
+        """Plotter tab (user, 2026-12-18): a slider left of every number field, the field editable on
+        its right; special values in zones at the slider's left end; Pen Z without a slider."""
+        from PySide6.QtWidgets import QAbstractSpinBox
+        from denso_robot_ui.ui.spin_slider import SpinSlider
+        window, plotter = self.window, self.plotter
+        self.assertNotIn("Plotter test", [window.tabs.tabText(i) for i in range(window.tabs.count())])
+        holders = {s.spin: s for s in plotter.findChildren(SpinSlider)}
+        for spin in plotter.findChildren(QAbstractSpinBox):
+            if spin.isVisibleTo(plotter) and spin not in (plotter.pen_row.spin, plotter.corner_pass):
+                self.assertIn(spin, holders, spin.accessibleName())
+                self.assertIs(spin.parentWidget(), holders[spin])  # The field on the slider's right.
+                self.assertFalse(spin.isReadOnly())
+        self.assertNotIn(plotter.pen_row.spin, holders)
+        self.assertIn(plotter.z_row.spin, holders)  # Paper height: the same columns as the other rows.
+        self.assertFalse(plotter.z_row.slider.isVisibleTo(plotter))
+        self.assertEqual(plotter.z_row.spin.width(), plotter.draw_speed.width())
+        self.assertLess(plotter.corner_pass.width(), plotter.draw_speed.width())  # Round corners: its own width,
+        self.assertNotIn(plotter.corner_pass, holders)  # and no slider.
+        steps = plotter.pen_row.layout()  # The jog steps stay together: the free width is before the Z.
+        self.assertIsNotNone(steps.itemAt(steps.indexOf(plotter.pen_row.spin) - 1).spacerItem())
+        for button in plotter.pen_row.step_buttons:  # On a line of their own under the Z (a narrower tab).
+            self.assertIs(button.parentWidget(), plotter.pen_steps)
+        self.assertEqual(plotter.corner_stops.text(), "Stop corners sharper")
+        grid = plotter.file_label.parentWidget().layout()  # The drawing's details under the path and Browse.
+        self.assertEqual(grid.getItemPosition(grid.indexOf(plotter.file_label))[1], 1)
+        self.assertTrue(plotter.file_label.wordWrap())
+        self.assertEqual(grid.itemAtPosition(0, 0).widget().text(), "File")
+        self.assertFalse(plotter.pen_row.slider.isVisibleTo(plotter))
+        row = plotter.axis_button.parentWidget().layout()
+        self.assertIsNotNone(row.itemAt(0).spacerItem())  # The buttons at the right edge.
+        travel = holders[plotter.travel_speed]
+        travel.slider.setValue(0)  # Its zone: Same as draw speed.
+        self.assertTrue(plotter.travel_at_draw_speed())
+        self.assertEqual(len(travel.slider.zones), 1)
+        travel.slider.setValue(travel.slider.maximum())
+        self.assertEqual(plotter.travel_speed.value(), plotter.travel_speed.maximum())
+        accel = holders[plotter.plot_acceleration]
+        self.assertEqual(len(accel.slider.zones), 2)
+        accel.slider.setValue(accel.slider.zones[0][0])
+        self.assertTrue(plotter.acceleration_at_draw_speed())
+        accel.slider.setValue(accel.slider.zones[1][0])
+        self.assertEqual(plotter.plot_acceleration.value(), 0.0)  # Auto.
+        accel.slider.setValue(accel.slider.zones[1][1] + 1)
+        self.assertGreater(plotter.plot_acceleration.value(), 0.0)
+        plotter.draw_speed.setValue(plotter.draw_speed.minimum())  # Typed in the field: the slider follows.
+        self.assertEqual(holders[plotter.draw_speed].slider.value(), 0)
+        tolerance = holders[plotter.tolerance]
+        plotter.tolerance.set_not_applicable(True); plotter.tolerance.setEnabled(False); tolerance.refresh()
+        self.assertLessEqual(tolerance.slider.value(), tolerance.slider.zones[0][1])
+        self.assertFalse(tolerance.slider.isEnabled())
+        plotter.tolerance.set_not_applicable(False); plotter.tolerance.setEnabled(True); tolerance.refresh()
+        self.assertTrue(tolerance.slider.isEnabled())
+        plotter._usable_state()
+
     def test_tab_layout(self):
-        """Sub-tabs Layout, Paper and Toolpath (2026-12-17; a Settings page before): every setting
-        on the page where it is used, one per row with its effect and a ? button."""
+        """One page (user, 2026-12-18; sub-tabs before): Drawing, Calibration, Toolpath, Paper sheet,
+        Paper height and pen; every setting one per row, its card on hover."""
         plotter = self.plotter
-        layout_box, speeds, advanced, pen_box = plotter.setup_boxes
-        tabs = plotter.sub_tabs
-        self.assertEqual([tabs.tabText(i) for i in range(tabs.count())], ["Layout", "Paper", "Toolpath"])
-        pages = plotter.sub_pages
+        layout_box, speeds, advanced, pen_box, cal_box = plotter.setup_boxes
+        self.assertFalse(hasattr(plotter, "sub_tabs"))
+        boxes = plotter.page_boxes
+        order = [plotter.layout().itemAt(i).widget() for i in range(len(boxes))]
+        self.assertEqual(order, [boxes[k] for k in ("drawing", "calibration", "toolpath", "paper", "pen")])
+        self.assertEqual([box.title() for box in order],
+                         ["Drawing", "Calibration", "Toolpath", "Paper sheet", "Paper height and pen"])
         for widget in (plotter.place_spins["x"], plotter.place_spins["rz"], plotter.scale, plotter.file_edit):
-            self.assertTrue(layout_box.isAncestorOf(widget) and pages["layout"].isAncestorOf(widget))
-        for widget in (plotter.paper_size, plotter.z_row, plotter.place_spins["rx"], plotter.pen_axis,
-                       plotter.pen_row, plotter.calibrate_button, plotter.travel_lift,
-                       plotter.start_lift):
-            self.assertTrue(pages["paper"].isAncestorOf(widget), widget.accessibleName())
-        self.assertTrue(pages["toolpath"].isAncestorOf(speeds) and speeds.isAncestorOf(plotter.draw_speed))
-        for widget in (plotter.generate_button, plotter.tolerance, plotter.sharp_corner, plotter.skip_unreachable,
-                       plotter.rotate_along, plotter.show_search, plotter.commands_button, plotter.same_speed):
-            self.assertTrue(pages["toolpath"].isAncestorOf(widget))
-        # Every setting row has a ? with its card.
-        buttons = [b for b in plotter.findChildren(HelpButton)]
-        self.assertGreaterEqual(len(buttons), 35)
-        for button in buttons:
-            self.assertIn("<p>", button.toolTip())
-        tabs.setCurrentWidget(pages["toolpath"])
+            self.assertTrue(boxes["drawing"].isAncestorOf(widget))
+        # Calibration: Pen Z (its Z and jog steps), Calibrate, Turn tool to its axis; no Pen axis.
+        for widget in (plotter.pen_row, plotter.calibrate_button, plotter.axis_button, *plotter.pen_row.step_buttons):
+            self.assertTrue(cal_box.isAncestorOf(widget))
+        self.assertFalse(plotter.pen_row.slider.isVisibleTo(plotter) or plotter.pen_axis.isVisibleTo(plotter))
+        self.assertFalse(pen_box.isAncestorOf(plotter.pen_row))
+        for widget in (plotter.z_row, plotter.place_spins["rx"], plotter.travel_lift, plotter.start_lift):
+            self.assertTrue(pen_box.isAncestorOf(widget), widget.accessibleName())
+        self.assertTrue(boxes["paper"].isAncestorOf(plotter.paper_size))
+        self.assertTrue(boxes["toolpath"].isAncestorOf(speeds) and speeds.isAncestorOf(plotter.draw_speed))
+        # Generate toolpath and Go to start: under the scrolling page, always in view.
+        holder = self.window.tabs.scroll_area(self.window.tabs.indexOf(plotter))
+        self.window.tabs.setCurrentWidget(plotter)
+        for button in (plotter.commands_button, plotter.generate_button, plotter.start_button):
+            self.assertFalse(holder.isAncestorOf(button))
+            self.assertTrue(plotter.footer.isAncestorOf(button) and button.isVisibleTo(self.window))
+        for widget in (plotter.tolerance, plotter.sharp_corner, plotter.skip_unreachable,
+                       plotter.rotate_along, plotter.show_search):
+            self.assertTrue(boxes["toolpath"].isAncestorOf(widget))
+        # No ? buttons: a setting's card shows on hovering over its label, field or tag.
+        self.assertEqual([b for b in plotter.findChildren(QToolButton) if b.text() == "?"], [])
+        cards = [w for w in plotter.findChildren(QWidget) if "<p>" in w.toolTip()]
+        self.assertGreaterEqual(len(cards), 2 * 35)
+        for widget in (plotter.tolerance, plotter.travel_speed, plotter.free_curves, plotter.place_spins["x"]):
+            self.assertIn("<p>", widget.toolTip())
+        # The cards wrap into short lines, not one long line each (user, 2026-12-18).
+        import html, re
+        from denso_robot_ui.ui.setting_help import CARD_LINE_CHARS, PLOTTER_HELP, help_html
+        for key in PLOTTER_HELP:
+            for line in re.split(r"<br>|</p>", help_html(key)):
+                self.assertLessEqual(len(html.unescape(re.sub(r"<[^>]+>", "", line))), CARD_LINE_CHARS, key)
         self.assertTrue(plotter.advanced.isVisibleTo(plotter))
         # Toolpath messages go to the status bar (and the log), not the tab.
         self.assertFalse(plotter.track_status.isVisibleTo(plotter))
@@ -1391,9 +1579,7 @@ class PlotterTabTests(unittest.TestCase):
         # No horizontal scroll bar: no scroll area of its own inside the window's tab, so the tab
         # can't get narrower than the widest sub-tab needs (user, 2026-12-17).
         self.assertEqual(plotter.findChildren(QScrollArea), [])
-        holder = self.window.tabs.scroll_area(self.window.tabs.indexOf(plotter))
-        for page in pages.values():
-            self.assertGreaterEqual(holder.minimumSizeHint().width(), page.minimumSizeHint().width())
+        self.assertGreaterEqual(holder.minimumSizeHint().width(), plotter.minimumSizeHint().width())
         plotter.place_spins["z"].setValue(109.2)
         self.assertAlmostEqual(plotter.place_spins["z"].value(), 109.2)
 

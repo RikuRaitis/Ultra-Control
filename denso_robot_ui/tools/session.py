@@ -126,6 +126,7 @@ class Session:
             window.disconnect_robot()
             self._until(lambda: window.state == "Disconnected", 10)
         self.say(f"Ended ({window.state}).")
+        window.self_motion.shutdown()  # Its planning process: os._exit would leave it running.
         logging.shutdown()
         os._exit(code)  # Skip the app's save on close: settings.json stays as it is.
 

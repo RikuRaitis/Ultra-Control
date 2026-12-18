@@ -59,7 +59,7 @@ XRAY_OFF_LIFT_M = 0.001  # X-ray off: lines lifted 1 mm (0.1 mm still let the gr
 LAYER_STYLE = {"outline": "outline", "paper": "paper", "reach": "reach", "track_up": "travel", "sim_trail": "sim", "actual_trail": "actual",
                "pen_down": "pen_down", "pen_up": "pen_up", "stops": "stops", "joins": "joins",
                "waypoints": "waypoints", "track_bad": "unreachable", "sim_pen": "sim_pen",
-               "pen_turns": "pen_turns", "skipped": "skipped"}
+               "pen_turns": "pen_turns", "skipped": "skipped", "pen_estimate": "pen_estimate"}
 # Layers coloured by type, one line item per type (each type has its own style): prefix, types.
 TYPED_LAYERS = {"drawing": ("drawing_", ("line", "arc", "curve")),
                 "track_moves": ("move_", ("linear", "arc", "spline"))}
@@ -262,6 +262,7 @@ class RobotView(QWidget):
                 ("reach", DRAWING_OUTLINE_COLOR, 1, "line_strip"),
                 ("track_up", TRACK_UP_COLOR, 1, "lines"),
                 ("skipped", POINT_UNREACHABLE_COLOR, 2, "lines"),
+                ("pen_estimate", (1.0, 0.82, 0.3, 1.0), 2, "lines"),
                 ("track_down", TRACK_DOWN_COLOR, 2, "lines"),
                 ("sim_trail", SIM_TRAIL_COLOR, 3, "lines"),
                 ("search_trail", SEARCH_TRAIL_COLOR, 3, "line_strip"),
@@ -656,7 +657,7 @@ class RobotView(QWidget):
         if data_mm is None or len(data_mm) == 0:
             item.setVisible(False)
             return
-        if key in ("track_up", "track_down", "sim_trail", "skipped"):
+        if key in ("track_up", "track_down", "sim_trail", "skipped", "pen_estimate"):
             positions = self._line_pairs(data_mm)
         else:
             positions = np.asarray(data_mm, dtype=float).reshape(-1, 3) / 1000.0

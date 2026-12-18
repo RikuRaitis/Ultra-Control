@@ -9,37 +9,104 @@ Hardware: controller RC7M-VPG5/6CA-BP, serial no. 06N094 (2011), software 3.300M
 robot VP-6242G; mini pendant MP7/8E3P4 (part 410100-1633). Details in
 [Project_status.md](Project_status.md), "Hardware".
 
-## Clone
+> **Safety:** this app moves a real industrial robot. Someone must be at the pendant, ready to
+> press the emergency stop, whenever the arm can move. Start new things at 10% speed with the pen
+> lifted. The app's checks are not a safety function. See [Project_status.md](Project_status.md),
+> "Safety and operating rules". The software comes without any warranty.
 
-The DENSO b-CAP transport is included as a Git submodule, so clone recursively:
+## Getting started (for beginners)
+
+You need three things on a Windows PC: **Python 3**, **Git** and a free **GitHub** account.
+
+1. **Python 3:** install it from [python.org](https://www.python.org/downloads/) (tick
+   *Add python.exe to PATH* and keep the *py launcher*). Check it in PowerShell:
+   `py -3 --version`.
+2. **Git:** install it from [git-scm.com](https://git-scm.com/download/win) with the default
+   options. Check: `git --version`.
+3. **GitHub account:** sign up at [github.com](https://github.com/).
+4. **Tell Git who you are** (once per PC). Use your GitHub *noreply* address so your own email
+   doesn't become public: GitHub → *Settings* → *Emails* → tick *Keep my email addresses
+   private* and copy the address shown (`12345678+yourname@users.noreply.github.com`).
+
+   ```powershell
+   git config --global user.name "Your Name"
+   git config --global user.email "12345678+yourname@users.noreply.github.com"
+   ```
+
+### Get the code (clone)
+
+The DENSO b-CAP transport is a Git submodule, so clone with `--recurse-submodules`:
 
 ```powershell
 git clone --recurse-submodules https://github.com/RikuRaitis/Ultra-Control.git
 cd Ultra-Control
 ```
 
-If you already cloned the repository without submodules:
+If you already cloned without submodules: `git submodule update --init --recursive`.
+
+### Install and run
 
 ```powershell
-git submodule update --init --recursive
+py -3 -m pip install -r .\denso_robot_ui\requirements.txt
+py -3 -X utf8 -m denso_robot_ui.main
 ```
 
-## Install and run
-
-Use the existing Python installation on the control PC:
+Or double-click `Start GUI.bat`. To try the app without a robot (simulation only):
 
 ```powershell
-& 'C:\Users\rikut\AppData\Local\Python\pythoncore-3.14-64\python.exe' -m pip install -r .\denso_robot_ui\requirements.txt
-& 'C:\Users\rikut\AppData\Local\Python\pythoncore-3.14-64\python.exe' -X utf8 -m denso_robot_ui.main
+py -3 -X utf8 -m denso_robot_ui.main --mock
 ```
 
-Or double-click `Start GUI.bat`.
+Run the tests (10–15 minutes): `py -3 -X utf8 -m unittest discover -s denso_robot_ui/tests -t .`
 
-For an offline simulation with no controller connection:
+## Contributing: branches, commits, pushes and pull requests
 
-```powershell
-& 'C:\Users\rikut\AppData\Local\Python\pythoncore-3.14-64\python.exe' -X utf8 -m denso_robot_ui.main --mock
-```
+Nobody pushes straight to `main`. Every change goes through a **branch** and a **pull request
+(PR)**, so it can be looked at before it joins `main`.
+
+1. **Start from the latest `main`:**
+
+   ```powershell
+   git switch main
+   git pull
+   ```
+
+2. **Make a branch** for your change (a short name that says what it is):
+
+   ```powershell
+   git switch -c fix-travel-speed
+   ```
+
+3. **Change the files**, then look at what changed: `git status` (which files) and `git diff`
+   (the lines).
+4. **Commit:** choose the files and save them as one step with a message that says what and why.
+
+   ```powershell
+   git add denso_robot_ui/ui/plotter_tab.py
+   git commit -m "Travel speed: keep Same as draw speed after a units change"
+   ```
+
+   Commit often; each commit should do one thing. Before committing, check that no file holds
+   your own folder paths (such as `C:\Users\yourname\...`), passwords or personal data:
+   `git diff --cached`.
+5. **Push** the branch to GitHub (the first time with `-u`; after that `git push` is enough):
+
+   ```powershell
+   git push -u origin fix-travel-speed
+   ```
+
+   If you don't have write access to this repository, first press *Fork* on GitHub, clone your
+   fork instead, and push there.
+6. **Open a pull request:** on the repository's GitHub page press *Compare & pull request*
+   (or *Pull requests* → *New pull request*), choose your branch, describe what you changed,
+   why, and how you tested it (tests run, tried with `--mock`, tried on the robot), then
+   *Create pull request*.
+7. **Review:** answer the comments by committing and pushing to the same branch; the PR updates
+   itself. When it is approved, it is merged into `main`, and you can delete the branch.
+
+Never commit `logs/`, recordings of plots, or files you have no right to share. `settings.json`
+is shared: keep paths in it relative to the repository (the app saves the drawing and the tool
+that way when they are inside it).
 
 ## Application
 
