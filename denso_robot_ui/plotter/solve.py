@@ -56,14 +56,16 @@ class TrackSolution:
 COLLISION_STEP_DEG = 1.0  # Joint interpolation step between waypoints, as the live guard uses.
 
 
-def check_track_collisions(checker, track, solution, cancelled=lambda: False, progress=lambda percent: None):
+def check_track_collisions(checker, track, solution, cancelled=lambda: False, progress=lambda percent: None,
+                           first_only=False):
     """Self-collision check of a solved track, once, instead of before every move.
 
     Every waypoint and the joint interpolation between consecutive waypoints (at most
     COLLISION_STEP_DEG apart) are checked. Waypoints are dense and solved at one tool
     orientation, so this follows the linear moves closely; like the live guard it is a
     model estimate, not the controller's exact trajectory. Problem waypoints are marked
-    failed. Returns False when cancelled.
+    failed. Returns False when cancelled. `first_only`: stop at the first collision (enough to
+    turn a candidate down; 10.1 #26: a full check of a large drawing took about 50 s).
     """
     joints = solution.joints
     count = len(joints)
@@ -90,6 +92,8 @@ def check_track_collisions(checker, track, solution, cancelled=lambda: False, pr
                         f"self-collision guard: {pairs_text(pairs)} overlap on {where} "
                         f"(J5 {end[4]:.0f}°); move or turn the drawing, or switch the guard off")
                 break
+        if first_only and solution.failed[index]:
+            break
         percent = (index + 1) * 100 // count
         if percent != last_percent:
             progress(percent)
@@ -444,8 +448,9 @@ def solve_track_best(model, track, tool_offset_m, pen_axis, pen_direction, joint
     Independent of the arm's current pose: angles from `angles` are tried from a fixed
     start posture per entry of `wrists`, every other angle first and then the neighbours
     of those that work. Each is screened on the move targets (fast) and scored by wrist
-    travel; the best are then solved in full, and `check(solution)` (the self-collision
-    check) marks problems and returns False when cancelled. Returns the best solution
+    travel; the best are then solved in full, and `check(solution, first_only=…)` (the
+    self-collision check) marks problems and returns False when cancelled: candidates are
+    checked to their first collision, the one reported in full. Returns the best solution
     that passes, else the best one only the check failed, else a full report of the first
     angle; None when cancelled. `trying(angle)` reports each angle screened.
 
@@ -526,6 +531,7 @@ def solve_track_best(model, track, tool_offset_m, pen_axis, pen_direction, joint
             return None
     candidates.sort(key=lambda candidate: candidate[:2])
     collision_failure = None  # The best solution that only the check failed: the most useful report.
+    unchecked = None  # Its marks before its check, which stopped at the first collision.
     for travel, angle, wrist, start, orientation in candidates:
         if cancelled():
             return None
@@ -538,13 +544,22 @@ def solve_track_best(model, track, tool_offset_m, pen_axis, pen_direction, joint
         finished("solve", angle, wrist, solution)
         solution.pen_angle_deg = angle
         solution.wrist_travel_deg = wrist_travel_deg(solution.joints)
-        if solution.reachable and check is not None and not check(solution):
-            return None
+        before = None
+        if solution.reachable and check is not None:
+            before = (solution.ok.copy(), solution.failed.copy(), len(solution.problems))
+            if not check(solution, first_only=True):
+                return None
         if solution.reachable:
             return solution
         if collision_failure is None and not np.isnan(solution.joints).any():
-            collision_failure = solution
+            collision_failure, unchecked = solution, before
     if collision_failure is not None:
+        if unchecked is not None:  # Every collision of the one reported (the red waypoints).
+            ok, failed, count = unchecked
+            collision_failure.ok[:], collision_failure.failed[:] = ok, failed
+            del collision_failure.problems[count:]
+            if not check(collision_failure):
+                return None
         return collision_failure
     # Nothing works: the first angle's full report (every problem waypoint, up to MAX_FAILURES).
     seed = [base, SEED_SHOULDER_DEG, SEED_ELBOW_DEG, 0.0, wrists[0], 0.0]

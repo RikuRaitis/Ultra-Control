@@ -238,6 +238,19 @@ class PlannerTests(unittest.TestCase):
         self.assertFalse((exact & ~quick).any())       # Nothing the guard refuses is planned here...
         self.assertLessEqual((quick & ~exact).sum(), 4)  # ...and next to nothing else is refused.
 
+    def test_quick_collisions_coarse_shapes_change_nothing(self):
+        from denso_robot_ui.plotter.reach import QuickCollisions
+        from denso_robot_ui.robot.collision import SelfCollisionChecker
+        checker = SelfCollisionChecker(self.model)
+        checker.set_tool_box({"x_up": 30.0, "x_down": 30.0, "y": 60.0, "z": 160.0})
+        joints = np.random.default_rng(5).uniform([-90, -60, 40, -150, -110, 0], [90, 110, 155, 150, 110, 1], (300, 6))
+        quick = QuickCollisions(checker)
+        coarse = quick(joints)
+        self.assertLess(max(len(c) for c in quick.coarse[0]), 100)  # The arm's parts have up to 2000 corners.
+        quick.coarse = (quick.vertices, quick.axes, quick.reach)  # The parts' own shapes only.
+        self.assertTrue(coarse.any() and not coarse.all())
+        np.testing.assert_array_equal(coarse, quick(joints))
+
     def test_nothing_within_reach(self):
         self.assertEqual(self.solve([line((700, 0, 0), (800, 0, 0))]), (None, None))
 

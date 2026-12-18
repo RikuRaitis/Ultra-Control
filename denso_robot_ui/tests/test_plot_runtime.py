@@ -45,6 +45,18 @@ class TrackCollisionTests(unittest.TestCase):
         self.assertTrue(result.failed[1])
         self.assertIn("link4 / link6 overlap on line 1", result.problems[0])
 
+    def test_first_only_stops_at_the_first_collision(self):
+        """Enough to turn a candidate pen angle down (10.1 #26); the full check marks them all."""
+        checker = MagicMock()
+        checker.collisions.return_value = (("link4", "link6"),)
+        first = solution([[0] * 6] * 3)
+        self.assertTrue(check_track_collisions(checker, self.track, first, first_only=True))
+        self.assertEqual(first.failed.tolist(), [True, False, False])
+        self.assertEqual(checker.collisions.call_count, 1)
+        every = solution([[0] * 6] * 3)
+        self.assertTrue(check_track_collisions(checker, self.track, every))
+        self.assertTrue(every.failed.all())
+
     def test_cancel(self):
         checker = MagicMock()
         checker.collisions.return_value = ()

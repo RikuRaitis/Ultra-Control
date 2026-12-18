@@ -132,7 +132,9 @@ class QuickCollisions:
     parts are apart when a face of either (or one of the guard's fixed directions) has the other
     on its outer side. Parts that are only just apart edge to edge count as touching, so a few
     poses the guard allows are refused; the guard itself (check_track_collisions) still checks
-    the finished toolpath."""
+    the finished toolpath. Each pair is first tried with a coarse shape around each part (26
+    faces, the guard's fixed directions): parts apart that way are apart, and only the rest are
+    tried with the parts' own shapes, which have up to 2000 corners."""
 
     def __init__(self, checker):
         self.checker, model = checker, checker.model
@@ -153,6 +155,40 @@ class QuickCollisions:
         self.radius = [(box.center, float(np.linalg.norm(box.vertices - box.center, axis=1).max())) for box in envelopes]
         self.ground = GROUND_TOLERANCE_M if checker.ground_check else None
         self.ground_free = GROUND_FREE_LINKS
+        directions = np.vstack([checker.directions, -checker.directions])
+        coarse = [self._around(vertices, directions) for vertices in self.vertices]
+        self.coarse = (coarse, [directions] * len(coarse), [(c @ directions.T).max(axis=0) for c in coarse])
+
+    @staticmethod
+    def _around(vertices, directions):
+        """Corners of the shape with faces along `directions` just around `vertices`, or the
+        vertices themselves when they are few or flat."""
+        from scipy.spatial import ConvexHull, HalfspaceIntersection, QhullError
+        if len(vertices) <= 2 * len(directions):
+            return vertices
+        reach = (vertices @ directions.T).max(axis=0)
+        try:
+            corners = HalfspaceIntersection(np.column_stack([directions, -reach]), vertices.mean(axis=0)).intersections
+            return corners[ConvexHull(corners).vertices]
+        except (QhullError, ValueError):
+            return vertices
+
+    def _apart(self, poses, near, a, b, shapes, part=slice(None)):
+        """`near` (pose rows) less those where a face of `a` or `b` of `shapes` (vertices, axes,
+        reach per part) parts them."""
+        vertices, axes, reach = shapes
+        for one, other in ((a, b), (b, a)):
+            # Faces of `one`, vertices of `other` in its frame.
+            if not len(near):
+                break
+            (r1, p1), (r2, p2) = poses[one], poses[other]
+            r1, p1, r2, p2 = r1[near], p1[near], r2[near], p2[near]
+            back = np.swapaxes(r1, 1, 2)
+            turn, shift = back @ r2, (back @ (p2 - p1)[:, :, None])[:, :, 0]
+            along = axes[one][part]
+            lowest = (along @ turn @ vertices[other].T).min(axis=2) + shift @ along.T
+            near = near[~(lowest - reach[one][part] > self.gap).any(axis=1)]
+        return near
 
     def _link_poses(self, joints):
         """{link: (rotations (N, 3, 3), positions (N, 3))}."""
@@ -184,18 +220,10 @@ class QuickCollisions:
             centres = [poses[i][1] + poses[i][0] @ self.radius[i][0] for i in (a, b)]
             apart = np.linalg.norm(centres[0] - centres[1], axis=1)
             near = near[apart[near] <= self.radius[a][1] + self.radius[b][1] + self.gap]
-            few, rest = slice(0, self.first), slice(self.first, None)
-            for one, other, part in ((a, b, few), (b, a, few), (a, b, rest), (b, a, rest)):
-                # Faces of `one`, vertices of `other` in its frame.
-                if not len(near):
-                    break
-                (r1, p1), (r2, p2) = poses[one], poses[other]
-                r1, p1, r2, p2 = r1[near], p1[near], r2[near], p2[near]
-                back = np.swapaxes(r1, 1, 2)
-                turn, shift = back @ r2, (back @ (p2 - p1)[:, :, None])[:, :, 0]
-                axes = self.axes[one][part]
-                lowest = (axes @ turn @ self.vertices[other].T).min(axis=2) + shift @ axes.T
-                near = near[~(lowest - self.reach[one][part] > self.gap).any(axis=1)]
+            near = self._apart(poses, near, a, b, self.coarse)
+            exact = (self.vertices, self.axes, self.reach)
+            for part in (slice(0, self.first), slice(self.first, None)):
+                near = self._apart(poses, near, a, b, exact, part)
             hit[near] = True
         return hit
 

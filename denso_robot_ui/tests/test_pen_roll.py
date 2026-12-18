@@ -85,7 +85,7 @@ class PenAngleTests(unittest.TestCase):
         self.assertEqual([angle for angle, screen in calls if screen], [0, 180])
 
     def test_collision_check_failure_tries_the_next_best(self):
-        def check(solution):
+        def check(solution, first_only=False):
             if solution.pen_angle_deg == 90.0:
                 solution.ok[1], solution.failed[1] = False, True
             return True
@@ -93,12 +93,20 @@ class PenAngleTests(unittest.TestCase):
         solution, _ = self.search(works, check=check)
         self.assertEqual(solution.pen_angle_deg, 180.0)
 
-        def check_fails_all(solution):
+        checks = []
+
+        def check_fails_all(solution, first_only=False):
+            checks.append((solution.pen_angle_deg, first_only))
             solution.ok[1], solution.failed[1] = False, True
+            if not first_only:
+                solution.ok[2], solution.failed[2] = False, True  # The full check finds more.
             return True
         solution, _ = self.search({0: (True, True, 20.0), 90: (True, True, 10.0)}, check=check_fails_all)
         self.assertEqual(solution.pen_angle_deg, 90.0)  # Only the check failed: the best one's report is kept.
         self.assertFalse(solution.reachable)
+        # Candidates are checked to their first collision; the one reported in full (10.1 #26).
+        self.assertEqual(checks, [(90.0, True), (0.0, True), (90.0, False)])
+        self.assertTrue(solution.failed[1] and solution.failed[2])
 
     def test_nothing_works_reports_the_first_angle_in_full(self):
         solution, calls = self.search({})

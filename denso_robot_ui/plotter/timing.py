@@ -48,8 +48,10 @@ TURN_DEG_S2_PER_PERCENT = 18.0
 # 2026-12-17, gear with the pen turning at 10%: J6 30 deg/s (median). A slower J6 rule fitted to V1
 # was dropped: V1 most likely ran with RobSlave's internal speed left at 24.6% by a 60D0.
 # Joint moves (Move P): J1-J6 speeds at 100% (deg/s). J6 measured on the robot (30 deg/s at 10% on
-# the way to the start, 2026-12-14); J1-J5 an estimate that matches short joint moves. Simulate's too.
-JOINT_SPEED_DEG_S = np.array([180.0, 180.0, 180.0, 180.0, 180.0, 300.0])
+# the way to the start, 2026-12-14); J4 and J5 the same (2026-12-17 recordings: J4 203 deg in 7.1 s,
+# J5 183 deg in 6.4 s at 10%, acceleration included; with 180 Simulate's ways to the start ran up to
+# 57% long); J1-J3 an estimate that matches short joint moves. Simulate's too.
+JOINT_SPEED_DEG_S = np.array([180.0, 180.0, 180.0, 300.0, 300.0, 300.0])
 SPLINE_SLOTS = 20                # Free curves 1-20; the first 20 are defined before the first move,
                                  # each later one once the curve 20 before it has ended (run_engine).
 

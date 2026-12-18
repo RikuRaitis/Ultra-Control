@@ -107,11 +107,11 @@ class TrackWorker(QThread):
         self._pause(SEARCH_RESULT_S if event == "result" else SEARCH_START_S if event == "start" else 0.1)
 
     def _solve(self, track, turn_track):
-        def check_collisions(solution):
+        def check_collisions(solution, first_only=False):
             self.checking.emit()
             return check_track_collisions(self.collision_checker, turn_track if solution.lines_only else track,
                                           solution, cancelled=self.isInterruptionRequested,
-                                          progress=self.progress.emit)
+                                          progress=self.progress.emit, first_only=first_only)
         check = check_collisions if self.collision_checker is not None else None
         if self.along and turn_track is not None:
             return solve_track_best(self.model, turn_track, *self.common, cancelled=self.isInterruptionRequested,
