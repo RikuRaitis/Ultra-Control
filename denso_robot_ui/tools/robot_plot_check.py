@@ -28,7 +28,7 @@ mock client.
 Joins of the radius sweeps (Project_status.md 11.4): --drawing testdata/robot_tests/T17_line_arc_radii.svg
 and T18_line_curve_radii.svg.
 
-Stop (Project_status.md 11.5): --stop-after S presses Stop S seconds into the first run's plot and
+Stop (Project_status.md 11.5): --stop-after S presses Stop S seconds after the first run's first move is sent and
 reports how long the arm took to stand still (feedback) and any move sent after Stop (app.log).
 The next run then shows whether its free curves were defined before its first move again.
 
@@ -199,7 +199,7 @@ def parse_args():
     parser.add_argument("--corner-scope", choices=("sharp", "all"), default="sharp",
                         help="Corner rounding at sharp corners only or at every join on the paper")
     parser.add_argument("--stop-after", type=float, metavar="S",
-                        help="Press Stop this many seconds into the first run's plot (Stop checks)")
+                        help="Press Stop this many seconds after the first run's first move is sent (Stop checks)")
     parser.add_argument("--blend-pen-changes", action="store_true",
                         help="Blend pen down and up: land and lift the pen with @1, no stop")
     parser.add_argument("--shift", default="0,0", metavar="DX,DY", help="Move the drawing by this much, mm")
@@ -428,6 +428,10 @@ def main():
         wait(lambda: plotter.plotting, 10, f"run {number} to start")
         stopped = still_s = None
         if args.stop_after is not None and number == 1:
+            # Counted from the first move sent: on the robot the free curves are defined first
+            # (2026-12-18 S6: 4.9 s, so Stop came 0.1 s into the travel to the start).
+            wait(lambda: not plotter.plotting or (window.sequence or {}).get("moved"), 120,
+                 f"run {number}'s first move")
             end = time.monotonic() + args.stop_after
             while plotter.plotting and time.monotonic() < end:
                 app.processEvents(); time.sleep(0.01)
@@ -435,13 +439,15 @@ def main():
                 stopped = datetime.now()
                 window.stop()
                 still_s = session.time_to_still()
-                say(f"run {number}: Stop pressed {args.stop_after:g} s into the plot; arm still after "
+                say(f"run {number}: Stop pressed {args.stop_after:g} s after the first move was sent; arm still after "
                     f"{'-' if still_s is None else f'{still_s:.2f}'} s (feedback)")
             end = time.monotonic() + 30
             while plotter.plotting and time.monotonic() < end:
                 app.processEvents(); time.sleep(0.01)
             spin(1.0)
-            warnings[:] = [w for w in warnings if "stopped by user" not in w.lower()]  # The Stop pressed here.
+            # The Stop pressed here, and the move whose collision check it cancelled (2026-12-18 S6).
+            warnings[:] = [w for w in warnings if "stopped by user" not in w.lower()
+                           and "cancelled during self-collision check" not in w.lower()]
         # 600 s fixed stopped V1 (2026-12-17) at move 524/919: the VerticalHolder turned 4x slower than planned.
         limit_s = args.timeout or max(600.0, 5 * estimate + 120)
         wait(lambda: not plotter.plotting, limit_s, f"run {number} to finish")

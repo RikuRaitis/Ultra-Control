@@ -1,4 +1,4 @@
-"""Estimated pen track (plotter/pen_estimate.py, v1): it reproduces the measurements it was fitted to."""
+"""Estimated pen track (plotter/pen_estimate.py, v2): it reproduces the measurements it was fitted to."""
 import math
 import unittest
 
@@ -7,11 +7,11 @@ import numpy as np
 from denso_robot_ui.plotter.pen_estimate import blend_start_mm, corner_cut_mm, estimate_pen_track
 
 
-def square(blend):
-    """Two blended 90° corners of a 50 mm square's three sides; the last side stops."""
-    return [("linear", np.array([[0, 0, 0], [50, 0, 0.0]]), blend),
-            ("linear", np.array([[50, 0, 0], [50, 50, 0.0]]), blend),
-            ("linear", np.array([[50, 50, 0], [0, 50, 0.0]]), False)]
+def square(blend, side=50):
+    """Two blended 90° corners of a square's three sides; the last side stops."""
+    return [("linear", np.array([[0, 0, 0], [side, 0, 0.0]]), blend),
+            ("linear", np.array([[side, 0, 0], [side, side, 0.0]]), blend),
+            ("linear", np.array([[side, side, 0], [0, side, 0.0]]), False)]
 
 
 def cut(track, corner):
@@ -19,13 +19,14 @@ def cut(track, corner):
 
 
 class PenEstimateTests(unittest.TestCase):
-    def test_blended_corners_follow_the_c3_photos(self):
-        """C3 (2026-12-17): a 90° corner cut about 1, 3 and 5 mm at 10, 20 and 30% (speed and
-        acceleration both)."""
-        for (speed, accel), measured in (((80, 550), 1.0), ((160, 1100), 3.0), ((240, 1650), 5.0)):
-            track = estimate_pen_track(square(True), speed, accel)[0]
-            self.assertAlmostEqual(cut(track, (50, 0, 0)), measured, delta=0.4 * measured)
-            self.assertAlmostEqual(cut(track, (50, 50, 0)), cut(track, (50, 0, 0)), delta=0.05)
+    def test_blended_corners_follow_the_t14_photos(self):
+        """T14's 30 mm lines (C3 2026-12-17, P1–P5 2026-12-18): a 90° corner cut about 1 mm at 10%,
+        3 (C3) to 5 mm (P1) at 20%, 4–6.5 mm at 30/30, 30/10 and 40/40; 10/30 nearly sharp."""
+        for (speed, accel), low, high in (((80, 550), 0.6, 1.4), ((160, 1100), 3.0, 5.0), ((240, 1650), 4.0, 6.5),
+                                          ((240, 550), 4.0, 6.5), ((320, 2200), 4.0, 6.5), ((80, 1650), 0.0, 0.5)):
+            track = estimate_pen_track(square(True, 30), speed, accel)[0]
+            self.assertTrue(low <= cut(track, (30, 0, 0)) <= high, (speed, accel, cut(track, (30, 0, 0))))
+            self.assertAlmostEqual(cut(track, (30, 30, 0)), cut(track, (30, 0, 0)), delta=0.05)
 
     def test_slower_acceleration_cuts_more(self):
         fast, slow = (cut(estimate_pen_track(square(True), 80, a)[0], (50, 0, 0)) for a in (1100, 275))

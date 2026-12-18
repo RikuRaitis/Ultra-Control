@@ -1,4 +1,4 @@
-"""Estimated pen track (v1, 2026-12-18): the drawing moves as the controller is likely to draw
+"""Estimated pen track (v2, 2026-12-18): the drawing moves as the controller is likely to draw
 them on the paper with the current settings, from the few measurements on paper so far. An
 estimate to compare settings (stop, blend or round a corner; slow or fast), not exact mm.
 
@@ -7,9 +7,11 @@ Two effects:
   that starts `s` mm before the corner and ends `s` mm after it (a quadratic Bezier with the
   corner as its control point): it passes s × sin(turn / 2) / 2 from the corner, 0.354 × s for
   a 90° corner. @n: s = n mm (T10, 2026-12-08: 0.354 × n mm from a 90° corner at 10%). @P: s from
-  the stopping length v² / a (speed and acceleration of the run), fitted to the C3 photos
-  (2026-12-17, T14 corners, speed and acceleration both 10/20/30%: a 90° corner cut about 1, 3
-  and 5 mm): the cut grows as (v² / a) ** 1.5. A stop leaves the corner exact.
+  the stopping length v² / a (speed and acceleration of the run), fitted to the photos of T14
+  (30 mm lines; C3 2026-12-17 and P1–P5 2026-12-18): a 90° corner cut about 1 mm at 10%
+  (80 mm/s, 550 mm/s²), 3–5 mm at 20% (the two days apart), 4–6.5 mm from 30%, where the
+  blend takes the whole half move; 10% speed with 30% acceleration nearly sharp. The cut grows
+  as (v² / a) ** 2.1 up to half the move. A stop leaves the corner exact.
   A corner's speed is at most what its moves allow from a standstill: v² ≤ a × the shorter
   move's length (a short move never reaches the draw speed).
 - Bends: arcs and free curves are drawn inside the curve, by K × v² / radius on gentle bends
@@ -18,9 +20,11 @@ Two effects:
   of sigma = v × sqrt(2K)), weighted to the curved moves: it never spikes at the joins between
   moves and saturates on tight bends. Lines, and free curves of two points, stay straight.
 
-Not measured yet (11.5): how acceleration alone changes the cut (only rose with the speed in
-C3), turns other than 90°, joins with free curves, and corners split by Split free curves at
-(T28), how much a curve's own speed drops on a tight bend."""
+Measured but not modelled (2026-12-18, ±0.5 mm from photos): a hairpin (170°) is cut about
+1.5× the model, as the blends of neighbouring corners on 30 mm lines overlap (the pen stays
+1–3 mm inside the middle lines); circles r10 were about 0.9 mm inside at 10% and 20% (the model:
+0.2 and 0.7), the 10% figure not explained. Not measured: how much a curve's own speed drops
+on a tight bend."""
 from __future__ import annotations
 
 import math
@@ -29,7 +33,7 @@ import numpy as np
 
 CORNER_REF_Q_MM = 80.0 ** 2 / 550.0  # v² / a of the 10% C3 run (80 mm/s, 550 mm/s²) ...
 CORNER_REF_CUT_MM = 1.0              # ... which cut a 90° corner by about this much.
-CORNER_POWER = 1.5                   # 20% and 30% (2× and 3× v² / a) cut about 3 and 5 mm.
+CORNER_POWER = 2.1                   # 20% (2× v² / a) cut 3 mm (C3) and 5 mm (P1, 12-18): 4.3.
 NUMERIC_PASS_MM_PER_N = 1.0          # @n: the blend starts n mm before the corner (T10).
 BEND_LAG_S2 = 2.8e-4                 # Inside a bend by this × v² / radius (s², arcs at 400 mm/s).
 BEND_MAX_SAMPLES = 20000             # Points of a stroke resampled for the bend smoothing, at most.

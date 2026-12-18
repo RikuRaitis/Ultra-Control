@@ -1614,7 +1614,7 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
             self.start_simulation()
 
     def pen_estimate(self, moves):
-        """Estimated pen track (plotter/pen_estimate.py, v1): the drawing moves on the paper with
+        """Estimated pen track (plotter/pen_estimate.py, v2): the drawing moves on the paper with
         their corners and bends as the controller is likely to draw them now (user, 2026-12-18)."""
         track = self.track
         stopped = set(self.timeline.stops) if self.timeline is not None else set()
