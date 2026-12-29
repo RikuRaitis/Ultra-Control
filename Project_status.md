@@ -218,6 +218,7 @@ Terms follow industrial-robot (DENSO) and CNC / plotter usage. **Rule:** use the
 | Ground | The plane Z 0 mm of the robot coordinates, part of the self-collision guard (*Check the ground*, Settings tab). |
 | Tilt limit | The largest angle the tool axis may lean from straight down. |
 | Time remaining | Plot / simulation progress from the plot time estimate. |
+| Sent to the robot | Under the plot progress in the 3D view: moves sent to the controller so far, of the moves in the run; ahead of the progress by the moves queued. Not shown in a simulation. |
 | Simulate / Execute | The mode: only the target moves, or the robot moves. |
 | Move button | The Simulate / Execute / Stop button under the tabs. |
 | Single-line font | A font drawn as single strokes (CNC engraving: stroke font, Hershey font); the pen draws each stroke once. |
@@ -394,10 +395,11 @@ Working rules for Claude (and other coding agents). AGENTS.md points here.
 | 60D0 | Level 4 | Unverified: motion optimization fault, the controller couldn't change the command speed; emergency stop, motors off. Seen with per-step speed shares on Move S in Self-motion | Pendant |
 | 607D | Level 4 | Unknown; twice during free curves, once while curve numbers were reused | Pendant reset |
 | 600C | Level 0 | Unknown; probably at motors off / RobSlave stop / disconnect (guess) | Not recorded |
+| 6673 | Level 3. Unconfirmed (a Google AI summary, not a DENSO document): *Dest. pos. out of J3 soft motion limit*; a Move L / Move C path, the tool, work or figure may take J3 past its limit | Unknown: every target sent had J3 56.5–152.8°, within the app's 19–160°; at the stop J3 was 73.7°. The controller's own J3 limit was not read. 2026-12-29, plotting text (outline font) at 7%: line 15/65, move 204/945, short arcs (Move C, 4–7 mm, radius 5–12 mm, J5 ≈ +100°, J6 188–191°). The status read between moves (MotionComp) was refused with 0x80004005; the app showed "controller feedback lost". Feedback: logs/plots/20261229-102634_plot | Pendant |
 | 601F | Level 1 | Most likely the refused second b-CAP connection | Pendant |
 | (none) | b-CAP stops answering: Service_Start never replies | Controller reset the socket during a plain read, then hung (2026-12-14) | Controller restart |
 
-The app shows a status read refused with an error code as "controller error (HRESULT …); check the pendant", and a stopped RobSlave as such.
+The app shows a status read refused with an error code as "controller error (HRESULT …); check the pendant", and a stopped RobSlave as such. Since 2026-12-29 also when the refusal comes while a move is being queued (it was "controller feedback lost", and the log blamed Continuous motion).
 
 ## 15. Open questions
 

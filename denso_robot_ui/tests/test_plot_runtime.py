@@ -93,6 +93,41 @@ class StopReasonTests(unittest.TestCase):
             "Motion prerequisites lost: RobSlave not running (@STATUS=1); use Start RobSlave")))
         self.assertEqual(reason(TimeoutError("b-CAP receive timed out")), "controller feedback lost")
 
+    def test_a_controller_error_behind_an_uncertain_move(self):
+        """6673 on the pendant (2026-12-29): MotionComp refused while an arc was queued, the
+        refusal wrapped in MotionUncertain. The plot said "controller feedback lost" and the
+        log blamed Continuous motion."""
+        from unittest.mock import MagicMock
+        from denso_robot_ui.robot.motion import MotionUncertain
+
+        class Refused(Exception):
+            hresult = -2147467259
+
+        def uncertain(*args, **kwargs):
+            try:
+                raise Refused()
+            except Refused as exc:
+                raise MotionUncertain("RobSlave move write failed; outcome unknown.") from exc
+        try:
+            uncertain()
+        except MotionUncertain as exc:
+            wrapped = exc
+        self.assertEqual(RobotWorker.stop_reason(wrapped), "controller error (HRESULT 0x80004005); check the pendant")
+        self.assertEqual(RobotWorker.stop_reason(MotionUncertain("RobSlave move write failed")),
+                         "controller feedback lost")  # No code from the controller.
+
+        worker = MagicMock()
+        worker.controller_hresult = RobotWorker.controller_hresult
+        worker.client.is_connected.return_value = True
+        worker.client.queue_move.side_effect = uncertain
+        worker._validate_collision_path = lambda *args, **kwargs: None
+        RobotWorker.queue_move(worker, (0.0, 10.0, 90.0, 0.0, 30.0, 0.0), (0.0, 10.0, 90.0, 0.0, 30.0, 5.0), 10.0,
+                               "linear", False)
+        self.assertTrue(worker.fail.called, worker.message.emit.call_args)
+        context = worker.fail.call_args[0][0]
+        self.assertIn("controller error", context)
+        self.assertNotIn("Continuous motion off", context)
+
 
 class LogFileTests(unittest.TestCase):
     def test_tests_do_not_write_the_application_log(self):

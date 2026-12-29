@@ -197,11 +197,25 @@ class RobotWorker(QObject):
             self.state.emit(self.read_state(polling=True))
 
     @staticmethod
-    def stop_reason(exc):
+    def controller_hresult(exc):
+        """The error code of the controller's reply behind `exc`, also when a client error
+        (MotionUncertain) wraps it (6673 on the pendant, 2026-12-29: MotionComp refused with
+        0x80004005 while an arc was queued); None when the controller sent none."""
+        seen = set()
+        while exc is not None and id(exc) not in seen:
+            seen.add(id(exc))
+            hr = getattr(exc, "hresult", None)
+            if hr is not None:
+                return hr
+            exc = exc.__cause__ or exc.__context__
+        return None
+
+    @classmethod
+    def stop_reason(cls, exc):
         """Why feedback ended, for the stopped run's message. A reply with an error code
         means the controller is in an error state (for example 607D on the pendant,
         2026-12-10, where MotionComp was refused with 0x80004005), not a lost connection."""
-        hr = getattr(exc, "hresult", None)
+        hr = cls.controller_hresult(exc)
         if hr is not None:
             return f"controller error (HRESULT 0x{hr & 0xffffffff:08X}); check the pendant"
         if isinstance(exc, MotionUncertain) and "RobSlave not running" in str(exc):
@@ -212,7 +226,7 @@ class RobotWorker(QObject):
 
     def fail(self, context, exc):
         LOG.exception(context)
-        hr = getattr(exc, "hresult", None)
+        hr = self.controller_hresult(exc)
         detail = f" (HRESULT 0x{hr & 0xffffffff:08X})" if hr is not None else ""
         self.stale.emit(self.stop_reason(exc))
         self.message.emit(f"{context}: {type(exc).__name__}: {exc}{detail}")
@@ -318,8 +332,12 @@ class RobotWorker(QObject):
         except (ValueError, MotionRejected) as exc:
             self.message.emit(f"Continuous move rejected: {exc}")
         except MotionUncertain as exc:
-            self.fail("Continuous move failed — the controller may not support it; "
-                      "turn Continuous motion off. Use physical stop if needed", exc)
+            if self.controller_hresult(exc) is not None:  # The controller refused it: an error on the pendant.
+                self.fail("Continuous move stopped by a controller error; check the pendant. "
+                          "Use physical stop if needed", exc)
+            else:
+                self.fail("Continuous move failed — the controller may not support it; "
+                          "turn Continuous motion off. Use physical stop if needed", exc)
         except Exception as exc:
             self.fail("Continuous move failed", exc)
         finally:

@@ -465,7 +465,14 @@ class PlotRunMixin:
         index = min(index, len(ends) - 1)
         begin = ends[index - 1] if index > 0 else 0.0
         reached = min(begin + time.monotonic() - started, ends[index], total)
-        self.progress.set_progress(self.tr("Plot"), reached / max(total, 1e-9), total - reached)
+        self.progress.set_progress(self.tr("Plot"), reached / max(total, 1e-9), total - reached, self._moves_sent())
+
+    def _moves_sent(self):
+        """(moves sent to the robot, moves in the run) of the running plot, or None."""
+        sequence = self.window.sequence
+        if not self.plotting:
+            return None
+        return (sequence["sent"] + 1 if "sent" in sequence else 0), len(sequence["joints"])
 
     def _drawn_until(self, at, pen=None):
         """Pen-down polylines of the track as drawn, up to fractional waypoint index `at`."""

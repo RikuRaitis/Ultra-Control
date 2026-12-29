@@ -501,6 +501,7 @@ class PlotterTabTests(unittest.TestCase):
         # Progress over the bottom of the 3D view: percent and time remaining.
         self.wait_for(lambda: not plotter.progress.isHidden(), timeout=5)
         self.assertRegex(plotter.progress.label.text(), r"^Simulation \d+ % · \d+:\d\d remaining$")
+        self.assertTrue(plotter.progress.sent_label.isHidden())  # A simulation sends nothing.
         bottom = plotter.progress.geometry().bottom()
         self.assertGreater(bottom, self.window.robot_view.view.height() - 30)
         # Angles & target follows the simulated pose (joints and X/Y/Z) while it plays.
@@ -1028,10 +1029,17 @@ class PlotterTabTests(unittest.TestCase):
         self.assertFalse(plotter.setup_boxes[1].isEnabled())
         self.assertRegex(plotter.progress.label.text(), r"^Plot \d+ % · \d+:\d\d remaining$")
         self.assertFalse(plotter.progress.isHidden())
-        shown = []
-        self.wait_for(lambda: shown.append(plotter.progress.bar.value()) or window.sequence is None, timeout=120)
+        # Under the bar: the moves sent to the robot so far (user, 2026-12-29).
+        self.assertFalse(plotter.progress.sent_label.isHidden())
+        total = len(window.sequence["joints"])
+        self.assertRegex(plotter.progress.sent_label.text(), rf"^Sent to the robot: \d+ of {total} moves$")
+        shown, sent = [], []
+        self.wait_for(lambda: shown.append(plotter.progress.bar.value()) or sent.append(
+            plotter.progress.sent_bar.value()) or window.sequence is None, timeout=120)
         self.assertGreater(max(shown), 0)
         self.assertEqual(shown, sorted(shown))  # Never goes back during the run.
+        self.assertEqual(sent, sorted(sent))
+        self.assertEqual(max(sent), total)  # Every move was sent.
         self.assertTrue(plotter.progress.isHidden())
         self.assertRegex(plotter.track_status.text(), r"^Plot complete in \d+\.\d s$")
         # Already at the start, so the plot is only linear moves: approach, pen down, the
