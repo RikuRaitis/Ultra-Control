@@ -1317,11 +1317,11 @@ class PlotterTabTests(unittest.TestCase):
                 window.close()
 
     def test_speed_limit_caps_fields_and_sliders(self):
-        """UI Settings: Limit speed and acceleration to 20%, on by default (user, 2026-12-18)."""
+        """Limits: Limit speed and acceleration to 20%, on by default (user, 2026-12-18)."""
         from denso_robot_ui.plotter.timing import accel_mm_s2, speed_mm_s
         tab = self.plotter
         self.assertTrue(tab.speed_limit.isChecked())
-        self.assertIn(tab.speed_limit, tab.page_boxes["ui"].findChildren(QCheckBox))
+        self.assertIn(tab.speed_limit, tab.page_boxes["limits"].findChildren(QCheckBox))
         tab.speed_units.setCurrentIndex(tab.speed_units.findData("mm/s"))
         self.assertEqual(tab.draw_speed.maximum(), speed_mm_s(20))
         self.assertEqual(tab.plot_acceleration.maximum(), accel_mm_s2(20))
@@ -1557,15 +1557,15 @@ class PlotterTabTests(unittest.TestCase):
 
     def test_tab_layout(self):
         """One page (user, 2026-12-18; sub-tabs before): Drawing, Calibration, Toolpath, Paper sheet,
-        Paper height and pen, UI Settings; every setting one per row, its card on hover."""
+        Paper height and pen, Limits; every setting one per row, its card on hover."""
         plotter = self.plotter
         layout_box, speeds, advanced, pen_box, cal_box = plotter.setup_boxes
         self.assertFalse(hasattr(plotter, "sub_tabs"))
         boxes = plotter.page_boxes
         order = [plotter.layout().itemAt(i).widget() for i in range(len(boxes))]
-        self.assertEqual(order, [boxes[k] for k in ("drawing", "calibration", "toolpath", "paper", "pen", "ui")])
+        self.assertEqual(order, [boxes[k] for k in ("drawing", "calibration", "toolpath", "paper", "pen", "limits")])
         self.assertEqual([box.title() for box in order],
-                         ["Drawing", "Calibration", "Toolpath", "Paper sheet", "Paper height and pen", "UI Settings"])
+                         ["Drawing", "Calibration", "Toolpath", "Paper sheet", "Paper height and pen", "Limits"])
         for widget in (plotter.place_spins["x"], plotter.place_spins["rz"], plotter.scale, plotter.file_edit):
             self.assertTrue(boxes["drawing"].isAncestorOf(widget))
         # Calibration: Pen Z (its Z and jog steps), Calibrate, Turn tool to its axis; no Pen axis.

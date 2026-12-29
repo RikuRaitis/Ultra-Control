@@ -23,7 +23,7 @@ from ..robot.denso_client import pass_text
 LOG = logging.getLogger("denso_robot_ui.ui.plotter_tab")  # The plotter's log lines keep one name.
 PLOT_KINDS = ("Plot", "Move to plot start")
 ACCEL_SAME = -1.0  # Plot acceleration's value for Same as draw speed (below Auto, 0).
-SPEED_LIMIT_PERCENT = 20.0  # UI Settings: the speed fields' top with Limit speed and acceleration on (user, 2026-12-18).
+SPEED_LIMIT_PERCENT = 20.0  # Limits: the speed fields' top with Limit speed and acceleration on (user, 2026-12-18).
 
 
 def _runs(points, down, want_down):

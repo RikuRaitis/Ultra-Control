@@ -366,7 +366,8 @@ class ArmKinematics:
         """Flange poses (N, 4, 4) for joint values `q` (N, 6, radians), the tool point moved by
         `tool_offset` (metres, flange frame)."""
         angles = q if self.identity_order else q[:, self.indices]
-        coefficients = np.ones(angles.shape + (3,))
+        coefficients = np.empty(angles.shape + (3,))  # Small batches (IK): np.ones costs more than the work.
+        coefficients[..., 2] = 1.0
         np.cos(angles, out=coefficients[..., 0])
         np.sin(angles, out=coefficients[..., 1])
         links = (coefficients[:, :, None, :] @ self.table).reshape(len(q), -1, 4, 4)
@@ -378,6 +379,13 @@ class ArmKinematics:
         if tool_offset is not None:
             pose[:, :3, 3] += pose[:, :3, :3] @ np.asarray(tool_offset, dtype=float)
         return pose
+
+
+# solve_flange_pose: the current pose (no step) and a 1e-3 degree step of each joint; damping.
+_IK_STEPS = np.vstack((np.zeros(6), np.eye(6) * 1e-3))
+_IK_DAMPING = 1e-6 * np.eye(6)
+# _flange_residuals: the rotation vector from the skew part of the error rotation.
+_AXIS_ROWS, _AXIS_COLUMNS = np.array([2, 0, 1]), np.array([1, 2, 0])
 
 
 class VP6242Model:
@@ -520,11 +528,12 @@ class VP6242Model:
         """Pose error (position, then rotation vector) of each row of `values_deg` against the target."""
         poses = self.kinematics.forward(np.radians(values_deg))
         rot = poses[:, :3, :3]
-        error = np.einsum("ij,nkj->nik", rotation, rot)
+        # Called for every IK iteration: plain operations, as np.einsum, np.clip and np.stack
+        # cost more than the arithmetic here.
+        error = rotation @ rot.transpose(0, 2, 1)
         trace = error[:, 0, 0] + error[:, 1, 1] + error[:, 2, 2]
-        angle = np.arccos(np.clip((trace - 1) / 2, -1, 1))
-        axis = np.stack((error[:, 2, 1] - error[:, 1, 2], error[:, 0, 2] - error[:, 2, 0],
-                         error[:, 1, 0] - error[:, 0, 1]), axis=1)
+        angle = np.arccos(np.minimum(np.maximum((trace - 1) / 2, -1.0), 1.0))
+        axis = error[:, _AXIS_ROWS, _AXIS_COLUMNS] - error[:, _AXIS_COLUMNS, _AXIS_ROWS]
         big = angle > 1e-9
         scale = np.where(big, angle / (2 * np.sin(np.where(big, angle, 1.0))), 0.5)
         return np.concatenate((position - poses[:, :3, 3], axis * scale[:, None]), axis=1)
@@ -540,20 +549,60 @@ class VP6242Model:
         q = np.asarray(seed_deg, dtype=float)[:6].copy()
         position = np.asarray(position, dtype=float)
         rotation = np.asarray(rotation, dtype=float)
-        steps = np.eye(6) * 1e-3
         error = None
         for _ in range(iterations):
             # One batch: the current pose and the six pose changes for a 1e-3 degree step of each joint.
-            residuals = self._flange_residuals(np.vstack((q, q + steps)), position, rotation)
+            residuals = self._flange_residuals(q + _IK_STEPS, position, rotation)
             error = residuals[0]
-            if np.linalg.norm(error[:3]) < position_tolerance and np.linalg.norm(error[3:]) < rotation_tolerance:
+            if (math.hypot(error[0], error[1], error[2]) < position_tolerance
+                    and math.hypot(error[3], error[4], error[5]) < rotation_tolerance):
                 break
             jacobian = ((residuals[1:] - error) / -1e-3).T
-            q += jacobian.T @ np.linalg.solve(jacobian @ jacobian.T + 1e-6 * np.eye(6), error)
+            q += jacobian.T @ np.linalg.solve(jacobian @ jacobian.T + _IK_DAMPING, error)
             error = None
         if error is None:
             error = self._flange_residuals(q[None, :], position, rotation)[0]
         return q, float(np.linalg.norm(error[:3])), float(np.degrees(np.linalg.norm(error[3:])))
+
+    def _flange_residuals_many(self, values_deg, positions, rotations):
+        """_flange_residuals for B targets at once: `values_deg` (B, K, 6) against `positions`
+        (B, 3) and `rotations` (B, 3, 3); returns (B, K, 6)."""
+        count, rows = values_deg.shape[:2]
+        poses = self.kinematics.forward(np.radians(values_deg.reshape(-1, 6))).reshape(count, rows, 4, 4)
+        error = rotations[:, None] @ poses[..., :3, :3].swapaxes(-1, -2)
+        trace = error[..., 0, 0] + error[..., 1, 1] + error[..., 2, 2]
+        angle = np.arccos(np.minimum(np.maximum((trace - 1) / 2, -1.0), 1.0))
+        axis = error[..., _AXIS_ROWS, _AXIS_COLUMNS] - error[..., _AXIS_COLUMNS, _AXIS_ROWS]
+        big = angle > 1e-9
+        scale = np.where(big, angle / (2 * np.sin(np.where(big, angle, 1.0))), 0.5)
+        return np.concatenate((positions[:, None] - poses[..., :3, 3], axis * scale[..., None]), axis=-1)
+
+    def solve_flange_poses(self, seeds_deg, positions, rotations, iterations=25, position_tolerance=1e-5,
+                           rotation_tolerance=1e-4):
+        """solve_flange_pose for B independent targets in one batch (row by row the same method;
+        a row stops once it converges). seeds_deg (B, 6), positions (B, 3) m, rotations (B, 3, 3).
+        Returns (joint values (B, 6), position errors (B,) m, orientation errors (B,) degrees)."""
+        q = np.array(seeds_deg, dtype=float)[:, :6].copy()
+        positions = np.asarray(positions, dtype=float)
+        rotations = np.asarray(rotations, dtype=float)
+        errors = np.zeros((len(q), 6))
+        going = np.arange(len(q))
+        for _ in range(iterations):
+            if not len(going):
+                break
+            residuals = self._flange_residuals_many(q[going, None] + _IK_STEPS, positions[going], rotations[going])
+            error = residuals[:, 0]
+            errors[going] = error
+            done = ((np.sqrt((error[:, :3] ** 2).sum(axis=1)) < position_tolerance)
+                    & (np.sqrt((error[:, 3:] ** 2).sum(axis=1)) < rotation_tolerance))
+            going, residuals, error = going[~done], residuals[~done], error[~done]
+            jacobian = ((residuals[:, 1:] - error[:, None]) / -1e-3).swapaxes(-1, -2)
+            step = np.linalg.solve(jacobian @ jacobian.swapaxes(-1, -2) + _IK_DAMPING, error[..., None])
+            q[going] += (jacobian.swapaxes(-1, -2) @ step)[..., 0]
+        if len(going):  # Out of iterations: the error of the last step's result.
+            errors[going] = self._flange_residuals_many(q[going, None], positions[going], rotations[going])[:, 0]
+        return (q, np.sqrt((errors[:, :3] ** 2).sum(axis=1)),
+                np.degrees(np.sqrt((errors[:, 3:] ** 2).sum(axis=1))))
 
     def solve_tcp_ik(
         self,

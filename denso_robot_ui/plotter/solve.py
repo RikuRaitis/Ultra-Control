@@ -261,6 +261,99 @@ def solve_track(model, track, seed_deg, tool_offset_m, pen_axis, pen_direction, 
     return TrackSolution(joints, ok, failed, problems, extra_keys=extra)
 
 
+def _solve_many(model, track, starts, orientations, tool_offset_m, pen_axis, pen_direction, joint_limits,
+                pen_angles=None, cancelled=lambda: False, screen=True, progress=None):
+    """solve_track(screen=True), or with `screen` False solve_track(fail_fast=True), for
+    several start poses and orientations at once: one batched solve per waypoint for every row
+    still going, row by row the same steps. `pen_angles`: one array per row, or None.
+    `progress(percent)`: as solve_track. Returns a TrackSolution per row, or None when cancelled."""
+    count, rows = len(track.points), len(starts)
+    if screen and track.key is not None and pen_angles is None:
+        wanted = track.key.copy()
+        wanted[::SCREEN_STRIDE] = True
+        if track.via is not None:
+            wanted[track.via[track.via >= 0]] = True
+    else:
+        wanted = np.ones(count, dtype=bool)
+    joints = np.full((rows, count, 6), np.nan)
+    ok = np.zeros((rows, count), dtype=bool)
+    failed = np.zeros((rows, count), dtype=bool)
+    problems = [[] for _ in range(rows)]
+    turned_at = [[] for _ in range(rows)]
+    offset = np.zeros(3) if tool_offset_m is None else np.asarray(tool_offset_m, dtype=float)
+    seeds = np.array([np.asarray(start, dtype=float)[:6] for start in starts])
+    limits = [joint_limits[f"J{i}"] for i in range(1, 7)]
+    rotations = np.array([np.asarray(orientation, dtype=float) for orientation in orientations])
+    going = np.arange(rows)  # Rows without a problem waypoint so far.
+    previous = np.full((rows, 6), np.nan)  # Each row's last solved waypoint (the jump check).
+    first_done = False
+    last_percent = -1
+    for index, point in enumerate(track.points):
+        if cancelled():
+            return None
+        if not len(going):
+            break
+        if not wanted[index]:
+            ok[going, index] = True
+            continue
+        if pen_angles is not None:
+            for row in going:
+                rotations[row] = pen_orientation(pen_axis, pen_direction, pen_angles[row][index])
+                if index and abs(pen_angles[row][index] - pen_angles[row][index - 1]) > PEN_TURN_SHOWN_DEG:
+                    turned_at[row].append(index)
+        joint_move = track.joint is not None and bool(track.joint[index]) and first_done
+        if joint_move and np.isfinite(track.seed[index]).all():
+            seeds[going] = np.asarray(track.seed[index], float)
+        targets = point / 1000.0 - rotations[going] @ offset
+        if not first_done:
+            first_done = True
+            start, _, _ = model.solve_flange_poses(seeds[going], targets, rotations[going], START_ITERATIONS)
+            seeds[going] = [_wrap_wrist(values) for values in start]
+        elif pen_angles is not None and not joint_move:
+            seeds[going] = _turn_flanges(model, seeds[going], rotations[going])
+        values, position_errors, rotation_errors = model.solve_flange_poses(
+            seeds[going], targets, rotations[going], START_ITERATIONS if joint_move else POSE_ITERATIONS)
+        keep = np.ones(len(going), dtype=bool)
+        for k, row in enumerate(going):
+            before = None if screen or joint_move or np.isnan(previous[row, 0]) else previous[row]
+            problem = _waypoint_problem(index, point, values[k], float(position_errors[k]), float(rotation_errors[k]),
+                                        limits, before, "with the pen at the same angle")
+            if problem is None:
+                joints[row, index], ok[row, index] = values[k], True
+                seeds[row] = previous[row] = values[k]
+            else:  # One unreachable waypoint rules this row out.
+                failed[row, index], keep[k] = True, False
+                problems[row].append(problem)
+        going = going[keep]
+        percent = (index + 1) * 100 // count
+        if progress is not None and percent != last_percent:
+            progress(percent)
+            last_percent = percent
+    solutions = []
+    for row in range(rows):
+        extra = None
+        if turned_at[row] and track.key is not None:
+            at = np.array(turned_at[row])
+            extra = np.unique(np.clip(np.concatenate((at - 1, at)), 0, count - 1))
+            extra = extra[~track.key[extra]]
+        if not screen and ok[row].all() and track.key is not None:
+            keys = track.key.copy()
+            if extra is not None:
+                keys[extra] = True
+            _check_linear_moves(model, track, joints[row], tool_offset_m, ok[row], failed[row], problems[row], keys)
+            _check_joint_moves(model, track, joints[row], offset, ok[row], failed[row], problems[row])
+        solutions.append(TrackSolution(joints[row], ok[row], failed[row], problems[row], extra_keys=extra))
+    return solutions
+
+
+def _turn_flanges(model, seeds, rotations):
+    """_turn_flange for each row of `seeds` (B, 6) and `rotations` (B, 3, 3)."""
+    turn = model.kinematics.forward(np.radians(seeds))[:, :3, :3].swapaxes(-1, -2) @ rotations
+    seeds = seeds.copy()
+    seeds[:, 5] += np.degrees(np.arctan2(turn[:, 1, 0] - turn[:, 0, 1], turn[:, 0, 0] + turn[:, 1, 1]))
+    return seeds
+
+
 def _turn_flange(model, seed, rotation):
     """`seed` with J6 turned by the part of the turn to `rotation` that is about J6's own axis.
     Near J5 = 0° J4 and J6 turn the tool about almost the same axis; solved from the old J6,
@@ -291,6 +384,9 @@ def _waypoint_problem(index, point, values, position_error, angle_error, limits,
         return (f"arm configuration changes at waypoint {index + 1} "
                 f"(J{int(np.argmax(np.abs(values - previous))) + 1} jumps {np.abs(values - previous).max():.0f}°)")
     return None
+
+
+FULL_BATCH = 4  # Generate: once the best candidate fails, the next ones are solved this many at a time.
 
 
 # The pen angles (turn about the pen's own axis) and wrist postures (J5 sign of the
@@ -551,24 +647,73 @@ def solve_track_best(model, track, tool_offset_m, pen_axis, pen_direction, joint
                 candidates.append((wrist_travel_deg(screened.joints), angle, wrist, start, orientation))
         return True
 
-    for angle in angles[::2]:
-        if not screen(angle):
-            return None
+    def screen_all(batch):
+        """screen() for every angle of `batch` at once (the start poses in the same order):
+        the waypoints are solved for all of them in one batch. Without `watch` only: the 3D
+        view follows the search one angle at a time."""
+        if watch is not None:
+            return all(screen(angle) for angle in batch)
+        rows = []
+        for angle in batch:
+            tried.add(angle)
+            trying(angle)
+            orientation = first_orientation(angle)
+            for wrist in wrists:
+                if cancelled():
+                    return False
+                start = _start_pose(model, first, orientation, tool_offset_m, joint_limits,
+                                    [base, SEED_SHOULDER_DEG, SEED_ELBOW_DEG, 0.0, wrist, 0.0])
+                if start is None or any(np.abs(start - other).max() < 1.0 for other in starts):
+                    continue  # Not reachable, or the other wrist seed found the same posture.
+                starts.append(start)
+                rows.append((angle, wrist, start, orientation))
+        if not rows:
+            return True
+        screened = _solve_many(model, track, [row[2] for row in rows], [row[3] for row in rows], *common,
+                                pen_angles=None if along is None else [angles_for(row[0]) for row in rows],
+                                cancelled=cancelled)
+        if screened is None:
+            return False
+        for (angle, wrist, start, orientation), solution in zip(rows, screened):
+            if solution.reachable:
+                candidates.append((wrist_travel_deg(solution.joints), angle, wrist, start, orientation))
+        return True
+
+    if not screen_all(angles[::2]):
+        return None
     working = {candidate[1] for candidate in candidates}
-    for index, angle in enumerate(angles):
-        neighbours = (angles[index - 1], angles[(index + 1) % len(angles)])
-        if angle not in tried and working.intersection(neighbours) and not screen(angle):
-            return None
+    if not screen_all([angle for index, angle in enumerate(angles) if angle not in tried and
+                       working.intersection((angles[index - 1], angles[(index + 1) % len(angles)]))]):
+        return None
     candidates.sort(key=lambda candidate: candidate[:2])
     collision_failure = None  # The best solution that only the check failed: the most useful report.
     unchecked = None  # Its marks before its check, which stopped at the first collision.
-    for travel, angle, wrist, start, orientation in candidates:
+    solved = {}  # Candidates solved ahead, in a batch.
+
+    def full(number):
+        """Candidate `number` solved in full: the best alone; once it fails, the next
+        FULL_BATCH together (without `watch`): a batch takes little longer than one of them."""
+        if number not in solved:
+            travel, angle, wrist, start, orientation = candidates[number]
+            if number == 0 or watch is not None:
+                return solve_track(*arguments, start, *common, cancelled=cancelled, progress=progress,
+                                   orientation=orientation, fail_fast=True, watch=points("solve", angle, wrist),
+                                   pen_angles=angles_for(angle))
+            group = list(range(number, min(number + FULL_BATCH, len(candidates))))
+            rows = [candidates[n] for n in group]
+            solutions = _solve_many(model, track, [row[3] for row in rows], [row[4] for row in rows], *common,
+                                    pen_angles=None if along is None else [angles_for(row[1]) for row in rows],
+                                    cancelled=cancelled, screen=False, progress=progress)
+            if solutions is None:
+                return None
+            solved.update(zip(group, solutions))
+        return solved.pop(number)
+
+    for number, (travel, angle, wrist, start, orientation) in enumerate(candidates):
         if cancelled():
             return None
         notify("start", stage="solve", angle=angle, wrist=wrist, joints=start)
-        solution = mark(solve_track(*arguments, start, *common, cancelled=cancelled, progress=progress,
-                                    orientation=orientation, fail_fast=True, watch=points("solve", angle, wrist),
-                                    pen_angles=angles_for(angle)))
+        solution = mark(full(number))
         if solution is None:
             return None
         finished("solve", angle, wrist, solution)

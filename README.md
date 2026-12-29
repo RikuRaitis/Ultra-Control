@@ -231,7 +231,7 @@ preferences and are not restored.
     the TCP from Tool. *Paper height* is the paper height as a slider row (the
     same component as the Angles & target rows): its actual value is the pen tip's
     height and ↺ sets it to that height.
-  - **UI Settings** (at the bottom): *Limit speed and acceleration to 20%*, on by default:
+  - **Limits** (at the bottom): *Limit speed and acceleration to 20%*, on by default:
     Draw speed, Travel speed and Acceleration and their sliders end at 20% of the robot's
     maximum. Off allows 100%.
   - **2D view:** the **3D / 2D** switch in the view's top-left corner sets the camera.

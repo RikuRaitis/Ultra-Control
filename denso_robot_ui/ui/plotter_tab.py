@@ -453,7 +453,7 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
         self.forms.append(speed_form)
         self.speed_units.setCurrentIndex(max(0, self.speed_units.findData(
             getattr(config, "PLOTTER_SPEED_UNITS", "mm/s"))))
-        # UI Settings (user, 2026-12-18): speed and acceleration at most SPEED_LIMIT_PERCENT, on
+        # Limits (user, 2026-12-18): speed and acceleration at most SPEED_LIMIT_PERCENT, on
         # by default; the fields and their sliders end there.
         self.speed_limit = QCheckBox(self.tr("Limit speed and acceleration to {limit:g}%").format(
             limit=SPEED_LIMIT_PERCENT))
@@ -681,12 +681,12 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
         # scrolls it (ScrollTabs: up and down only, its minimum width from the page).
         toolpath_box = QGroupBox(self.tr("Toolpath")); QVBoxLayout(toolpath_box).addWidget(run_box)
         toolpath_box.layout().setContentsMargins(0, 0, 0, 0)
-        ui_box = self._build_ui_settings()
-        for box in (file_box, cal_box, toolpath_box, paper_box, pen_box, ui_box):
+        limits_box = self._build_limits()
+        for box in (file_box, cal_box, toolpath_box, paper_box, pen_box, limits_box):
             layout.addWidget(box)
         layout.addStretch()
         self.page_boxes = {"drawing": file_box, "calibration": cal_box, "toolpath": toolpath_box,
-                           "paper": paper_box, "pen": pen_box, "ui": ui_box}
+                           "paper": paper_box, "pen": pen_box, "limits": limits_box}
         self.continuous.toggled.connect(lambda *_: self._update_buttons())
         for widget in (self.draw_speed, self.travel_speed, self.plot_acceleration):
             widget.valueChanged.connect(lambda *_: self.show_moves() if self.solution is not None else None)
@@ -1044,9 +1044,9 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
         self.forms.append(form)
         return box
 
-    def _build_ui_settings(self):
-        """UI Settings (user, 2026-12-18), at the bottom of the page: limits on the fields."""
-        box = QGroupBox(self.tr("UI Settings")); grid = QGridLayout(box)
+    def _build_limits(self):
+        """Limits (user, 2026-12-18), at the bottom of the page: limits on the fields."""
+        box = QGroupBox(self.tr("Limits")); grid = QGridLayout(box)
         form = SettingsForm(grid, tags=False)
         form.add(None, self.speed_limit, "speed_limit")
         self.forms.append(form)

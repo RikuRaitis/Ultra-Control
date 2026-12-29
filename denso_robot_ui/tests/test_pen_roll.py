@@ -50,7 +50,11 @@ class PenAngleTests(unittest.TestCase):
 
         def start_pose(model, point, orientation, *args):
             return np.array([0.0, 0.0, 90.0, 0.0, -60.0, angle_of(orientation)])
+        def solve_many(model, track, starts, orientations, *args, screen=True, **kwargs):  # Row by row: the fake.
+            return [solver(model, track, start, orientation=orientation, screen=screen)
+                    for start, orientation in zip(starts, orientations)]
         with patch.object(solve_module, "solve_track", solver), \
+                patch.object(solve_module, "_solve_many", solve_many), \
                 patch.object(solve_module, "_start_pose", start_pose):
             solution = solve_track_best(None, track, None, 0, (0.0, 0.0, -1.0), None,
                                         angles=ANGLES, wrists=(-60.0,), **kwargs)
@@ -145,6 +149,60 @@ class PenTurnTests(unittest.TestCase):
         for axis in (0, 1, 2):
             for angle in (0.0, 75.0, 330.0):
                 self.assertAlmostEqual(pen_angle_deg(pen_orientation(axis, down, angle), axis, down), angle, places=6)
+
+
+class BatchedScreenTests(unittest.TestCase):
+    """Generate screens every pen angle and wrist in one batch, and solves the candidates after
+    the best in batches (10.1 #26): row by row the same result as one at a time."""
+
+    @classmethod
+    def setUpClass(cls):
+        from pathlib import Path
+        from denso_robot_ui.ui.robot_model import VP6242Model
+        cls.model = VP6242Model(Path(__file__).resolve().parents[1] / "model" / "vp6242.urdf")
+
+    def check(self, along, screen=True):
+        from denso_robot_ui.plotter.solve import (_solve_many, _start_pose, along_line_track, solve_track,
+                                                  SEED_ELBOW_DEG, SEED_SHOULDER_DEG)
+        from denso_robot_ui.plotter.track import build_track
+        down, offset = np.array([0.0, 0.0, -1.0]), np.array([0.12, 0.0, 0.0])  # Pen along tool X.
+        limits = {"J1": (-160.0, 160.0), "J2": (-120.0, 120.0), "J3": (19.0, 160.0), "J4": (-160.0, 160.0),
+                  "J5": (-120.0, 120.0), "J6": (-360.0, 360.0)}
+        strokes = [np.array([(260 + 40 * np.cos(t), 40 * np.sin(t), 20.0) for t in np.linspace(0, 3.0, 30)]),
+                   np.array([(330.0, -30.0, 20.0), (350.0, 30.0, 20.0)])]
+        track = build_track(strokes, np.array([0.0, 0.0, 1.0]), 5.0, 5.0)
+        if along:
+            track = along_line_track(track, 0, down, 30.0)
+        rows = []
+        for angle in (0.0, 45.0, 90.0, 135.0, 180.0, 225.0, 270.0, 315.0):
+            orientation = pen_orientation(0, down, angle + (track.pen_angle[0] if along else 0.0))
+            for wrist in (60.0, -60.0):
+                start = _start_pose(self.model, track.points[0], orientation, offset, limits,
+                                    [0.0, SEED_SHOULDER_DEG, SEED_ELBOW_DEG, 0.0, wrist, 0.0])
+                if start is not None:
+                    rows.append((angle, start, orientation))
+        angles = [angle + track.pen_angle if along else None for angle, _, _ in rows]
+        batched = _solve_many(self.model, track, [r[1] for r in rows], [r[2] for r in rows], offset, 0, down,
+                               limits, pen_angles=angles if along else None, screen=screen)
+        self.assertGreater(sum(s.reachable for s in batched), 0)
+        self.assertGreater(sum(not s.reachable for s in batched), 0)  # Both kinds compared.
+        for (angle, start, orientation), pens, one in zip(rows, angles, batched):
+            alone = solve_track(self.model, track, start, offset, 0, down, limits, orientation=orientation,
+                                screen=screen, fail_fast=not screen, pen_angles=pens)
+            np.testing.assert_allclose(one.joints, alone.joints, atol=1e-9)
+            np.testing.assert_array_equal(one.ok, alone.ok)
+            np.testing.assert_array_equal(one.failed, alone.failed)
+            self.assertEqual(one.problems, alone.problems)
+
+    def test_one_pen_angle_per_row(self):
+        self.check(along=False)
+
+    def test_pen_angle_along_the_line(self):
+        self.check(along=True)
+
+    def test_full_solves(self):  # The candidates after the best (FULL_BATCH), solved in full.
+        self.check(along=False, screen=False)
+        self.check(along=True, screen=False)
 
 
 class BalancedCornerTurnTests(unittest.TestCase):
