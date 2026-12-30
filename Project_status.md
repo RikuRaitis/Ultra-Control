@@ -300,6 +300,7 @@ Prepared in advance so a session with the controller can start straight away. Dr
 | `T24_many_curves.svg` | 24 short S-curves, then a 100 mm wave | 25 Move S |
 | `T26_reach.svg` | 100 mm line, 80 mm circle, 100 mm wave across the edge of reach | L, C, S, each cut where the reach ends |
 | `T28_curve_corners.svg` | Curve → curve corners of 0, 45, 90, 135° | Free curves, split or not (`--split-curve`) |
+| `T29_surface.svg` | 40 mm square, 30 mm circle, S-curve, on a taught surface | L, C, S, the pen perpendicular to the surface |
 
 ### 11.2 What the robot sessions established (2026-12-11 to 2026-12-18)
 
@@ -343,6 +344,11 @@ Dropped: T16 the pen as the controller's tool; tests at 50–100% speed; T3, T5,
 ### 11.5 Later tests (not in a session yet)
 
 - #32: P9 / P10 again with two pen colours, if one is found.
+- **T29 Surface** (Surface tab, 2026-12-30). Script: `py -3 -X utf8 -m denso_robot_ui.tools.robot_surface_check --tool HorizontalHolder --surface "Surface A"` (dry run; `--go` moves). Dry run checked with `--mock` and a typed 5° surface (`--points`): all checks pass.
+  - **Setup (You, about 10 minutes):** mm paper taped on a flat board, the board raised about 15 mm at one end (5–10° tilt) within reach near x 260, y 0. In the app: Surface tab, Add surface; jog the pen tip onto 4 corners of the paper (Pen Z steps until it just touches) and *Add from pen tip* at each; the fit should say flatness under 0.5 mm. Raise the pen 50 mm, close the app.
+  - **Step 1 (Claude, dry run, 1 min):** plane, point visits and plot planned and checked; nothing moves.
+  - **Step 2 (Claude, `--go`, about 3 min):** the pen hovers 5 mm over each point, 3 s each (you: measure the gap, should be 5 mm at every point), then plots T29 5 mm above the surface. Then `--go --lift 0 --no-points` draws it.
+  - **Measures:** gap at each point (taught points and plane right); drawing on paper: square 40 mm a side, circle 30 mm, line weight even everywhere (pen perpendicular, same pressure on the slope). **Photo:** yes, from straight above the board.
 
 ## 12. Agents
 

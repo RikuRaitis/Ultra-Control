@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="50mm" height="50mm" viewBox="0 0 50 50">
+<!-- T29: on a surface (Surface tab). A 40 mm square (Move L), a 30 mm circle (Move C) and an
+     S-curve (Move S): the pen stays perpendicular to the surface and the lines keep their size on it. -->
+<g fill="none" stroke="black" stroke-width="0.3">
+<rect x="5" y="5" width="40" height="40"/>
+<circle cx="25" cy="25" r="15"/>
+<path d="M 12 25 C 18 12, 22 12, 25 25 S 32 38, 38 25"/>
+</g>
+</svg>

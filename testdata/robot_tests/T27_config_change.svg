@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="200mm" height="60mm" viewBox="0 0 200 60">
+<!-- T27: two 40 mm lines 180 mm apart. Placed at x 230 (rotation 0) with VerticalHolder they lie at
+     x 140 and x 320, either side of the circle where J5 is 0 (about 210 mm from the robot's axis):
+     each needs the other wrist. Lift pen to change arm configuration draws both, with one joint move
+     between them; without it only one is drawn (Skip unreachable lines). -->
+<g fill="none" stroke="black" stroke-width="0.3">
+<path d="M 10 10 L 10 50"/>
+<path d="M 190 50 L 190 10"/>
+</g>
+</svg>

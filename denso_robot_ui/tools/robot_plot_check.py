@@ -62,12 +62,13 @@ J5_MARGIN_DEG = 2.0   # Closer to 0° than this, the report warns (wrist singula
 KINDS = {"linear": "L", "arc": "C", "spline": "S"}
 
 
-def lowest_points(window, plan, joints):
+def lowest_points(window, plan, joints, plane=None):
     """Lowest pen tip and flange Z (mm) along the plan, each move sampled from the previous
     target (a joint move in joint space, where the pen does not go straight; the others along the
     flange's straight line, an arc or curve by its chord: same heights), and for the way to the
     start (the moves before the first drawing move). "box": the tool's lowest point (Tool tab:
-    its 3D parts or the tool box); inf without a tool."""
+    its 3D parts or the tool box); inf without a tool. With `plane` (a surface's Plane), heights
+    are distances above that plane, along its normal, instead of Z."""
     from denso_robot_ui.ui.motion_preview import _linear_frames
     view = window.robot_view
     model, offset = view.model, view.tool_offset
@@ -77,6 +78,12 @@ def lowest_points(window, plan, joints):
            "start_box": np.inf, "start_moves": []}
     start = True
     previous = np.asarray(joints[:6], float)
+
+    def height(points_m):
+        if plane is None:
+            return points_m[..., 2] * 1000.0
+        return (points_m * 1000.0 - plane.centre) @ plane.normal
+
     for move in plan:
         target = np.asarray(move.joints[:6], float)
         start = start and not move.drawing
@@ -85,10 +92,10 @@ def lowest_points(window, plan, joints):
         else:
             q = np.radians(_linear_frames(model, previous, target)[0])
         poses = model.kinematics.forward(q, None)
-        flange = poses[:, 2, 3] * 1000.0
-        tip = model.kinematics.forward(q, offset)[:, 2, 3] * 1000.0
+        flange = height(poses[:, :3, 3])
+        tip = height(model.kinematics.forward(q, offset)[:, :3, 3])
         box = (np.inf if corners is None else
-               float((np.einsum("nj,cj->nc", poses[:, 2, :3], corners) + poses[:, 2, 3:4]).min() * 1000.0))
+               float(height(np.einsum("nij,cj->nci", poses[:, :3, :3], corners) + poses[:, None, :3, 3]).min()))
         low["tip"], low["flange"] = min(low["tip"], tip.min()), min(low["flange"], flange.min())
         low["box"] = min(low["box"], box)
         if start:
