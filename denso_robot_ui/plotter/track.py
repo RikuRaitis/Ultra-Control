@@ -83,8 +83,29 @@ def _order(starts, ends, start=None):
     return ordered
 
 
-def order_strokes(strokes, start=None):
-    """Greedy nearest-neighbour order (strokes may be reversed) to shorten pen-up travel."""
+def _grouped_order(starts, ends, groups=None):
+    """_order within each group (a workspace object), the groups one after another in their
+    number's order (the workspace list); one group without `groups`."""
+    if groups is None or len(set(groups)) < 2:
+        return _order(starts, ends)
+    groups = np.asarray(groups)
+    starts, ends = np.asarray(starts, dtype=float), np.asarray(ends, dtype=float)
+    ordered, position = [], None
+    for group in sorted(set(groups.tolist())):
+        members = np.flatnonzero(groups == group)
+        for index, flipped in _order(starts[members], ends[members], position):
+            ordered.append((int(members[index]), flipped))
+        last, flipped = ordered[-1]
+        position = starts[last] if flipped else ends[last]
+    return ordered
+
+
+def order_strokes(strokes, start=None, groups=None):
+    """Greedy nearest-neighbour order (strokes may be reversed) to shorten pen-up travel; with
+    `groups`, group by group (_grouped_order)."""
+    if groups is not None and start is None:
+        order = _grouped_order([s[0] for s in strokes], [s[-1] for s in strokes], groups)
+        return [strokes[i][::-1] if flipped else strokes[i] for i, flipped in order]
     order = _order([s[0] for s in strokes], [s[-1] for s in strokes], start)
     return [strokes[i][::-1] if flipped else strokes[i] for i, flipped in order]
 
@@ -601,7 +622,7 @@ def corners(stroke, corner_deg, window=CORNER_WINDOW_MM):
 def build_track(strokes3d, normal, start_lift_mm, travel_lift_mm,
                 draw_step=DRAW_STEP_MM, travel_step=TRAVEL_STEP_MM, tolerance=SIMPLIFY_MM, arcs=False,
                 splines=False, corner_deg=MAX_BLEND_CORNER_DEG, paths3d=None, arc_moves=True,
-                line_moves=True, pieces=None, end_lift_mm=None):
+                line_moves=True, pieces=None, end_lift_mm=None, groups=None):
     """Pen track: approach from `start_lift_mm` above the first point, draw each stroke,
     lift `travel_lift_mm` between strokes and retreat `start_lift_mm` at the end.
 
@@ -632,6 +653,9 @@ def build_track(strokes3d, normal, start_lift_mm, travel_lift_mm,
     with a waypoint at least every millimetre. `end_lift_mm`: the last lift, if not the start's. A piece with "joint" (Lift pen to change
     arm configuration) is reached by one joint move (Move P) to above its start, in the arm
     configuration of its "seed" joints, as high as each side rises straight ("rise"), and coming down.
+
+    `groups` (Workspace): the object index of each stroke (of each path with `paths3d`); the objects
+    are drawn one after another in index order, each in its own short order. Not with `pieces`.
     """
     normal = np.asarray(normal, dtype=float) / np.linalg.norm(normal)
     exact = splines and paths3d is not None and len(paths3d) > 0
@@ -639,11 +663,11 @@ def build_track(strokes3d, normal, start_lift_mm, travel_lift_mm,
         ordered_paths = paths3d
         ordered = [np.asarray(s, dtype=float) for s in strokes3d]
     elif exact:
-        order = _order([p[0][1][0] for p in paths3d], [p[-1][1][-1] for p in paths3d])
+        order = _grouped_order([p[0][1][0] for p in paths3d], [p[-1][1][-1] for p in paths3d], groups)
         ordered_paths = [_reverse_path(paths3d[i]) if flipped else paths3d[i] for i, flipped in order]
         ordered = [np.vstack([points for _, points in path]) for path in ordered_paths]
     else:
-        ordered = order_strokes([np.asarray(s, dtype=float) for s in strokes3d])
+        ordered = order_strokes([np.asarray(s, dtype=float) for s in strokes3d], groups=groups)
     turning = [piece is not None and len({angle for _, angle in piece["angles"]}) > 1
                for piece in (pieces or [None] * len(ordered))]
     if exact:
@@ -877,6 +901,16 @@ def _distinct_joints(rows):
     return [row.tolist() for row in kept]
 
 
+def _tiny_arc(start, via, end):
+    """An arc whose via joints are within MIN_MOVE_DEG of its start or end in every joint: the
+    robot refuses a via at its start ("Target is already at the current position"; robot plot
+    2026-12-30 stopped at a 33% frog's tiny arc). It goes as a line: so short an arc is straight
+    to far under the pen's width."""
+    via = np.asarray(via, float)
+    return bool(np.abs(via - np.asarray(start, float)).max() < MIN_MOVE_DEG
+                or np.abs(np.asarray(end, float) - via).max() < MIN_MOVE_DEG)
+
+
 def _spline_moves(solution, start, end, label):
     """Free curve moves through waypoints start..end, split evenly when longer than
     MAX_SPLINE_POINTS waypoints."""
@@ -960,7 +994,7 @@ def robot_moves(track, solution, continuous=False, max_corner_deg=MAX_BLEND_CORN
             for piece in pieces[:-1]:
                 piece.blend = True  # Split free curves flow into each other.
             moves.extend(pieces)
-        elif via >= 0:
+        elif via >= 0 and not _tiny_arc(moves[-1].joints, solution.joints[via], joints):
             moves.append(RobotMove(joints.tolist(), "arc", label, int(index),
                                    via=solution.joints[via].tolist(), via_index=via, drawing=drawing))
         else:

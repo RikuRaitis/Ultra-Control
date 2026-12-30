@@ -99,7 +99,7 @@ GROUPS = (
         _line("reach", "Reach limit", "#ff8c40", 0.7, 1.5, "Where the loaded tool's pen tip reaches the paper "
                                                             "(Tool tab: Reach limit; the tool folder's reach.svg). A guide "
                                                             "only: Generate checks every drawing."),
-        _line("outline", "Paper outline", "#8cff73", 0.35, 1.0, "The placed drawing's bounding rectangle."),
+        _line("outline", "Paper outline", "#8cff73", 0.35, 1.0, "The selected workspace object's bounding rectangle (the others' are thin grey)."),
         _line("drawing_line", "Line", "#66ff4d", 0.95, 2.0, "Straight lines in the SVG / DXF.", "dual"),
         _line("drawing_arc", "Arc", "#1ad9c4", 0.95, 2.0, "Circular arcs in the SVG / DXF.", "dual"),
         _line("drawing_curve", "Curve", "#7a9cff", 0.95, 2.0, "Other curves in the SVG / DXF (Béziers, ellipses, "

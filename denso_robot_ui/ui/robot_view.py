@@ -30,6 +30,7 @@ POINT_COLOR = (1.0, 0.62, 0.1, 1.0)
 POINT_UNREACHABLE_COLOR = (1.0, 0.25, 0.25, 1.0)
 POINT_PATH_COLOR = (1.0, 0.45, 0.85, 0.9)
 DRAWING_OUTLINE_COLOR = (0.55, 1.0, 0.45, 0.35)
+OBJECT_OUTLINE_COLOR = (0.75, 0.78, 0.82, 0.45)  # Workspace objects that are not selected: thin grey.
 TRACK_DOWN_COLOR = (1.0, 0.85, 0.2, 1.0)
 TRACK_UP_COLOR = (0.6, 0.65, 0.7, 0.7)
 SIM_TRAIL_COLOR = (0.7, 0.45, 1.0, 1.0)  # Purple: unlike the free-curve blue.
@@ -258,6 +259,7 @@ class RobotView(QWidget):
         self.plotter_items = {}
         for key, color, width, mode in (
                 ("outline", DRAWING_OUTLINE_COLOR, 1, "line_strip"),
+                ("outlines", OBJECT_OUTLINE_COLOR, 1, "lines"),  # Workspace objects not selected.
                 ("paper", DRAWING_OUTLINE_COLOR, 1, "line_strip"),
                 ("reach", DRAWING_OUTLINE_COLOR, 1, "line_strip"),
                 ("track_up", TRACK_UP_COLOR, 1, "lines"),
@@ -658,7 +660,7 @@ class RobotView(QWidget):
         if data_mm is None or len(data_mm) == 0:
             item.setVisible(False)
             return
-        if key in ("track_up", "track_down", "sim_trail", "skipped", "pen_estimate"):
+        if key in ("track_up", "track_down", "sim_trail", "skipped", "pen_estimate", "outlines"):
             positions = self._line_pairs(data_mm)
         else:
             positions = np.asarray(data_mm, dtype=float).reshape(-1, 3) / 1000.0
@@ -770,9 +772,11 @@ class RobotView(QWidget):
     def fit_2d(self):
         """Look straight down at the paper outline (or the work area without a drawing) and fill the view."""
         outline = self.__dict__.get("_plotter_data", {}).get("outline")
+        others = self.__dict__.get("_plotter_data", {}).get("outlines") or []  # Every workspace object fits.
         azimuth = 180.0  # No drawing: robot X up.
         if outline is not None and len(outline) >= 4:
-            points = np.asarray(outline, dtype=float).reshape(-1, 3) / 1000.0
+            points = np.vstack([np.asarray(outline, dtype=float).reshape(-1, 3)]
+                               + [np.asarray(o, dtype=float).reshape(-1, 3) for o in others]) / 1000.0
             # The drawing's own X (the outline's first side) runs to the right, as in the file.
             side = points[1, :2] - points[0, :2]
             if np.linalg.norm(side) > 1e-9:

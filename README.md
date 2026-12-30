@@ -218,14 +218,23 @@ preferences and are not restored.
   estimate of the tool-head path between consecutive points for the selected path type:
   a curve for Joint, and for Linear a straight flange line (the TCP follows it with
   the tool offset). *Show points and path* toggles them (saved as `SHOW_POINTS`).
-- **Plotter** tab: load an SVG or DXF line drawing (read with the `svgelements` and `ezdxf`
-  libraries; DXF may be ASCII or binary). Lines, curves, arcs and DXF blocks are read; text,
-  fills, images, hatches, dimensions and hidden DXF layers are skipped and listed. The
-  drawing itself is stored in `settings.json` (`PLOTTER_DRAWING`, up to 5 MB), so it comes
-  back at startup even if the file is moved. The tab has these sections:
-  - **Placement**: the drawing centre X/Y, its *Rotation* on the paper and *Scale*, or in
-    the 3D view **Shift + drag** (move), **Shift + right-drag** (rotate) and **Shift +
-    wheel** (scale). Lower the pen onto the paper and press *Touch off*: it
+- **Plotter** tab: plot SVG or DXF line drawings and texts (read with the `svgelements` and
+  `ezdxf` libraries; DXF may be ASCII or binary). Lines, curves, arcs and DXF blocks are read;
+  text, fills, images, hatches, dimensions and hidden DXF layers are skipped and listed. The
+  tab has these sections:
+  - **Workspace**: the objects to plot, in plot order, all with the same settings. **Add
+    drawing…** adds an SVG or DXF file beside the selected object; texts come from the Text
+    plotting tab. **Delete**, **Up** / **Down** (plot order) and **Edit text** act on the
+    selected object; **Open workspace…** / **Save workspace…** read and write a
+    `*.workspace.json` file (the objects with their files' contents, their placements, paper
+    height and tilt; not the plot settings). The workspace is also kept in `settings.json`
+    (`PLOTTER_WORKSPACE`; files over 5 MB by path only), so it comes back at startup.
+  - **Placement**: the selected object's centre X/Y, its *Rotation* on the paper and *Scale*.
+    In the 3D or 2D view: **click** an object to select it (empty space: none), **Shift +
+    drag** moves the object under the cursor, **Shift + right-drag** rotates it, **Shift +
+    wheel** scales it, **Del** deletes the selected object, **Ctrl+Z** brings it back and
+    **Esc** clears the selection. Paper height and Tilt are the whole workspace's (Tilt
+    turns it about the paper sheet's centre). Lower the pen onto the paper and press *Touch off*: it
     sets the paper height from the TCP (live robot when connected, otherwise the
     target) and the pen axis to the tool axis that points into the paper. The pen tip is
     the TCP from Tool. *Paper height* is the paper height as a slider row (the
@@ -414,8 +423,12 @@ preferences and are not restored.
   preview under the editor shows the pen's exact strokes and the text's size. Single-line
   fonts (Sans, Serif, Script, Cursive, Gothic: the Hershey fonts, drawn stroke by stroke)
   suit most text; *Outline font* traces one of the computer's fonts, both edges of every
-  stroke, for large headings. **Send to Plotter** loads the text as the Plotter's drawing
-  (`Text.svg`); place it, Generate and plot it there. **Save as SVG** saves the strokes.
+  stroke, for large headings. **Fill** (outline fonts) puts a pattern inside the selected
+  letters: Hatch, Cross-hatch, Wave, Circles or Solid, with *Spacing*, *Angle* and *Inset* (how far inside the outline the fill's lines end; 0 by default, up to the outline); the pen
+  draws each letter's fill first, then its outline. Fill makes the plot several times longer.
+  **Add to workspace** adds the text to the Plotter's workspace as an object; place it,
+  Generate and plot it there. **Edit text** (Plotter tab) opens a text object here again,
+  and **Update in workspace** changes it in its place. **Save as SVG** saves the strokes.
   The text is saved in settings (`TEXT_PLOT`).
 - **Test** tab (experimental): tries DENSO free-curve motion (`Move S`) on the RC7 and
   compares it with the Plotter's chain of linear moves (`@P` pass motion) on a small

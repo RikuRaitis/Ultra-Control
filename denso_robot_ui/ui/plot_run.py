@@ -163,7 +163,7 @@ class PlotRunMixin:
         """Moves from `from_joints` to the start move `start`: straight up, across at a safe
         height, straight down (plotter/start_path.py), so the pen never sweeps below the
         paper as one joint move can. Raises NoSafeStart."""
-        placement = self.placement()
+        placement = self.frame()  # The paper plane.
         legs = start_moves(self.view.model, self.view.tool_offset, from_joints, start.joints, placement.normal(),
                            (placement.x, placement.y, placement.z), dict(config.JOINT_LIMITS),
                            self.start_lift.value(), self.window.tool_points_mm())
@@ -400,7 +400,8 @@ class PlotRunMixin:
 
             draw, travel, accel = self.speeds_mm_s()
             info = {
-                "result": result, "drawing": self.file_path, "started": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "result": result, "drawing": self.plot_name(),
+                "objects": [{"name": o.name, **o.placement()} for o in self.objects], "started": time.strftime("%Y-%m-%d %H:%M:%S"),
                 "measured_wall_s": round(time.monotonic() - started, 3),
                 "estimate_s": round(self.timeline.total_s, 3),
                 "note": "estimate_s excludes the move to the start position; feedback t starts at Plot.",
@@ -414,12 +415,12 @@ class PlotRunMixin:
                 "corner_rounding_every_join": self.corner_pass_value()[1],
                 "sharp_corner_deg": self.sharp_corner.value(),
                 "split_curve_deg": self.split_curve.value(),
-                "placement": self.placement().as_dict(),
+                "placement": self.frame().as_dict(),  # The paper plane; each object's own above.
                 "pen_angle_deg": getattr(self.solution, "pen_angle_deg", None),
                 "moves": [{"label": m.label, "path": m.path, "blend": bool(m.blend), "pass": pass_text(m.blend),
                            "share": None if shares is None else shares[i]} for i, m in enumerate(moves)],
             }
-            folder = save_recording(recording_folder(LOG_DIR / "plots", self.file_path), samples, started,
+            folder = save_recording(recording_folder(LOG_DIR / "plots", self.plot_name()), samples, started,
                                     tip_of, self.display, down, planned, info)
             LOG.info("Plot feedback saved: %s (%d samples)", folder, len(samples))
         except Exception:

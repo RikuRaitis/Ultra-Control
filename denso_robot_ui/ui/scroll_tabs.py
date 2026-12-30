@@ -1,10 +1,23 @@
 """Tabs whose pages scroll on their own: the tab bar stays in view and only a page that is
 taller than the space scrolls. Pages never scroll sideways; each page's minimum width
-sets the panel's minimum width. A page may have a footer that stays in view under it."""
+sets the panel's minimum width. A page may have a footer that stays in view under it.
+
+The tab titles wrap onto more rows when the panel is narrow (user, 2026-12-30: no scroll buttons
+beside the titles). Qt's QTabBar has one row only, so it stays hidden and keeps the tabs, their
+order and the current tab; TabTitles shows them as buttons in a FlowLayout above the pages."""
 from __future__ import annotations
 
 from PySide6.QtCore import QSize, Qt
-from PySide6.QtWidgets import QFrame, QScrollArea, QTabWidget, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QButtonGroup, QFrame, QScrollArea, QTabWidget, QToolButton, QVBoxLayout, QWidget
+
+from .flow_layout import FlowLayout
+
+TITLE_STYLE = """
+QToolButton { border: 1px solid palette(mid); border-bottom: none; border-top-left-radius: 4px;
+              border-top-right-radius: 4px; padding: 4px 10px; background: palette(button); }
+QToolButton:hover:!checked { background: palette(midlight); }
+QToolButton:checked { background: palette(highlight); color: palette(highlighted-text); }
+"""
 
 
 class PageScroll(QScrollArea):
@@ -37,13 +50,67 @@ class PageHolder(QWidget):
         layout.addWidget(footer)
 
 
+class TabTitles(QWidget):
+    """The tab titles of a QTabWidget as buttons that wrap onto more rows."""
+
+    def __init__(self, tabs):
+        super().__init__()
+        self.tabs = tabs
+        self.setStyleSheet(TITLE_STYLE)
+        self.flow = FlowLayout(self, spacing=2, row_spacing=2)
+        self.group = QButtonGroup(self)
+        self.group.setExclusive(True)
+        self.group.idClicked.connect(tabs.setCurrentIndex)
+        tabs.currentChanged.connect(self._show_current)
+        tabs.tabBar().tabMoved.connect(lambda *_: self.rebuild())
+
+    def buttons(self):
+        return self.group.buttons()
+
+    def rebuild(self):
+        for button in self.group.buttons():
+            self.group.removeButton(button)
+            self.flow.removeWidget(button)
+            button.deleteLater()
+        for index in range(self.tabs.count()):
+            button = QToolButton()
+            button.setText(self.tabs.tabText(index))  # "&&" shows one "&", as on the tab bar.
+            button.setCheckable(True)
+            button.setToolTip(self.tabs.tabToolTip(index))
+            button.setAccessibleName(button.text().replace("&&", "&"))
+            button.setFocusPolicy(Qt.TabFocus)
+            self.group.addButton(button, index)
+            self.flow.addWidget(button)
+        self._show_current(self.tabs.currentIndex())
+        self.updateGeometry()
+
+    def _show_current(self, index):
+        button = self.group.button(index)
+        if button is not None:
+            button.setChecked(True)
+
+
 class ScrollTabs(QTabWidget):
     """QTabWidget that wraps each page in a PageScroll (with `footer`, a PageHolder).
     widget(), currentWidget(), indexOf() and setCurrentWidget() work with the pages
-    themselves; scroll_area() gives the PageScroll."""
+    themselves; scroll_area() gives the PageScroll. Put `titles` (TabTitles) above it: the
+    QTabBar is hidden."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.tabBar().hide()
+        self.titles = TabTitles(self)
 
     def addTab(self, page, title, footer=None):
         return super().addTab(PageScroll(page) if footer is None else PageHolder(page, footer), title)
+
+    def tabInserted(self, index):
+        super().tabInserted(index)
+        self.titles.rebuild()
+
+    def tabRemoved(self, index):
+        super().tabRemoved(index)
+        self.titles.rebuild()
 
     def _page(self, holder):
         if isinstance(holder, PageHolder):

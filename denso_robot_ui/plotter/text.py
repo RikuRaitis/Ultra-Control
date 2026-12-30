@@ -3,7 +3,8 @@ SVG drawing for the Plotter.
 
 Single-line fonts are the Hershey fonts (fonts/hershey; hershey.txt has their notice): the pen
 draws each stroke once. Outline fonts are the computer's own fonts, traced around each letter
-(for large text). Sizes are cap heights in mm: the height of a capital H.
+(for large text), optionally filled with a pattern letter by letter (text_fill.py). Sizes are cap
+heights in mm: the height of a capital H.
 """
 from __future__ import annotations
 
@@ -13,6 +14,8 @@ from pathlib import Path
 import math
 
 import numpy as np
+
+from .text_fill import FILL_INSET_MM, FILLS, fill_strokes
 
 FONT_DIR = Path(__file__).resolve().parents[1] / "fonts" / "hershey"
 # Single-line families: (regular, bold, italic, bold italic) font files; None: the regular one,
@@ -42,6 +45,10 @@ class Run:
     size_mm: float = 10.0
     bold: bool = False
     italic: bool = False
+    fill: str = "none"  # Outline fonts: a FILLS pattern inside each letter.
+    fill_spacing_mm: float = 1.0
+    fill_angle_deg: float = 45.0
+    fill_inset_mm: float = FILL_INSET_MM  # Fill lines end this far inside the outline.
 
 
 @dataclass
@@ -159,26 +166,57 @@ def _single_line_run(run):
     return strokes, x, missing
 
 
-def _outline_run(run):
-    """As _single_line_run, for a computer font: each letter's outline as closed lines (Qt)."""
-    from PySide6.QtGui import QFont, QFontMetricsF, QPainterPath, QTransform
-    font = QFont(run.family[len(OUTLINE):])
+def _outline_font(family, bold, italic):
+    from PySide6.QtGui import QFont, QFontMetricsF
+    font = QFont(family[len(OUTLINE):])
     font.setPixelSize(200)  # Large, then scaled: the outlines keep their detail.
-    font.setBold(run.bold)
-    font.setItalic(run.italic)
+    font.setBold(bold)
+    font.setItalic(italic)
     metrics = QFontMetricsF(font)
-    cap = metrics.capHeight() or metrics.ascent() * 0.7
-    scale = run.size_mm / cap
+    return font, metrics, metrics.capHeight() or metrics.ascent() * 0.7
+
+
+def _outlines(font, scale, text, x=0.0):
+    """Closed outlines (mm, y up) of text written at x (font pixels)."""
+    from PySide6.QtGui import QPainterPath, QTransform
     path = QPainterPath()
-    path.addText(0.0, 0.0, font, run.text)
-    strokes = []
+    path.addText(x, 0.0, font, text)
+    out = []
     for polygon in path.toSubpathPolygons(QTransform()):
         points = np.array([(p.x(), p.y()) for p in polygon], float)
         if len(points) > 1:
             if not np.allclose(points[0], points[-1]):
                 points = np.vstack([points, points[:1]])
-            strokes.append(np.column_stack([points[:, 0] * scale, -points[:, 1] * scale]))
-    return strokes, metrics.horizontalAdvance(run.text) * scale, ""
+            out.append(np.column_stack([points[:, 0] * scale, -points[:, 1] * scale]))
+    return out
+
+
+@lru_cache(maxsize=4096)
+def _filled_letter(family, bold, italic, size_mm, char, fill, spacing_mm, angle_deg, inset_mm=FILL_INSET_MM):
+    """One letter at x 0: its fill strokes, then its outline (mm). Cached: the fill takes time."""
+    font, _, cap = _outline_font(family, bold, italic)
+    letter = _outlines(font, size_mm / cap, char)
+    return tuple(fill_strokes(letter, fill, spacing_mm, angle_deg, inset_mm) + letter)
+
+
+def _outline_run(run):
+    """As _single_line_run, for a computer font: each letter's outline as closed lines (Qt); with a
+    fill, letter by letter: each letter's fill first and its outline over the fill's ends."""
+    font, metrics, cap = _outline_font(run.family, run.bold, run.italic)
+    scale = run.size_mm / cap
+    advance = metrics.horizontalAdvance(run.text) * scale
+    if run.fill not in FILLS or run.fill == "none":
+        return _outlines(font, scale, run.text), advance, ""
+    strokes = []
+    for number, char in enumerate(run.text):
+        if char.isspace():
+            continue
+        x = metrics.horizontalAdvance(run.text[:number]) * scale
+        letter = _filled_letter(run.family, run.bold, run.italic, float(run.size_mm), char, run.fill,
+                                float(run.fill_spacing_mm), float(run.fill_angle_deg),
+                                float(run.fill_inset_mm))
+        strokes += [stroke + (x, 0.0) for stroke in letter]
+    return strokes, advance, ""
 
 
 def run_strokes(run):
@@ -244,7 +282,11 @@ def from_settings(saved):
     for entry in saved.get("paragraphs") or []:
         try:
             runs = [Run(str(r["text"]), str(r.get("family", "Sans")), float(r.get("size_mm", 10.0)),
-                        bool(r.get("bold", False)), bool(r.get("italic", False))) for r in entry.get("runs", [])]
+                        bool(r.get("bold", False)), bool(r.get("italic", False)),
+                        r.get("fill", "none") if r.get("fill", "none") in FILLS else "none",
+                        float(r.get("fill_spacing_mm", 1.0)), float(r.get("fill_angle_deg", 45.0)),
+                        max(float(r.get("fill_inset_mm", FILL_INSET_MM)), 0.0))
+                    for r in entry.get("runs", [])]
             paragraphs.append(Paragraph(runs, str(entry.get("align", "left"))))
         except (KeyError, TypeError, ValueError, AttributeError):
             continue

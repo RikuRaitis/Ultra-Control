@@ -133,6 +133,21 @@ class ArcTrackTests(unittest.TestCase):
         self.assertEqual(moves[moves.index(arcs[0]) + 1].path, "arc")
 
 
+    def test_a_tiny_arc_goes_as_a_line(self):
+        """Robot, 2026-12-30: an arc whose via joints were within 0.01° of its start was refused
+        and stopped the plot. Its end was far enough away to be kept."""
+        track = self.track
+        joints = np.arange(len(track.points) * 6, dtype=float).reshape(-1, 6) * 0.01
+        first = int(np.flatnonzero(track.via >= 0)[0])
+        start = int(np.flatnonzero(track.key[:first])[-1])
+        joints[track.via[first]] = joints[start] + 0.005  # The via is on the start.
+        solution = TrackSolution(joints, np.ones(len(joints), bool), np.zeros(len(joints), bool), [])
+        moves = robot_moves(track, solution, continuous=True)
+        move = next(m for m in moves if m.point_index == first)
+        self.assertEqual(move.path, "linear")
+        self.assertIsNone(move.via)
+        self.assertEqual(sum(m.path == "arc" for m in moves), 1)  # The other arc stays an arc.
+
 class FakeRobSlave:
     """RobSlave's command variables: takes a T0 command at once unless `hold` is set."""
 

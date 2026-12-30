@@ -19,6 +19,7 @@ TOP_MAX_DISTANCE = 3.0 / (2 * math.tan(math.radians(TOP_FOV_DEG) / 2))   # About
 DEFAULT_FOV_DEG = 60.0
 TOP_ROTATE_DEG_PER_PX = 0.4   # 2D right-drag: turn per pixel of horizontal movement.
 TOP_SNAP_DEG = 15.0           # 2D right-drag with Ctrl: turn in steps from the fitted angle.
+CLICK_PX = 4  # A press and release this close (pixels) is a click, not a drag.
 OVERLAY_MARGIN = 12  # The 3D / 2D switch and the 2D compass: top right, this far from the edges.
 COMPASS_SIZE, COMPASS_TOP = 44, 62  # 2D: robot X arrow under the 3D / 2D switch (click: refit).
 
@@ -27,7 +28,10 @@ class ScaledGLViewWidget(gl.GLViewWidget):
     """A perspective view with a centimetre reference at the camera centre depth.
 
     With Shift held, mouse events go to `shift_handler(kind, event)` (kind: press,
-    move, release, wheel) instead of the camera, if a handler is set.
+    move, release, wheel) instead of the camera, if a handler is set. A left click without
+    Shift that does not move (CLICK_PX) also goes to `click_handler(event)` (selecting a
+    workspace object), after the camera had the press; keys go to `key_handler(event)`
+    first (Del, Ctrl+Z, Esc), which returns True when it used the key.
 
     With `top_down` set (2D mode), the camera keeps looking straight down: dragging
     with the left or middle button pans so the plane at the view centre follows the
@@ -37,6 +41,8 @@ class ScaledGLViewWidget(gl.GLViewWidget):
     `compass_clicked`.
     """
     shift_handler = None
+    click_handler = None
+    key_handler = None
     show_scale = True  # The scale panel in the lower left corner.
     marker_layers = ()  # MarkerLayer objects painted over the scene.
     top_down = False
@@ -60,6 +66,7 @@ class ScaledGLViewWidget(gl.GLViewWidget):
         return self.shift_handler is not None and bool(ev.modifiers() & Qt.ShiftModifier)
 
     def mousePressEvent(self, ev):
+        self._click_from = ev.position() if ev.button() == Qt.LeftButton and not self._shift(ev) else None
         self._handling = self._shift(ev)
         if self._handling and self.shift_handler("press", ev):
             return
@@ -98,7 +105,16 @@ class ScaledGLViewWidget(gl.GLViewWidget):
             return
         super().mouseMoveEvent(ev)
 
+    def _clicked(self, ev):
+        """A left click that did not move: to click_handler."""
+        start, self._click_from = getattr(self, "_click_from", None), None
+        if start is None or self.click_handler is None or ev.button() != Qt.LeftButton:
+            return
+        if (ev.position() - start).manhattanLength() <= CLICK_PX:
+            self.click_handler(ev)
+
     def mouseReleaseEvent(self, ev):
+        self._clicked(ev)
         if getattr(self, "_handling", False):
             self._handling = False
             self.shift_handler("release", ev)
@@ -120,6 +136,9 @@ class ScaledGLViewWidget(gl.GLViewWidget):
         super().wheelEvent(ev)
 
     def keyPressEvent(self, ev):
+        if self.key_handler is not None and self.key_handler(ev):
+            ev.accept()
+            return
         if self.top_down:  # The arrow keys would orbit the camera away from straight down.
             ev.ignore()
             return

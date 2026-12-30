@@ -1,6 +1,7 @@
 """The "?" button's pop-up over the 3D view: every mouse and key control of the view. The
 controls themselves are in scene_view.py and pyqtgraph's GLViewWidget (3D camera),
-plotter_tab.handle_view_mouse (Shift: drawing and paper sheet) and view_panel.py; keep HELP in step with them."""
+plotter_tab.handle_view_mouse (Shift: paper sheet), workspace_box.py (workspace objects: click, Shift,
+Del, Ctrl+Z, Esc) and view_panel.py; keep HELP in step with them."""
 from __future__ import annotations
 
 from PySide6.QtCore import QPoint, Qt
@@ -28,14 +29,18 @@ HELP = (
         ("Wheel", "Zoom at the cursor"),
         ("Click the X compass or 2D again", "Fit the drawing"),
     )),
-    ("Drawing (3D and 2D, not while simulating)", (
-        ("Shift + left-drag", "Move the drawing"),
-        ("Shift + right-drag", "Rotate the drawing"),
-        ("Shift + wheel", "Scale the drawing"),
+    ("Workspace objects (3D and 2D, not while simulating or plotting)", (
+        ("Click an object", "Select it (empty space: none)"),
+        ("Shift + left-drag on an object", "Move it"),
+        ("Shift + right-drag on an object", "Rotate it"),
+        ("Shift + wheel", "Scale the object under the cursor (else the selected one)"),
+        ("Del", "Delete the selected object (click the view first)"),
+        ("Ctrl + Z", "Bring back the last deleted object"),
+        ("Esc", "Clear the selection"),
     )),
     ("Paper sheet (3D and 2D, not while simulating)", (
-        ("Shift + left-drag on the paper", "Move the paper (outside the drawing)"),
-        ("Shift + right-drag on the paper", "Rotate the paper (outside the drawing)"),
+        ("Shift + left-drag on the paper", "Move the paper (outside every object)"),
+        ("Shift + right-drag on the paper", "Rotate the paper (outside every object)"),
     )),
     ("View list", (
         ("Click an item", "Show or hide it"),

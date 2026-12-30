@@ -1,4 +1,5 @@
-"""Plotter tab: load an SVG/DXF drawing, place it, generate a pen track, simulate it and plot it."""
+"""Plotter tab: SVG / DXF drawings and texts placed in a workspace (workspace_box.py), a pen track
+generated for them, simulated and plotted."""
 from __future__ import annotations
 
 import logging
@@ -21,11 +22,12 @@ from .spin_slider import add_sliders
 from .plot_progress import PlotProgressOverlay
 from .plot_run import ACCEL_SAME, SPEED_LIMIT_PERCENT, PlotRunMixin, _runs
 from .toolpath_store import ToolpathStoreMixin
+from .workspace_box import WorkspaceMixin
 from ..plotter.pen_estimate import estimate_pen_track
-from ..plotter.drawing import DrawingError, parse_drawing
+from ..plotter.workspace import WorkObject, object_at
 from ..plotter.start_path import NoSafeStart
 from ..robot.collision import GROUND_TOLERANCE_M
-from ..robot.tool import folder_from_setting, path_setting
+from ..robot.tool import folder_from_setting
 from ..plotter.timing import (accel_mm_s2, move_turns, path_acceleration, plot_timeline, run_acceleration_mm_s2,
                               speed_mm_s)
 from ..plotter.track import (place_paths, MAX_BLEND_CORNER_DEG, SIMPLIFY_MM, Placement, build_track, outline,
@@ -236,14 +238,19 @@ class StatusLine(QLabel):
         super().setStyleSheet(style)
 
 
-class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
+class PlotterTab(WorkspaceMixin, ToolpathStoreMixin, PlotRunMixin, QWidget):
+    WHEEL_SCALE_STEP = WHEEL_SCALE_STEP
+    MAX_STORED_BYTES = MAX_STORED_BYTES
+
     def __init__(self, window):
         super().__init__()
         self.window = window
         self.view = window.robot_view
-        self.drawing = None
-        self.file_path = ""
-        self.drawing_data = None  # (file name, bytes) of the loaded drawing, saved in settings.
+        self.drawing = None  # All workspace objects merged (plotter/workspace.combine), workspace mm.
+        self.objects = []  # The workspace (WorkObject), in plot order.
+        self.selected = None  # The object X, Y, Rotation and Scale edit.
+        self._deleted = []  # (index, object) of deleted objects, the last one first back on Ctrl+Z.
+        self._showing_object = False  # The fields are being set from an object, not edited.
         self._run_moves = []
         self.track = None
         self.solution = None
@@ -263,6 +270,8 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
         self._search_shown = False
         self._build()
         self.view.view.shift_handler = self.handle_view_mouse
+        self.view.view.click_handler = self.handle_view_click
+        self.view.view.key_handler = self.handle_view_key
         self._restored = False
         self._solution_key = None
         self._turn_track = None  # Rotate pen along line: the lines-only track of the solve.
@@ -300,24 +309,23 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
     def _build(self):
         layout = QVBoxLayout(self)
         # Layout: the drawing, where it goes on the paper and how it becomes moves.
-        file_box = QGroupBox(self.tr("Drawing")); g = QGridLayout(file_box)
+        file_box = QGroupBox(self.tr("Workspace")); g = QGridLayout(file_box)
         file_box.setToolTip(self.tr(
-            "Drawing center in robot coordinates, its rotation about Z and its scale. In the 3D view: "
-            "Shift + drag moves the drawing, Shift + right-drag rotates it, Shift + wheel scales it."))
-        # Drawing file: its path (Enter loads a typed or pasted path) and Browse; the drawing's size
-        # on the next row (2026-12-14, replaced the Load SVG / DXF button).
+            "The drawings and texts to plot, each placed with its own X, Y, Rotation and Scale (the selected "
+            "object's). In the 3D view: click an object to select it, Shift + drag moves it, Shift + right-drag "
+            "rotates it, Shift + wheel scales it, Del deletes it, Ctrl+Z brings it back."))
+        self._build_workspace(g)  # Rows 0–2: the object list and its buttons.
+        # The selected object's file: its path (Enter loads a typed or pasted path in its place); its
+        # size on the next row.
         self.file_edit = PathEdit()  # The whole file name, the folders shortened (user, 2026-12-18).
         self.file_edit.setPlaceholderText(self.tr("SVG or DXF file"))
         self.file_edit.setAccessibleName("Drawing file")
-        self.file_edit.setToolTip(self.tr("The drawing's file. Type or paste a path and press Enter to load it."))
+        self.file_edit.setToolTip(self.tr("The selected object's file. Type or paste a path and press Enter to load "
+                                          "it in its place."))
         self.file_edit.setMinimumWidth(60)
-        self.load_button = QPushButton(self.tr("Browse…"))
-        self.load_button.setToolTip(self.tr("Choose an SVG or DXF drawing"))
-        file_row = QHBoxLayout(); file_row.setContentsMargins(0, 0, 0, 0)
-        file_row.addWidget(self.file_edit, 1); file_row.addWidget(self.load_button)
         self.file_label = QLabel(self.tr("No drawing loaded")); self.file_label.setWordWrap(True)
-        g.addWidget(QLabel(self.tr("File")), 0, 0); g.addLayout(file_row, 0, 1, 1, 2)
-        g.addWidget(self.file_label, 1, 1, 1, 2)  # Under the path and Browse; wraps onto a second line.
+        g.addWidget(QLabel(self.tr("File")), 3, 0); g.addWidget(self.file_edit, 3, 1, 1, 2)
+        g.addWidget(self.file_label, 4, 1, 1, 2)  # Under the path; wraps onto more lines.
 
         saved = getattr(config, "PLOTTER_PLACEMENT", {}) or {}
         default = Placement()
@@ -358,7 +366,7 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
                                           "curves are fitted with them. Larger values give fewer, longer moves and a "
                                           "steadier pen; 0 keeps every point. N/A: nothing uses it now."))
         # One setting per row with its effect and a ? (2026-12-17; were two pairs per row).
-        layout_form = SettingsForm(g, tags=False); layout_form.row = 2  # Fields end with the other boxes'.
+        layout_form = SettingsForm(g, tags=False); layout_form.row = 5  # Fields end with the other boxes'.
         for label, widget, key in (("X", self.place_spins["x"], "x"), ("Y", self.place_spins["y"], "y"),
                                    (self.tr("Rotation"), self.place_spins["rz"], "rotation"),
                                    (self.tr("Scale"), self.scale, "scale")):
@@ -685,7 +693,7 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
         for box in (file_box, cal_box, toolpath_box, paper_box, pen_box, limits_box):
             layout.addWidget(box)
         layout.addStretch()
-        self.page_boxes = {"drawing": file_box, "calibration": cal_box, "toolpath": toolpath_box,
+        self.page_boxes = {"workspace": file_box, "calibration": cal_box, "toolpath": toolpath_box,
                            "paper": paper_box, "pen": pen_box, "limits": limits_box}
         self.continuous.toggled.connect(lambda *_: self._update_buttons())
         for widget in (self.draw_speed, self.travel_speed, self.plot_acceleration):
@@ -720,7 +728,6 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
             self.window.xyz_rows[2], step, ignore_ground=True))  # To reach the paper for Calibrate.
         self.pen_row.reset_requested.connect(self.window.xyz_rows[2].reset_requested.emit)
 
-        self.load_button.clicked.connect(lambda: self.load_file())
         self.file_edit.returnPressed.connect(self._file_typed)
         self.calibrate_button.clicked.connect(self.calibrate_pen)
         self.axis_button.clicked.connect(self.turn_to_tool_axis)
@@ -801,7 +808,7 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
         """The drawing's own segments for an exact free-curve track (None in other modes)."""
         if self.curve_mode() != "spline" or not getattr(self.drawing, "paths", None):
             return None
-        return place_paths(self.drawing.paths, self.drawing.center, placement)
+        return place_paths(self.drawing.paths, self.frame_center(placement), placement)
 
     def turning(self):
         """(Turn pen while up, Turn pen while drawing) as used: neither with Rotate pen along line."""
@@ -869,11 +876,12 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
         self._placement_changed()
 
     def load_file(self, path=None, quiet=False):
+        """Make the workspace this one drawing, placed where X, Y, Rotation and Scale say (as one
+        drawing was loaded before the workspace; scripts use it). The buttons add objects instead."""
         if not quiet:
             self._startup_restored = True  # A drawing loaded now replaces the saved one that is still to be restored.
         if path is None:
-            start = str(Path(self.file_path).parent) if self.file_path else ""
-            path, _ = QFileDialog.getOpenFileName(self, "Load drawing", start,
+            path, _ = QFileDialog.getOpenFileName(self, "Load drawing", "",
                                                   "Drawings (*.svg *.dxf);;SVG (*.svg);;DXF (*.dxf)")
             if not path:
                 return
@@ -882,45 +890,53 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
         except OSError as exc:
             self.window.message(f"Drawing load failed: {exc}")
             return
-        if self._set_drawing(Path(path).name, data, quiet):
-            self.file_path = str(path)
-            self._show_file()
+        if self._set_drawing(Path(path).name, data, quiet, file_path=str(path)):
             if len(data) > MAX_STORED_BYTES:
                 self.window.message(f"Drawing is larger than {MAX_STORED_BYTES // 1_000_000} MB; "
                                     "only its file path is saved in settings")
 
     def load_drawing_data(self, name, data):
-        """Load a drawing made in the app (the Text tab's Text.svg): no file; it is saved in settings."""
+        """Make the workspace one drawing made in the app (no file); saved in settings."""
         self._startup_restored = True
-        if not self._set_drawing(name, data):
-            return False
-        self.file_path = ""
-        self._show_file()
-        return True
+        return self._set_drawing(name, data)
 
     def _file_typed(self):
-        """Enter in the file field: load that path (a changed one), or show the current file again."""
+        """Enter in the file field: load that path (a changed one) in the selected object's place, or
+        as a new object with none selected; or show the current file again."""
         text = self.file_edit.text().strip().strip('"')
         if text and text != self.file_path:
-            if Path(text).is_file():
-                self.load_file(text)
-            else:
+            if not Path(text).is_file():
                 self.window.message(f"Drawing file not found: {text}")
+            elif self.selected is None:
+                self.add_file(text)
+            else:
+                try:
+                    data = Path(text).read_bytes()
+                except OSError as exc:
+                    self.window.message(f"Drawing load failed: {exc}")
+                else:
+                    obj = self.selected
+                    if self.update_object_data(obj, Path(text).name, data):
+                        obj.kind, obj.file_path = "drawing", text
+                        self._loaded_message(obj)
         self._show_file()
 
     def _show_file(self):
-        """The file field shows the drawing's path (only its name when restored from settings without it)."""
-        name = self.drawing.name if self.drawing is not None else ""
+        """The file field shows the selected object's path (only its name without a file)."""
+        name = self.selected.name if self.selected is not None else ""
         shown = self.file_path if self.file_path and Path(self.file_path).name == name else name
         self.file_edit.setText(shown)
         self.file_edit.setCursorPosition(len(shown))  # The file name end stays in view.
-        self.file_edit.setToolTip(shown or self.tr("The drawing's file. Type or paste a path and press Enter "
-                                                   "to load it."))
+        self.file_edit.setToolTip(shown or self.tr("The selected object's file. Type or paste a path and press "
+                                                   "Enter to load it in its place."))
 
     def _restore_drawing(self):
-        """Load the drawing saved in settings; older settings only have the file path."""
+        """Load the workspace saved in settings; older settings have one drawing (or only its path)."""
+        workspace = getattr(config, "PLOTTER_WORKSPACE", None)
+        if isinstance(workspace, dict) and self.restore_workspace(workspace):
+            return
         saved = getattr(config, "PLOTTER_FILE", "") or ""
-        self.file_path = str(folder_from_setting(saved)) if saved else ""  # Relative: to the repository.
+        file_path = str(folder_from_setting(saved)) if saved else ""  # Relative: to the repository.
         stored = getattr(config, "PLOTTER_DRAWING", None)
         if isinstance(stored, dict) and stored.get("name") and isinstance(stored.get("text"), str):
             try:
@@ -928,47 +944,38 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
             except (LookupError, UnicodeError) as exc:
                 self.window.message(f"Saved drawing could not be restored: {exc}")
             else:
-                self._set_drawing(stored["name"], data, quiet=True)
-                self._show_file()
+                same = file_path and Path(file_path).name == stored["name"]
+                self._set_drawing(stored["name"], data, quiet=True, file_path=file_path if same else "")
                 return
-        if self.file_path and Path(self.file_path).is_file():
-            self.load_file(self.file_path, quiet=True)
+        if file_path and Path(file_path).is_file():
+            self.load_file(file_path, quiet=True)
 
-    def _set_drawing(self, name, data, quiet=False):
-        try:
-            drawing = parse_drawing(name, data)
-        except DrawingError as exc:
-            self.window.message(f"Drawing load failed: {exc}")
+    def _set_drawing(self, name, data, quiet=False, file_path=""):
+        """The workspace becomes this one drawing, at the placement in the fields."""
+        drawing = self._parse(name, data)
+        if drawing is None:
             return False
-        self.drawing, self.drawing_data = drawing, (name, data)
+        obj = WorkObject(name, data, drawing, file_path=file_path, x=self.place_spins["x"].value(),
+                         y=self.place_spins["y"].value(), rotation=self.place_spins["rz"].value(),
+                         scale=self.scale.value() / 100.0)
         skipped = ", ".join(f"{count} {kind}" for kind, count in drawing.skipped.items())
-        self._skipped_text = skipped
         if not quiet or skipped:
             self.window.message(f"Drawing {drawing.name} loaded: {len(drawing.strokes)} lines, "
                                 f"{drawing.length_mm:.0f} mm of line"
                                 + (f"; skipped {skipped}" if skipped else ""))
-        self._placement_changed()
+        self._set_objects([obj], obj)
         return True
 
     def _placement_changed(self, *_):
-        self.invalidate_track()
-        if self.drawing is None:
-            self.view.clear_plotter_layers("drawing", "outline")
+        """A placement field changed: X, Y, Rotation and Scale go to the selected object; Paper
+        height and Tilt are the whole workspace's."""
+        if self._showing_object:
             return
-        placement = self.placement()
-        width, height = self.drawing.size * placement.scale
-        # The drawing as placed: its size on the paper (and the scale when not 100%).
-        scaled = "" if abs(placement.scale - 1.0) < 1e-9 else self.tr(" at {0:g} %").format(placement.scale * 100)
-        skipped = getattr(self, "_skipped_text", "")
-        self.file_label.setText(f"{self.drawing.name}: {len(self.drawing.strokes)} lines, "
-                                f"{width:.1f} × {height:.1f} mm{scaled}"
-                                + (f"\n{self.tr('Skipped (not supported)')}: {skipped}" if skipped else ""))
-        if self.drawing.paths:  # Each segment with its type (line, arc, curve), coloured by type.
-            runs = [run for path in place_paths(self.drawing.paths, self.drawing.center, placement) for run in path]
-        else:
-            runs = place(self.drawing.strokes, self.drawing.center, placement)
-        self.view.set_plotter_layer("drawing", runs)
-        self.view.set_plotter_layer("outline", outline(self.drawing.size, placement))
+        obj = self.selected
+        if obj is not None:
+            obj.x, obj.y = self.place_spins["x"].value(), self.place_spins["y"].value()
+            obj.rotation, obj.scale = self.place_spins["rz"].value(), self.scale.value() / 100.0
+        self._workspace_changed()
 
     def _tool_pose(self):
         window = self.window
@@ -1025,6 +1032,8 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
         self.paper_size.currentIndexChanged.connect(lambda *_: self._show_paper())
         for spin in (*self.paper_spins.values(), *(self.place_spins[k] for k in ("z", "rx", "ry"))):
             spin.valueChanged.connect(lambda *_: self._show_paper())
+        for spin in (self.paper_spins["x"], self.paper_spins["y"]):  # Tilt turns the workspace about the paper.
+            spin.valueChanged.connect(lambda *_: self._paper_moved())
         self._show_paper()
         return box
 
@@ -1125,7 +1134,7 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
     def paper_placement(self):
         """Where the paper sheet lies: its centre and rotation, at the paper height and tilted
         like the drawing (scale 1)."""
-        drawing = self.placement()
+        drawing = self.frame()
         return Placement(x=self.paper_spins["x"].value(), y=self.paper_spins["y"].value(), z=drawing.z,
                          rx=drawing.rx, ry=drawing.ry, rz=self.paper_spins["rz"].value())
 
@@ -1140,6 +1149,11 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
         local = placement.rotation().T @ (np.asarray(point, float) - [placement.x, placement.y, placement.z])
         half = np.asarray(size, float) * placement.scale / 2.0
         return bool(abs(local[0]) <= half[0] and abs(local[1]) <= half[1])
+
+    def _paper_moved(self):
+        """The paper sheet moved: a tilted workspace turns about its centre, so it moves too."""
+        if self.drawing is not None and (self.place_spins["rx"].value() or self.place_spins["ry"].value()):
+            self._workspace_changed()
 
     def _show_paper(self):
         self.view.set_plotter_layer("paper", self.paper_outline())
@@ -1192,7 +1206,7 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
             return
         source = "robot's" if self.window._sends_moves() else "target"
         pose = self._tool_pose()
-        placement = self.placement()
+        placement = self.frame()
         normal = placement.normal()
         # The pen is on the paper now, so the tool axis pointing into the paper is the pen
         # axis. A wrong pen axis turns the tool during the track and drives it into the paper.
@@ -1245,7 +1259,7 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
         hit = self._plane_hit(ev, paper)
         if hit is None or not self._inside(hit, size, paper):
             return False
-        if self.drawing is not None and self._inside(hit, self.drawing.size, self.placement()):
+        if object_at(self.objects, self.to_workspace(hit)) is not None:
             return False
         return True
 
@@ -1281,46 +1295,9 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
         if kind == "release" and self._drag is not None and self._drag.get("paper"):
             self._drag = None
             return True
-        if self.drawing is None:
+        if not self.objects or self.plotting:
             return False
-        if kind == "wheel":
-            notches = ev.angleDelta().y() / 120.0 or ev.angleDelta().x() / 120.0
-            self.scale.setValue(self.scale.value() * WHEEL_SCALE_STEP ** notches)
-            return True
-        if kind == "press":
-            if ev.button() not in (Qt.LeftButton, Qt.RightButton):
-                return False
-            placement = self.placement()
-            hit = self._plane_hit(ev, placement)
-            if hit is None:
-                return False
-            self._drag = {"mode": "move" if ev.button() == Qt.LeftButton else "rotate",
-                          "start": placement, "hit": hit}
-            return True
-        if kind == "move" and self._drag is not None:
-            start = self._drag["start"]
-            hit = self._plane_hit(ev, start)
-            if hit is None:
-                return True
-            if self._drag["mode"] == "move":
-                delta = hit - self._drag["hit"]
-                moved = Placement(**{**start.as_dict(), "x": start.x + delta[0], "y": start.y + delta[1],
-                                     "z": start.z + delta[2]})
-                self.set_placement(moved)
-            else:
-                center = np.array([start.x, start.y, start.z])
-                normal = start.normal()
-                a, b = self._drag["hit"] - center, hit - center
-                angle = math.atan2(float(normal @ np.cross(a, b)), float(a @ b))
-                from scipy.spatial.transform import Rotation  # Imported here: scipy is slow to load.
-                rotation = Rotation.from_rotvec(normal * angle) * Rotation.from_matrix(start.rotation())
-                rx, ry, rz = rotation.as_euler("xyz", degrees=True)
-                self.set_placement(Placement(**{**start.as_dict(), "rx": rx, "ry": ry, "rz": rz}))
-            return True
-        if kind == "release":
-            self._drag = None
-            return True
-        return False
+        return self._drag_object(kind, ev)
 
     # ----- Track -----
     def invalidate_track(self, reason=None):
@@ -1376,7 +1353,7 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
         if saved_only and not isinstance(getattr(config, "PLOTTER_TOOLPATH", None), dict):
             return  # Nothing saved: skip build_track (about 0.85 s at startup).
         self.invalidate_track()
-        placement = self.placement()
+        placement = self.frame()
         self._failed = False
         tracks = self._tracks = self._track_builder(placement)
         builder = self.worker = TrackBuilder(tracks, self._saved_plan(), self)
@@ -1471,8 +1448,11 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
         """tracks() -> (track, lines-only track or None) of the placed drawing; (None, None)
         without lines. tracks(plan) -> the track of a plan's parts of it (Skip unreachable lines,
         reach.py), twice. Safe to call from the solve worker: it uses only values read here."""
-        strokes = place(self.drawing.strokes, self.drawing.center, placement)
+        strokes = place(self.drawing.strokes, self.frame_center(placement), placement)
         paths = self._placed_paths(placement)
+        # Workspace: the objects one after another in list order (Skip unreachable lines plans its own order).
+        groups = getattr(self.drawing, "path_groups" if paths else "stroke_groups", None)
+        stroke_groups = getattr(self.drawing, "stroke_groups", None)
         normal, start_lift, travel_lift = placement.normal(), self.start_lift.value(), self.travel_lift.value()
         tolerance, corner, mode = self.tolerance.value(), self.sharp_corner.value(), self.curve_mode()
         split = self.split_curve.value()  # Where free curves end (build_track); `corner`: Rotate pen along line.
@@ -1498,11 +1478,12 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
                 return None, None
             track = build_track(strokes, normal, start_lift, travel_lift, tolerance=tolerance, arcs=mode == "arc",
                                 splines=mode == "spline", arc_moves=arc_moves, line_moves=line_moves,
-                                corner_deg=split, paths3d=paths)
+                                corner_deg=split, paths3d=paths, groups=groups)
             turn_track = None
             if along:  # Rotate pen along line: lines only (Move L), the pen angle of every waypoint, turns at corners.
                 turn_track = along_line_track(track if mode == "line" else build_track(
-                    strokes, normal, start_lift, travel_lift, tolerance=tolerance, corner_deg=corner),
+                    strokes, normal, start_lift, travel_lift, tolerance=tolerance, corner_deg=corner,
+                    groups=stroke_groups),
                     pen_axis, -normal, corner)
             return track, turn_track
         tracks.source, tracks.normal, tracks.lifts = source, normal, (start_lift, travel_lift)
@@ -1701,7 +1682,7 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
         self.view.set_plotter_layer("pen_up", np.array(ups) if ups else None)
         self.view.set_plotter_layer("waypoints", track.points[waypoints] if waypoints else None)
         turns = pen_turn_indices(self.view.model, solution.joints, self.pen_axis.currentData(),
-                                 -self.placement().normal()) if (
+                                 -self.frame().normal()) if (
                                      solution.lines_only or solution.plan is not None) else []
         self.view.set_plotter_layer("pen_turns", track.points[turns] if len(turns) else None)
         tool_turns = move_turns(lambda q: self.view.model.kinematics.forward(q, None), moves)
@@ -1847,15 +1828,10 @@ class PlotterTab(ToolpathStoreMixin, PlotRunMixin, QWidget):
 
     def settings(self):
         self.restore_saved()  # Saved before the deferred restore ran: keep the saved drawing.
-        stored = None
-        if self.drawing_data is not None and len(self.drawing_data[1]) <= MAX_STORED_BYTES:
-            name, data = self.drawing_data
-            try:
-                stored = {"name": name, "encoding": "utf-8", "text": data.decode("utf-8")}
-            except UnicodeDecodeError:  # Older DXF code pages; latin-1 keeps every byte.
-                stored = {"name": name, "encoding": "latin-1", "text": data.decode("latin-1")}
-        return {"PLOTTER_FILE": path_setting(self.file_path) if self.file_path else "",  # Relative inside the repository.
-                "PLOTTER_DRAWING": stored,
+        # The workspace (PLOTTER_WORKSPACE) replaced the one drawing (PLOTTER_FILE, PLOTTER_DRAWING) on
+        # 2026-12-29; those are emptied, and still read from older settings.
+        return {"PLOTTER_FILE": "", "PLOTTER_DRAWING": None,
+                "PLOTTER_WORKSPACE": self.workspace_setting(),
                 "PLOTTER_PLACEMENT": {k: round(v, 3) for k, v in self.placement().as_dict().items()},
                 "PLOTTER_PAPER": {"size": self.paper_size.currentData(),
                                   **{k: round(spin.value(), 3) for k, spin in self.paper_spins.items()}},

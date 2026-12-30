@@ -30,6 +30,7 @@ class QuickControlTests(unittest.TestCase):
         with patch.object(config, "VIEW_ITEMS", default_styles(), create=True), \
                 patch.object(config, "PLOTTER_FILE", "", create=True), \
                 patch.object(config, "PLOTTER_DRAWING", None, create=True), \
+                patch.object(config, "PLOTTER_WORKSPACE", None, create=True), \
                 patch.object(config, "PRESET_POSES", [{"name": "Home", "joints": [0, 0, 90, 0, 90, 0]}],
                              create=True):
             self.window = UltraWindow(MockRobotClient(), mock=True)

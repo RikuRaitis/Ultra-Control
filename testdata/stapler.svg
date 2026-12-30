@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- A simple stapler in a three-quarter view, line art for the pen plotter (drawn for Ultra Control, 2026-12-29). -->
+<svg xmlns="http://www.w3.org/2000/svg" width="140mm" height="70mm" viewBox="0 0 140 70">
+  <g fill="none" stroke="black" stroke-width="0.4" stroke-linejoin="round" stroke-linecap="round">
+    <!-- Base: front face, right end and the top visible past the arm. -->
+    <path d="M 8 52 L 118 52 Q 124 52 124 56 Q 124 60 119 60 L 8 60 Q 6 60 6 58 L 6 54 Q 6 52 8 52 Z"/>
+    <path d="M 124 56 L 136 49 Q 138 48 138 46 Q 138 43 134 43 L 126 43"/>
+    <path d="M 118 52 L 126 47.5"/>
+    <!-- Anvil plate under the nose. -->
+    <ellipse cx="127" cy="46" rx="4.5" ry="1.4"/>
+    <!-- Back post and hinge pin. -->
+    <path d="M 8 52 L 8 42 Q 8 40 10 40 L 22 40 L 22 52"/>
+    <path d="M 10 40 L 14 37.6"/>
+    <circle cx="15" cy="45" r="2"/>
+    <!-- Arm: side face. -->
+    <path d="M 14 40 L 14 30 Q 14 27 18 27 L 108 25 C 118 25 124 30 124 36 L 124 39 Q 124 41 121 41.5 L 112 43 L 24 44 Q 22 44 22 42"/>
+    <!-- Arm: top face and front end. -->
+    <path d="M 18 27 L 32 19 L 122 17 C 132 17 138 22 138 28 L 138 31 Q 138 33 135 34 L 124 39"/>
+    <path d="M 108 25 L 122 17"/>
+    <path d="M 124 36 L 138 28"/>
+    <!-- Label recess on the side and the grip ridges on top. -->
+    <path d="M 44 31.5 L 92 30.5 Q 95 30.5 95 33 L 95 35 Q 95 37.5 92 37.5 L 44 38.5 Q 41 38.5 41 36 L 41 34 Q 41 31.5 44 31.5 Z"/>
+    <path d="M 96 24 L 108 18"/>
+    <path d="M 100 24 L 112 18"/>
+    <path d="M 104 24 L 116 18"/>
+  </g>
+</svg>

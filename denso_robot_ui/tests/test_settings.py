@@ -123,8 +123,8 @@ class SettingsTests(unittest.TestCase):
                 self.assertEqual(saved["PLOTTER_TRAVEL_SPEED_MM_S"], 720)
                 self.assertEqual(saved["PLOTTER_ACCELERATION_MM_S2"], 2000)
                 self.assertEqual(saved["PLOTTER_PLACEMENT"]["rz"], 30)
-                self.assertEqual(saved["PLOTTER_DRAWING"]["name"], "square.svg")
-                self.assertEqual(saved["PLOTTER_FILE"], str(drawing))
+                [entry] = saved["PLOTTER_WORKSPACE"]["objects"]
+                self.assertEqual((entry["name"], entry["file"], entry["rotation"]), ("square.svg", str(drawing), 30))
                 # The drawing is restored from settings even after the file is gone.
                 drawing.unlink()
                 self.assertNotIn("CARTESIAN_TARGET_AT_TOOL", saved)  # Follows the Tool tab (2026-12-16).

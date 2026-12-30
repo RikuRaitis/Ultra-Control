@@ -192,8 +192,8 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         if isinstance(sizes, list) and len(sizes) == 2 and all(isinstance(v, int) and v > 0 for v in sizes):
             self.splitter.setSizes(sizes)
         self._connection_box()
-        # Each tab scrolls on its own; the tab bar and the boxes above and below stay in view.
-        self.tabs = ScrollTabs(); side_layout.addWidget(self.tabs, 1)
+        # Each tab scrolls on its own; the tab titles (wrapping onto more rows) and the boxes above and below stay in view.
+        self.tabs = ScrollTabs(); side_layout.addWidget(self.tabs.titles); side_layout.addWidget(self.tabs, 1)
         self._tool_box(); self._motion_box(); self._joint_box(); self._points_box(); self._poses_box()
         self.self_motion = SelfMotionTab(self); self.tabs.addTab(self.self_motion, self.tr("Self-motion"))
         self._settings_tab()
@@ -684,6 +684,14 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
             "J1–J3 edits turn the wrist (J4–J6) to keep it. Editing J4–J6 turns the restriction off.")
         g.addWidget(AxisHeader(self.tr("Orientation"), self.axis_down),12,0,1,6)
 
+    @Slot(bool)
+    def move_result(self, accepted):
+        """RunEngineMixin.move_result as a slot of this QObject class. A slot of a plain mixin has
+        no receiver for Qt, so the worker's signal ran it on the worker thread, which ended a plot
+        from there (robot, 2026-12-30: "Timers cannot be stopped from another thread" after a
+        refused move)."""
+        super().move_result(accepted)
+
     def selected_down_axis(self):
         return (None, 2, 0, 1)[self.axis_down.currentIndex()]
 
@@ -741,7 +749,7 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         worker.stale.connect(self.clear_state)
         worker.message.connect(self.message)
         worker.request_finished.connect(self.move_done)
-        worker.move_result.connect(self.move_result)
+        worker.move_result.connect(self.move_result)  # A slot of this class: runs on the GUI thread.
         worker.robs_slave_finished.connect(self.slave_done)
         worker.motor_finished.connect(self.motor_done)
         # No finished -> worker.deleteLater: it destroys the Python-wrapped worker on the worker

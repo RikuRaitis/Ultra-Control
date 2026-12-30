@@ -114,3 +114,27 @@ class MotorAndRobSlaveButtonTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MoveResultThreadTests(unittest.TestCase):
+    def test_a_move_result_is_handled_on_the_gui_thread(self):
+        """Robot, 2026-12-30: a refused plot move ended the plot on the worker thread (Qt: "Timers
+        cannot be stopped from another thread"). The worker's move_result must reach the window queued."""
+        import threading
+        from unittest.mock import patch
+        from PySide6.QtCore import QThread
+        from denso_robot_ui.ui.run_engine import RunEngineMixin
+
+        app = QApplication.instance() or QApplication([])
+        window = UltraWindow(MockRobotClient(), mock=True)
+        seen = []
+        try:
+            with patch.object(RunEngineMixin, "move_result", lambda self, accepted: seen.append(QThread.currentThread())):
+                thread = threading.Thread(target=window.worker.move_result.emit, args=(False,))
+                thread.start(); thread.join()
+                deadline = time.monotonic() + 5
+                while not seen and time.monotonic() < deadline:
+                    QTest.qWait(10)
+            self.assertEqual(seen, [app.thread()])
+        finally:
+            window.close()

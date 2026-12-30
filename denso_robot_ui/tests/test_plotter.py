@@ -239,6 +239,7 @@ class PlotterTabTests(unittest.TestCase):
             "PLOTTER_FILE": "",
             "VIEW_ITEMS": default_styles(),
             "PLOTTER_DRAWING": None,
+            "PLOTTER_WORKSPACE": None,
             "PLOTTER_CONTINUOUS": False,
             "PLOTTER_RETURN_TO_START": True,
             "PLOTTER_SHOW_SEARCH": False,
@@ -801,16 +802,22 @@ class PlotterTabTests(unittest.TestCase):
         plotter.load_file(str(self.svg))
         plotter.travel_lift.setValue(7)
         saved = plotter.settings()
-        self.assertEqual(saved["PLOTTER_FILE"], str(self.svg))
+        self.assertEqual(saved["PLOTTER_WORKSPACE"]["objects"][0]["file"], str(self.svg))
         self.assertEqual(saved["PLOTTER_TRAVEL_LIFT_MM"], 7)
         self.assertEqual(saved["PLOTTER_PLACEMENT"]["x"], 300)
         # Inside the repository the path is saved relative to it (no absolute paths in a public
         # settings.json, 2026-12-18) and read back from there.
         inside = Path(__file__).resolve().parents[2] / "testdata" / "robot_tests" / "T14_corners.svg"
         plotter.load_file(str(inside))
-        self.assertEqual(plotter.settings()["PLOTTER_FILE"], "testdata/robot_tests/T14_corners.svg")
+        workspace = plotter.settings()["PLOTTER_WORKSPACE"]
+        self.assertEqual(workspace["objects"][0]["file"], "testdata/robot_tests/T14_corners.svg")
+        with patch.object(config, "PLOTTER_WORKSPACE", workspace, create=True):
+            plotter._restore_drawing()
+        self.assertEqual(Path(plotter.file_path), inside)
+        plotter.load_file(str(self.svg))
         with patch.object(config, "PLOTTER_FILE", "testdata/robot_tests/T14_corners.svg", create=True), \
-                patch.object(config, "PLOTTER_DRAWING", None, create=True):
+                patch.object(config, "PLOTTER_DRAWING", None, create=True), \
+                patch.object(config, "PLOTTER_WORKSPACE", None, create=True):  # Settings from before the workspace.
             plotter._restore_drawing()
         self.assertEqual(Path(plotter.file_path), inside)
 
@@ -947,11 +954,13 @@ class PlotterTabTests(unittest.TestCase):
 
     def test_drawing_is_stored_in_settings_and_restored_without_the_file(self):
         self.plotter.load_file(str(self.svg))
-        stored = self.plotter.settings()["PLOTTER_DRAWING"]
-        self.assertEqual(stored["name"], "square.svg")
-        self.assertEqual(stored["text"].encode(stored["encoding"]), SQUARE_SVG)
+        stored = self.plotter.settings()["PLOTTER_WORKSPACE"]
+        [entry] = stored["objects"]
+        self.assertEqual(entry["name"], "square.svg")
+        self.assertEqual(entry["content"].encode(entry["encoding"]), SQUARE_SVG)
+        self.svg.unlink()  # The workspace keeps the file's content.
         self.window.close()
-        with patch.object(config, "PLOTTER_FILE", str(Path(self.directory.name) / "missing.svg"), create=True),                 patch.object(config, "PLOTTER_DRAWING", stored, create=True):
+        with patch.object(config, "PLOTTER_WORKSPACE", stored, create=True):
             window = UltraWindow(MockRobotClient(), mock=True)
             window.execute_mode.setChecked(True)
             self.assertIsNone(window.plotter.drawing)  # Not in the constructor: the window shows sooner.
@@ -1532,10 +1541,11 @@ class PlotterTabTests(unittest.TestCase):
         for button in plotter.pen_row.step_buttons:  # On a line of their own under the Z (a narrower tab).
             self.assertIs(button.parentWidget(), plotter.pen_steps)
         self.assertEqual(plotter.corner_stops.text(), "Stop corners sharper")
-        grid = plotter.file_label.parentWidget().layout()  # The drawing's details under the path and Browse.
+        grid = plotter.file_label.parentWidget().layout()  # The object's details under its file's path.
         self.assertEqual(grid.getItemPosition(grid.indexOf(plotter.file_label))[1], 1)
         self.assertTrue(plotter.file_label.wordWrap())
-        self.assertEqual(grid.itemAtPosition(0, 0).widget().text(), "File")
+        self.assertIs(grid.itemAtPosition(0, 0).widget(), plotter.object_list)  # Workspace: the list first,
+        self.assertEqual(grid.itemAtPosition(3, 0).widget().text(), "File")  # the file under its buttons.
         self.assertFalse(plotter.pen_row.slider.isVisibleTo(plotter))
         row = plotter.axis_button.parentWidget().layout()
         self.assertIsNotNone(row.itemAt(0).spacerItem())  # The buttons at the right edge.
@@ -1564,18 +1574,19 @@ class PlotterTabTests(unittest.TestCase):
         plotter._usable_state()
 
     def test_tab_layout(self):
-        """One page (user, 2026-12-18; sub-tabs before): Drawing, Calibration, Toolpath, Paper sheet,
+        """One page (user, 2026-12-18; sub-tabs before): Workspace (Drawing until 2026-12-29), Calibration, Toolpath, Paper sheet,
         Paper height and pen, Limits; every setting one per row, its card on hover."""
         plotter = self.plotter
         layout_box, speeds, advanced, pen_box, cal_box = plotter.setup_boxes
         self.assertFalse(hasattr(plotter, "sub_tabs"))
         boxes = plotter.page_boxes
         order = [plotter.layout().itemAt(i).widget() for i in range(len(boxes))]
-        self.assertEqual(order, [boxes[k] for k in ("drawing", "calibration", "toolpath", "paper", "pen", "limits")])
+        self.assertEqual(order, [boxes[k] for k in ("workspace", "calibration", "toolpath", "paper", "pen", "limits")])
         self.assertEqual([box.title() for box in order],
-                         ["Drawing", "Calibration", "Toolpath", "Paper sheet", "Paper height and pen", "Limits"])
+                         ["Workspace", "Calibration", "Toolpath", "Paper sheet", "Paper height and pen", "Limits"])
         for widget in (plotter.place_spins["x"], plotter.place_spins["rz"], plotter.scale, plotter.file_edit):
-            self.assertTrue(boxes["drawing"].isAncestorOf(widget))
+            self.assertTrue(boxes["workspace"].isAncestorOf(widget))
+        self.assertTrue(boxes["workspace"].isAncestorOf(plotter.object_list))
         # Calibration: Pen Z (its Z and jog steps), Calibrate, Turn tool to its axis; no Pen axis.
         for widget in (plotter.pen_row, plotter.calibrate_button, plotter.axis_button, *plotter.pen_row.step_buttons):
             self.assertTrue(cal_box.isAncestorOf(widget))
@@ -1755,9 +1766,15 @@ class PlotterTabTests(unittest.TestCase):
         placement = plotter.placement()
         self.assertGreater(np.hypot(placement.x - 300, placement.y), 5)
         self.assertAlmostEqual(placement.z, 50, places=6)
-        self.assertTrue(plotter.handle_view_mouse("press", FakeMouse(cx + 40, cy + 40, Qt.RightButton)))
-        plotter.handle_view_mouse("move", FakeMouse(cx - 40, cy + 40))
-        plotter.handle_view_mouse("release", FakeMouse(cx - 40, cy + 40))
+        # Right-drag from near one corner of the square (Shift + drag works on the object) round its centre.
+        obj = plotter.selected
+        centre, corner = np.array([obj.x, obj.y]), obj.outline()[2]
+        start, end = centre + 0.8 * (corner - centre), centre + 0.8 * (obj.outline()[3] - centre)
+        z = placement.z / 1000.0
+        a, b = (gl_view.screen_point([*(p / 1000.0), z]) for p in (start, end))
+        self.assertTrue(plotter.handle_view_mouse("press", FakeMouse(a.x(), a.y(), Qt.RightButton)))
+        plotter.handle_view_mouse("move", FakeMouse(b.x(), b.y()))
+        plotter.handle_view_mouse("release", FakeMouse(b.x(), b.y()))
         self.assertGreater(abs(plotter.place_spins["rz"].value()), 1)
         self.assertAlmostEqual(plotter.place_spins["rx"].value(), 0, places=3)
         self.assertTrue(plotter.handle_view_mouse("wheel", FakeMouse(cx, cy, wheel=240)))
