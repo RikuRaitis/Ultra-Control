@@ -119,7 +119,7 @@ class QuickControlTests(unittest.TestCase):
         sent = []
         window.move_requested.connect(lambda *args: sent.append(args))
         with patch.object(window.robot_view, "solve_target_xyz_mm",
-                          lambda xyz, axis=None: ([v + 2.0 for v in actual], off)):
+                          lambda xyz, axis=None, down=None: ([v + 2.0 for v in actual], off)):
             window.xyz_rows[0].step_buttons[1].click()
         self.assertEqual(sent, [])
         np.testing.assert_allclose([s.value() for s in window.joint_spins], actual, atol=0.01)
