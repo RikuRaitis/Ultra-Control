@@ -28,6 +28,7 @@ from .points_tab import PointsTab
 from .poses_box import PosesBox
 from .run_engine import RunEngineMixin
 from .self_motion_tab import SelfMotionTab
+from .surface_tab import SurfaceTab
 from .text_tab import TextTab
 
 LOG = logging.getLogger(__name__)
@@ -152,7 +153,8 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         self.test_tab = TestTab(self)
         self.tabs.addTab(self.test_tab, "Test")
         for index, page in enumerate((self.joint_page, self.plotter, self.text_tab, self.tool_page,
-                                      self.points_page, self.self_motion, self.settings_page, self.test_tab)):
+                                      self.points_page, self.surface_tab, self.self_motion, self.settings_page,
+                                      self.test_tab)):
             self.tabs.tabBar().moveTab(self.tabs.indexOf(page), index)
         self.tabs.setCurrentWidget(self.joint_page)
         self.tabs.currentChanged.connect(self._tab_changed)
@@ -200,6 +202,9 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         self._view_settings()
         side_layout.addWidget(self.motion_box)  # Always visible below the scrolling panel.
         self._status_bar()
+        # Surfaces (user, 2026-12-30), before the Plotter: it can plot on one.
+        self.surface_tab = SurfaceTab(self)
+        self.tabs.addTab(self.surface_tab, self.tr("Surface"))
         # Built last: it reports through the status bar while restoring the saved drawing.
         self.plotter = PlotterTab(self)
         self.plotter.link_high_path_accuracy(self.high_path_accuracy)  # Also in its Advanced settings.
@@ -209,6 +214,8 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         for button in self.plotter.pen_row.step_buttons:
             button.setToolTip(button.toolTip() + JOG_HELP)
         self.plotter.sync_pen_row()
+        self.surface_tab.changed.connect(self._surfaces_changed)
+        self.robot_view.set_surfaces(self.surface_tab.view_data())
         QTimer.singleShot(0, self._after_show)
 
     def _after_show(self):
@@ -683,6 +690,19 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
             "Keeps the chosen tool axis pointing straight down: X/Y/Z edits solve all joints, and "
             "J1–J3 edits turn the wrist (J4–J6) to keep it. Editing J4–J6 turns the restriction off.")
         g.addWidget(AxisHeader(self.tr("Orientation"), self.axis_down),12,0,1,6)
+        # Down for the Orientation lock: straight down, or into the Surface tab's selected surface
+        # (perpendicular to it; user, 2026-12-30).
+        self.down_reference = QComboBox()
+        self.down_reference.addItem(self.tr("Straight down"), "down")
+        self.down_reference.addItem(self.tr("Into the selected surface"), "surface")
+        self.down_reference.setCurrentIndex(max(0, self.down_reference.findData(
+            getattr(config, "ORIENTATION_REFERENCE", "down"))))
+        self.down_reference.setAccessibleName("Orientation reference")
+        self.down_reference.setToolTip(self.tr(
+            "What 'down' means for the Orientation lock: straight down (−Z), or into the surface selected "
+            "on the Surface tab, so that the tool axis is perpendicular to it."))
+        self.down_reference.currentIndexChanged.connect(self.cartesian_changed)
+        g.addWidget(AxisHeader(self.tr("Down is"), self.down_reference),13,0,1,6)
 
     @Slot(bool)
     def move_result(self, accepted):
@@ -691,6 +711,64 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         from there (robot, 2026-12-30: "Timers cannot be stopped from another thread" after a
         refused move)."""
         super().move_result(accepted)
+
+    def down_vector(self):
+        """The Orientation lock's down: (0, 0, −1), or into the selected surface (Surface tab)."""
+        if getattr(self, "down_reference", None) is not None and self.down_reference.currentData() == "surface":
+            tab = getattr(self, "surface_tab", None)
+            plane = tab.plane()[0] if tab is not None else None
+            if plane is not None:
+                return tuple(float(v) for v in -plane.normal)
+        return (0.0, 0.0, -1.0)
+
+    def _surfaces_changed(self):
+        self.robot_view.set_surfaces(self.surface_tab.view_data())
+        if self.selected_down_axis() is not None and self.down_reference.currentData() == "surface":
+            self.cartesian_changed()
+        self.plotter.surfaces_changed()
+
+    def show_pen_tip_target(self, xyz_mm, down, what, seeds=()):
+        """The target with its pen tip at `xyz_mm`, the pen axis (Plotter tab) along `down` (None:
+        straight down); no motion. Solved from the target, then from each of `seeds` (joints, such
+        as where the point was stored), until one converges."""
+        view = self.robot_view
+        starts = [view.target] + [{f"joint{i}": float(v) for i, v in enumerate(seed, 1)} for seed in seeds if seed]
+        for start in starts:
+            solution = view.model.solve_tcp_ik(np.asarray(xyz_mm, float) / 1000.0, start,
+                                               down_axis=self.plotter.pen_axis.currentData(),
+                                               tool_offset=view.tool_offset, down_vector=down)
+            if solution.converged:
+                break
+        if not solution.converged:
+            self.message(f"{what} is not reachable with the pen perpendicular to the surface "
+                         f"({solution.position_error * 1000:.1f} mm, {solution.orientation_error_deg:.1f}° off)",
+                         logging.WARNING)
+            return
+        self._show_joint_target([solution.joint_deg[f"joint{i}"] for i in range(1, 7)])
+        self.message(f"Target pen tip on {what} (preview only)")
+
+    def jog_pen_tip(self, step_mm, what):
+        """Move the target's X / Y / Z by the vector `step_mm` in one step, as a jog step button:
+        Simulate moves only the target, Execute moves the robot from where it is."""
+        if self._sends_moves():
+            if not self._robot_can_take(what):
+                return
+            self._copy_joint_targets(self.snapshot.joints)
+        self.editing_xyz = True
+        try:
+            for spin, step in zip(self.xyz, step_mm):
+                spin.setValue(spin.value() + float(step))
+        finally:
+            self.editing_xyz = False
+        self.cartesian_changed()
+        if self._sends_moves():
+            ik = getattr(self, "_last_xyz_ik", None)
+            if ik is not None and not ik.converged:
+                self._copy_joint_targets(self.snapshot.joints)
+                self.message(f"{what} not sent: no exact pose there ({ik.position_error * 1000:.1f} mm, "
+                             f"{ik.orientation_error_deg:.1f}° off)", logging.WARNING)
+                return
+            self._send_target(what)
 
     def selected_down_axis(self):
         return (None, 2, 0, 1)[self.axis_down.currentIndex()]
@@ -791,14 +869,15 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         Copied targets keep the restriction when their pose already satisfies it."""
         axis = self.selected_down_axis()
         if axis is not None and joint is None:
-            error = tool_axis_error(self.robot_view.model, [s.value() for s in self.joint_spins], axis)
+            error = tool_axis_error(self.robot_view.model, [s.value() for s in self.joint_spins], axis,
+                                    self.down_vector())
             if error > RESTRICTION_TOLERANCE_DEG:
                 self.message(f"{self.axis_down.currentText()} does not hold for the copied pose "
                              f"({error:.1f}° off); orientation set to Free")
                 axis = None
         elif axis is not None and joint < 3:
             wrist, error = keep_axis_down(self.robot_view.model, [s.value() for s in self.joint_spins], axis,
-                                          [config.JOINT_LIMITS[f"J{i}"] for i in (4, 5, 6)])
+                                          [config.JOINT_LIMITS[f"J{i}"] for i in (4, 5, 6)], self.down_vector())
             if error <= RESTRICTION_TOLERANCE_DEG:
                 for spin, slider, value in zip(self.joint_spins[3:], self.joint_sliders[3:], wrist):
                     with QSignalBlocker(spin):
@@ -827,7 +906,8 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
 
     def cartesian_changed(self):
         if self.editing_xyz:return
-        joints, solution=self.robot_view.solve_target_xyz_mm([x.value() for x in self.xyz], self.selected_down_axis())
+        joints, solution=self.robot_view.solve_target_xyz_mm([x.value() for x in self.xyz], self.selected_down_axis(),
+                                                             self.down_vector())
         self._last_xyz_ik = solution  # jog_step refuses an X/Y/Z step in Execute it could not solve.
         for spin,slider,value in zip(self.joint_spins,self.joint_sliders,joints):
             with QSignalBlocker(spin):spin.setValue(value)
@@ -1257,6 +1337,7 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
             COLLISION_GROUND_CHECK=self.ground_check.isChecked(),
             SELF_COLLISION_GUARD_ENABLED=self.self_collision_guard.isChecked(),
             TOOL_DOWN_AXIS=self.axis_down.currentIndex(),
+            ORIENTATION_REFERENCE=self.down_reference.currentData(),
             PATH_TYPE=self.path_type.currentData(),
             MAIN_SPLITTER_SIZES=[int(v) for v in self.splitter.sizes()],
             # Last known robot pose, shown at the next start until feedback arrives (preview only).
@@ -1268,6 +1349,7 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
             PRESET_POSES=self.preset_poses(),
             **self.plotter.settings(),
             **self.text_tab.settings(),
+            **self.surface_tab.settings(),
             **self.self_motion.settings(),
             **self.test_tab.settings(),
         )

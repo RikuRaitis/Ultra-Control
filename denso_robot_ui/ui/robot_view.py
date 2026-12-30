@@ -255,6 +255,19 @@ class RobotView(QWidget):
         self.point_label_items = []
         self._points_visible = True
         self._has_points = self._has_path = False
+        # Surfaces (Surface tab): a faint fill, the outlines and normals, the points and their names.
+        self.surface_fill_item = gl.GLMeshItem(vertexes=np.zeros((3, 3)), faces=np.array([[0, 1, 2]]), smooth=False,
+                                               drawEdges=False, glOptions="translucent")
+        self.surface_line_item = gl.GLLinePlotItem(pos=np.zeros((2, 3)), width=2, mode="lines", glOptions="additive")
+        self.surface_point_item = MarkerLayer((0.25, 0.82, 0.75, 1.0), 9)
+        for item in (self.surface_fill_item, self.surface_line_item):
+            item.setDepthValue(3)
+            item.setVisible(False)
+            self.view.addItem(item)
+        self.surface_point_item.setVisible(False)
+        self.view.add_marker_layer(self.surface_point_item)
+        self.surface_label_items = []
+        self._surfaces = []
         # Plotter layers (all positions in mm on input): drawing, track, simulation.
         self.plotter_items = {}
         for key, color, width, mode in (
@@ -464,6 +477,8 @@ class RobotView(QWidget):
             self._apply_scene()
         elif key in ("points", "points_path"):
             self._apply_points()
+        elif key == "surfaces":
+            self._apply_surfaces()
         else:
             self._redraw_plot()
 
@@ -633,6 +648,58 @@ class RobotView(QWidget):
         if pairs:
             self.points_path_item.setData(pos=np.vstack(pairs))
         self._apply_points()
+
+    def set_surfaces(self, surfaces):
+        """Surfaces (Surface tab): [(outline mm or None, points mm, names, selected, centre mm or None,
+        normal or None)]; see SurfaceTab.view_data."""
+        self._surfaces = list(surfaces)
+        self._apply_surfaces()
+
+    def _apply_surfaces(self):
+        style = self.style("surfaces")
+        for item in self.surface_label_items:
+            self.view.removeItem(item)
+        self.surface_label_items = []
+        base = rgba(style["color"], style["opacity"])
+        vertices, faces, face_colors, lines, line_colors, points, point_colors = [], [], [], [], [], [], []
+        for outline, xyz, names, selected, centre, normal in self._surfaces:
+            alpha = style["opacity"] * (1.0 if selected else 0.45)
+            color = (*base[:3], alpha)
+            if outline is not None and len(outline) >= 4:
+                ring = np.asarray(outline, float)[:-1] / 1000.0
+                first = sum(len(v) for v in vertices)
+                vertices.append(ring)
+                for k in range(1, len(ring) - 1):  # A fan: the outline is convex.
+                    faces.append([first, first + k, first + k + 1])
+                    face_colors.append((*base[:3], alpha * 0.25))
+                pairs = self._line_pairs([np.asarray(outline, float)])
+                lines.append(pairs)
+                line_colors.append(np.tile(color, (len(pairs), 1)))
+            if centre is not None and normal is not None:
+                arrow = np.array([centre, np.asarray(centre) + np.asarray(normal) * 20.0]) / 1000.0
+                lines.append(arrow)
+                line_colors.append(np.tile(color, (2, 1)))
+            xyz = np.asarray(xyz, float).reshape(-1, 3) / 1000.0
+            for name, position in zip(names, xyz):
+                points.append(position)
+                point_colors.append(color)
+                if selected and style["visible"]:
+                    label = gl.GLTextItem(pos=position + np.array([0.0, 0.0, 0.008]), text=name,
+                                          color=QColor.fromRgbF(*base[:3], 1.0), font=QFont("Segoe UI", 9))
+                    label.setDepthValue(3)
+                    self.view.addItem(label)
+                    self.surface_label_items.append(label)
+        shown = style["visible"]
+        if faces:
+            self.surface_fill_item.setMeshData(vertexes=np.vstack(vertices), faces=np.array(faces),
+                                               faceColors=np.array(face_colors))
+        self.surface_fill_item.setVisible(shown and bool(faces))
+        if lines:
+            self.surface_line_item.setData(pos=np.vstack(lines), color=np.vstack(line_colors), width=style["width"])
+        self.surface_line_item.setVisible(shown and bool(lines))
+        if points:
+            self.surface_point_item.setData(pos=np.array(points), color=np.array(point_colors), size=9)
+        self.surface_point_item.setVisible(shown and bool(points))
 
     @staticmethod
     def _line_pairs(strokes_mm):
@@ -870,9 +937,10 @@ class RobotView(QWidget):
     def target_tcp_mm(self):
         return self.model.tcp_pose(self.target, self.cartesian_offset())[:3, 3] * 1000.0
 
-    def solve_target_xyz_mm(self, xyz_mm, down_axis=None):
+    def solve_target_xyz_mm(self, xyz_mm, down_axis=None, down_vector=None):
         solution = self.model.solve_tcp_ik(np.asarray(xyz_mm, dtype=float) / 1000.0, self.target,
-                                           down_axis=down_axis, tool_offset=self.cartesian_offset())
+                                           down_axis=down_axis, tool_offset=self.cartesian_offset(),
+                                           down_vector=down_vector)
         self.target = solution.joint_deg
         self.update_poses()
         return [self.target[f"joint{i}"] for i in range(1, 7)], solution

@@ -24,6 +24,7 @@ from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QListWidget, QPushButton
 
 from ..plotter.drawing import DrawingError, parse_drawing
 from ..plotter.track import Placement, place, place_paths
+from ..plotter.surface import next_name, surface_from_dict, surface_to_dict
 from ..plotter.workspace import (FILE_FILTER, FILE_SUFFIX, WorkObject, beside, combine, object_at,
                                  workspace_from_dict, workspace_to_dict)
 from ..robot.tool import folder_from_setting, path_setting
@@ -268,8 +269,11 @@ class WorkspaceMixin:
         """The paper plane as a Placement: at Paper height through the paper sheet's centre, tilted by
         Tilt X / Y (scale 1, no turn). Workspace coordinates (mm) map onto it with place(..., center, frame),
         center = (frame.x, frame.y): untilted, they are the robot's X and Y."""
-        return Placement(x=self.paper_spins["x"].value(), y=self.paper_spins["y"].value(),
-                         z=self.place_spins["z"].value(), rx=self.place_spins["rx"].value(),
+        x, y = self.paper_spins["x"].value(), self.paper_spins["y"].value()
+        plane = self.surface_plane()[0] if hasattr(self, "surface_plane") else None
+        if plane is not None:  # On a surface (Surface tab): its plane under the paper sheet's centre.
+            return plane.frame(x, y)
+        return Placement(x=x, y=y, z=self.place_spins["z"].value(), rx=self.place_spins["rx"].value(),
                          ry=self.place_spins["ry"].value())
 
     @staticmethod
@@ -388,8 +392,16 @@ class WorkspaceMixin:
 
     # ----- Settings and files -----
     def workspace_setting(self):
-        return workspace_to_dict(self.objects, self.selected, self._paper_plane(), self.MAX_STORED_BYTES,
-                                 path_setting)
+        saved = workspace_to_dict(self.objects, self.selected, self._paper_plane(), self.MAX_STORED_BYTES,
+                                  path_setting)
+        # On a surface (Plotter: Paper on): its name and a copy of its points, so a workspace file
+        # opened elsewhere still knows the surface.
+        name = self.on_surface() if hasattr(self, "on_surface") else None
+        tab = getattr(self.window, "surface_tab", None)
+        surface = tab.surface(name) if name and tab is not None else None
+        if surface is not None:
+            saved["surface"] = surface_to_dict(surface)
+        return saved
 
     def _paper_plane(self):
         return {key: self.place_spins[key].value() for key in ("z", "rx", "ry")}
@@ -404,6 +416,8 @@ class WorkspaceMixin:
             return False
         for problem in problems:
             self.window.message(f"Workspace object left out: {problem}", logging.WARNING)
+        if paper:
+            self._restore_surface(saved.get("surface"))
         if paper and plane:
             self._showing_object = True  # Set the plane once, below.
             try:
@@ -414,6 +428,30 @@ class WorkspaceMixin:
             self.z_row.sync_slider()
         self._set_objects(objects, selected)
         return bool(objects)
+
+    def _restore_surface(self, saved):
+        """A workspace file's surface: drawn on again. A surface with its name and the same points is
+        used; otherwise it is added to the Surface tab (renamed if the name is taken)."""
+        tab = getattr(self.window, "surface_tab", None)
+        if tab is None or not hasattr(self, "paper_on"):
+            return
+        if not isinstance(saved, dict):
+            self.paper_on.setCurrentIndex(0)
+            return
+        try:
+            surface = surface_from_dict(saved)
+        except ValueError as exc:
+            self.window.message(f"Workspace surface left out: {exc}", logging.WARNING)
+            return
+        same = tab.surface(surface.name)
+        if same is None or surface_to_dict(same) != surface_to_dict(surface):
+            if same is not None:
+                surface.name = next_name({s.name for s in tab.surfaces}, surface.name + " ")
+            tab.surfaces.append(surface)
+            tab._fill_list(tab.selected().name if tab.selected() else surface.name)
+            self.window.message(f"Surface {surface.name} added from the workspace file (Surface tab)")
+        self.surfaces_changed()
+        self.paper_on.setCurrentIndex(max(0, self.paper_on.findData(surface.name)))
 
     def save_workspace(self, path=None):
         if path is None:

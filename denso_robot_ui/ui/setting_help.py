@@ -43,6 +43,12 @@ PLOTTER_HELP = {
     "tilt_x": ("", "Tilt of the paper (and the drawing) about X, for paper that isn't flat on the table.", "",
                "0°", "", ""),
     "tilt_y": ("", "Tilt of the paper (and the drawing) about Y.", "", "0°", "", ""),
+    "paper_on": ("", "What the pen draws on: the level paper at Paper height (tilted by Tilt X / Y), or a "
+                 "flat surface taught on the Surface tab.",
+                 "On a surface the pen stays perpendicular to it; the workspace's X and Y are the robot's X and Y "
+                 "tilted onto the surface, through the paper sheet's centre.", "Paper height and Tilt",
+                 "A surface with at least 3 points, tilted at most 80°. Paper height and Tilt are the surface's "
+                 "then.", "Not yet plotted on the robot."),
     "pen_axis": ("", "The tool axis that points into the paper. The pen tip is the TCP set on the Tool tab.", "", "",
                  "Set and locked by the tool's Orientation (Tool tab); with Free it is chosen here.", ""),
     "pen_z": ("", "The pen tip's Z target. Lower the pen onto the paper with it, then press Calibrate.", "", "",

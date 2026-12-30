@@ -288,6 +288,7 @@ class PlotterTab(WorkspaceMixin, ToolpathStoreMixin, PlotRunMixin, QWidget):
         # the window), so the window appears sooner.
         self._startup_restored = False
         self._update_buttons()
+        self._show_paper_on()
 
     def restore_saved(self):
         """Load the saved drawing, then show the saved toolpath if nothing has changed since it was
@@ -1044,6 +1045,18 @@ class PlotterTab(WorkspaceMixin, ToolpathStoreMixin, PlotRunMixin, QWidget):
         form = SettingsForm(grid, tags=False)
         # Paper height, given by hand (Touch off set it from the pen until 2026-12-11). The
         # rows' own names go to the label column, so they line up with the other labels.
+        # Paper on: the level paper or a surface (Surface tab, user 2026-12-30).
+        self.paper_on = QComboBox()
+        self.paper_on.setAccessibleName("Paper on")
+        self._saved_surface = getattr(config, "PLOTTER_SURFACE", None)
+        self._fill_paper_on()
+        self.paper_on.currentIndexChanged.connect(self._paper_on_changed)
+        form.add(self.tr("Paper on"), self.paper_on, "paper_on")
+        self.surface_info = QLabel()
+        self.surface_info.setWordWrap(True)
+        self.surface_info.setVisible(False)
+        grid.addWidget(self.surface_info, form.row, 0, 1, 3)
+        form.row += 1
         form.add(self._take_name(self.z_row), self.z_row, "paper_height")
         form.add(self.tr("Tilt X"), self.place_spins["rx"], "tilt_x")
         form.add(self.tr("Tilt Y"), self.place_spins["ry"], "tilt_y")
@@ -1152,8 +1165,76 @@ class PlotterTab(WorkspaceMixin, ToolpathStoreMixin, PlotRunMixin, QWidget):
 
     def _paper_moved(self):
         """The paper sheet moved: a tilted workspace turns about its centre, so it moves too."""
-        if self.drawing is not None and (self.place_spins["rx"].value() or self.place_spins["ry"].value()):
+        tilted = self.place_spins["rx"].value() or self.place_spins["ry"].value() or self.on_surface()
+        if self.drawing is not None and tilted:
             self._workspace_changed()
+
+    # ----- Paper on a surface (Surface tab, user 2026-12-30) -----
+    def _fill_paper_on(self):
+        tab = getattr(self.window, "surface_tab", None)
+        names = [s.name for s in tab.surfaces] if tab is not None else []
+        wanted = self.paper_on.currentData() if self.paper_on.count() else self._saved_surface
+        with QSignalBlocker(self.paper_on):
+            self.paper_on.clear()
+            self.paper_on.addItem(self.tr("Paper height and Tilt"), None)
+            for name in names:
+                self.paper_on.addItem(self.tr("Surface: {0}").format(name), name)
+            if wanted and wanted not in names:  # Kept until it is chosen again or the surface comes back.
+                self.paper_on.addItem(self.tr("Surface: {0} (missing)").format(wanted), wanted)
+            self.paper_on.setCurrentIndex(max(0, self.paper_on.findData(wanted)))
+
+    def on_surface(self):
+        """The name of the surface the Plotter draws on, or None (the level paper)."""
+        return self.paper_on.currentData() if hasattr(self, "paper_on") else None
+
+    def surface_plane(self):
+        """(Plane, None) of the surface drawn on, or (None, why not); (None, None) on the level paper."""
+        from ..plotter.surface import MAX_TILT_DEG
+        name = self.on_surface()
+        if not name:
+            return None, None
+        tab = getattr(self.window, "surface_tab", None)
+        surface = tab.surface(name) if tab is not None else None
+        if surface is None:
+            return None, self.tr("surface {0} is missing").format(name)
+        plane, why = tab.plane(surface)
+        if plane is None:
+            return None, self.tr("{0}: {1}").format(name, why)
+        if plane.tilt_deg > MAX_TILT_DEG:
+            return None, self.tr("{0} is tilted {1:.0f}°; at most {2:.0f}°").format(name, plane.tilt_deg, MAX_TILT_DEG)
+        return plane, None
+
+    def surfaces_changed(self):
+        """The Surface tab changed: the names in Paper on, and the plane if one is drawn on."""
+        self._fill_paper_on()
+        self._show_paper_on()
+        if self.on_surface():
+            self._workspace_changed()
+            self._show_paper()
+
+    def _paper_on_changed(self, *_):
+        self._show_paper_on()
+        self._workspace_changed()
+        self._show_paper()
+        self.window.tool_tab.show_reach()
+
+    def _show_paper_on(self):
+        name = self.on_surface()
+        for widget in (self.z_row, self.place_spins["rx"], self.place_spins["ry"]):
+            widget.setEnabled(not name)
+        if not name:
+            self.surface_info.setVisible(False)
+            return
+        plane, why = self.surface_plane()
+        if plane is None:
+            text = self.tr("⚠ Can't plot on it: {0}.").format(why)
+        else:
+            frame = self.frame()
+            text = self.tr("On {0}: height {1:.1f} mm at the paper sheet's centre, tilt X {2:.1f}° Y {3:.1f}° "
+                           "({4:.1f}° from level), flatness {5:.2f} mm. The pen stays perpendicular to it.").format(
+                name, frame.z, frame.rx, frame.ry, plane.tilt_deg, plane.flatness_mm)
+        self.surface_info.setText(text)
+        self.surface_info.setVisible(True)
 
     def _show_paper(self):
         self.view.set_plotter_layer("paper", self.paper_outline())
@@ -1352,6 +1433,11 @@ class PlotterTab(WorkspaceMixin, ToolpathStoreMixin, PlotRunMixin, QWidget):
             return
         if saved_only and not isinstance(getattr(config, "PLOTTER_TOOLPATH", None), dict):
             return  # Nothing saved: skip build_track (about 0.85 s at startup).
+        plane, why = self.surface_plane()
+        if why:
+            if not saved_only:
+                self.window.message(f"Generate: can't plot on the surface: {why}", logging.WARNING)
+            return
         self.invalidate_track()
         placement = self.frame()
         self._failed = False
@@ -1836,6 +1922,7 @@ class PlotterTab(WorkspaceMixin, ToolpathStoreMixin, PlotRunMixin, QWidget):
                 "PLOTTER_PAPER": {"size": self.paper_size.currentData(),
                                   **{k: round(spin.value(), 3) for k, spin in self.paper_spins.items()}},
                 "PLOTTER_PEN_AXIS": self.pen_axis.currentData(),
+                "PLOTTER_SURFACE": self.on_surface(),
                 "PLOTTER_START_LIFT_MM": self.start_lift.value(),
                 "PLOTTER_TRAVEL_LIFT_MM": self.travel_lift.value(),
                 "PLOTTER_DRAW_SPEED_MM_S": round(self.speeds_mm_s()[0], 3),

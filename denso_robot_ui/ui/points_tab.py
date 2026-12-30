@@ -179,7 +179,8 @@ class PointsTab(QWidget):
         window = self.window
         solution = window.robot_view.model.solve_tcp_ik(
             np.asarray(xyz, dtype=float) / 1000.0, start,
-            down_axis=window.selected_down_axis(), tool_offset=window.robot_view.tool_offset)
+            down_axis=window.selected_down_axis(), tool_offset=window.robot_view.tool_offset,
+            down_vector=window.down_vector())
         if not solution.converged:
             raise ValueError(f"point {name} is not reachable with '{window.axis_down.currentText()}' "
                              f"({solution.position_error * 1000:.1f} mm, "

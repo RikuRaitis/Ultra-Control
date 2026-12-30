@@ -430,6 +430,19 @@ preferences and are not restored.
   Generate and plot it there. **Edit text** (Plotter tab) opens a text object here again,
   and **Update in workspace** changes it in its place. **Save as SVG** saves the strokes.
   The text is saved in settings (`TEXT_PLOT`).
+- **Surface** tab: flat surfaces to plot on, such as a tilted board. **Add surface**,
+  then jog the calibrated pen tip onto the surface and press **Add from pen tip** at three
+  or more points spread over it (Execute stores the robot's pen tip, Simulate the
+  target's; each point keeps its joints too). Points can be typed, deleted, reordered and
+  added later; **Recompute from joints** moves them after a new calibration. The tab
+  shows the best-fit plane's tilt, normal and flatness (a warning when a point is more
+  than 0.5 mm off the plane), **Flip normal** turns the side the pen comes from, and
+  **Jog along the normal** moves the pen tip straight towards or away from the surface.
+  The 3D view shows each surface (View panel: Surfaces). On the Plotter tab, **Paper on**
+  chooses the surface instead of Paper height and Tilt: the pen stays perpendicular to it
+  (surfaces up to 80° from level). On **Angles & target**, **Down is: Into the selected
+  surface** makes the Orientation lock perpendicular to the surface. Saved in settings
+  (`SURFACES`) and with a workspace file. Flat surfaces only; not yet plotted on the robot.
 - **Test** tab (experimental): tries DENSO free-curve motion (`Move S`) on the RC7 and
   compares it with the Plotter's chain of linear moves (`@P` pass motion) on a small
   S-curve from the current position (orientation kept). Steps: **Use current position

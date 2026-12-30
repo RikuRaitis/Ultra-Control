@@ -737,7 +737,10 @@ class ToolTab(QWidget):
         read = None if self.tool.folder is None else read_reach_svg(Path(self.tool.folder) / REACH_FILE)
         view = getattr(self.window, "robot_view", None)
         if view is not None:
-            view.set_plotter_layer("reach", None if read is None else read[0])
+            # The reach limit is for the level paper: hidden on a surface (Plotter tab, Paper on).
+            plotter = getattr(self.window, "plotter", None)
+            on_surface = plotter is not None and plotter.on_surface()
+            view.set_plotter_layer("reach", None if read is None or on_surface else read[0])
         if read is None:
             self.reach_label.setText(self.tr("No reach limit yet: press Update reach limit."))
         else:

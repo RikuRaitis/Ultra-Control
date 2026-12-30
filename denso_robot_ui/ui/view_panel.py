@@ -93,6 +93,11 @@ GROUPS = (
         _line("points_path", "Path between points", "#ff73d9", 0.9, 2.0,
               "The model's estimate of the tool-head path between the points for the selected path type."),
     )),
+    ("surfaces", "Surfaces", (
+        _line("surfaces", "Surfaces", "#3fd0c0", 0.8, 2.0,
+              "Surfaces from the Surface tab: the outline of each plane through its points, a faint fill, the "
+              "points and a 20 mm arrow along the normal. The selected surface is brighter."),
+    )),
     ("drawing", "Drawing", (
         _line("paper", "Paper sheet", "#ffffff", 0.6, 1.5, "The paper size chosen in the Plotter tab "
                                                            "(Advanced settings), where the sheet lies. A visual aid only."),
