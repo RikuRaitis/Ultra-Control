@@ -121,18 +121,20 @@ class SurfaceTabTests(unittest.TestCase):
         np.testing.assert_allclose(surface.points[0].xyz, on_slope(260, -40), atol=0.2)
         saved = tab.settings()
         self.assertEqual(saved["SURFACE_SELECTED"], surface.name)
-        self.assertEqual(saved["SURFACES"][0]["points"][0]["name"], "PA")
+        self.assertEqual(saved["SURFACES"][-1]["points"][0]["name"], "PA")
         with patch.object(QMessageBox, "question", return_value=QMessageBox.Yes):
             tab.delete_surface()
-        self.assertEqual(tab.surfaces, [])
+        self.assertEqual([s.name for s in tab.surfaces], ["Ground", "Paper"])
 
     def test_shown_in_the_3d_view(self):
         self.teach([on_slope(260, -40), on_slope(340, -40), on_slope(340, 40), on_slope(260, 40)])
-        self.wait_for(lambda: self.window.robot_view._surfaces, timeout=5)
         view = self.window.robot_view
-        outline, points, names, selected, centre, normal = view._surfaces[0]
-        self.assertTrue(selected)
-        self.assertEqual(len(outline), 5)
+        self.wait_for(lambda: len(view._surfaces) == 3 and view._surfaces[-1]["outline"] is not None
+                      and len(view._surfaces[-1]["outline"]) == 5, timeout=5)
+        shown = view._surfaces[-1]
+        self.assertTrue(shown["selected"])
+        np.testing.assert_allclose(np.linalg.norm(shown["disc"] - shown["centre"], axis=1), 500.0)  # 50 cm round it,
+        np.testing.assert_allclose((shown["disc"] - shown["centre"]) @ shown["normal"], 0.0, atol=1e-9)  # on its plane.
         self.assertTrue(view.surface_fill_item.visible() and view.surface_line_item.visible())
         self.assertEqual(len(view.surface_label_items), 4)
         view.set_item_visible("surfaces", False)
@@ -160,8 +162,10 @@ class SurfaceTabTests(unittest.TestCase):
         moved = view.model.tcp_pose(view.target, view.tool_offset)[:3, 3] * 1000.0
         np.testing.assert_allclose(moved - tip, plane.normal * 10.0, atol=0.2)
         # Orientation lock into the surface: the locked tool axis stays perpendicular to it.
-        window.down_reference.setCurrentIndex(window.down_reference.findData("surface"))
-        window.axis_down.setCurrentIndex({2: 1, 0: 2, 1: 3}[pen])  # Tool <pen axis> down.
+        self.wait_for(lambda: window.cartesian_surface.findData(surface.name) >= 0, timeout=5)
+        window.cartesian_surface.setCurrentIndex(window.cartesian_surface.findData(surface.name))
+        window.orientation.setCurrentIndex(1)
+        self.assertEqual(window.selected_down_axis(), pen)
         window.xyz[0].setValue(window.xyz[0].value() + 5.0)
         np.testing.assert_allclose(window.down_vector(), -plane.normal, atol=1e-9)
         self.assertGreater(float(pen_axis() @ -plane.normal), math.cos(math.radians(1.0)))
@@ -173,8 +177,7 @@ class SurfaceTabTests(unittest.TestCase):
         plotter.add_file(str(self.svg))
         self.wait_for(lambda: plotter.paper_on.findData(surface.name) >= 0, timeout=5)  # After the tab's 80 ms.
         plotter.paper_on.setCurrentIndex(plotter.paper_on.findData(surface.name))
-        self.assertFalse(plotter.z_row.isEnabled() or plotter.place_spins["rx"].isEnabled())
-        self.assertIn("perpendicular", plotter.surface_info.text())
+        self.assertIn("tilt", plotter.surface_info.text())
         frame = plotter.frame()
         np.testing.assert_allclose(frame.normal(), plane.normal, atol=1e-9)
         plotter.generate_track()
@@ -203,7 +206,7 @@ class SurfaceTabTests(unittest.TestCase):
         plotter.generate_track()
         self.assertIsNone(plotter.worker)
         # Opening the file elsewhere brings the surface back.
-        self.window.surface_tab.surfaces.clear(); self.window.surface_tab._fill_list()
+        del self.window.surface_tab.surfaces[1:]; self.window.surface_tab._fill_list()
         plotter.open_workspace(str(path))
         self.assertEqual(plotter.on_surface(), surface.name)
         self.assertEqual(len(self.window.surface_tab.surface(surface.name).points), 4)

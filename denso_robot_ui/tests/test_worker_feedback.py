@@ -59,6 +59,16 @@ class WorkerFeedbackTests(unittest.TestCase):
         with self.assertRaisesRegex(MotionRejected, "moved during"):
             worker._validate_collision_path((0.0,) * 6, (1.0,) * 6, "joint")
 
+    def test_a_move_right_after_another_waits_until_the_arm_has_settled(self):
+        """The arm creeps on after MotionComp; the next move was refused as "Robot moved"
+        (robot, 2026-12-31: the way to the plot start, four times)."""
+        rest = [0.04, 0.02, 0.005, 0.0, 0.0]
+        self.client.get_joint_positions = lambda: (rest.pop(0) if rest else 0.0,) * 6
+        worker = RobotWorker(self.client, Mock(), collision_guard_enabled=True)
+        current = worker._settled_joints(self.client.get_joint_positions())
+        worker._validate_collision_path(current, (1.0,) * 6, "joint")
+        self.assertEqual(current, (0.0,) * 6)
+
     def test_free_curves_are_defined_in_order_in_parts_with_other_requests_between(self):
         calls = []
         def prepare(points, cancelled=None, budget_s=None, in_turn=False):

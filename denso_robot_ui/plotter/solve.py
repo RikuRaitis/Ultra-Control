@@ -68,12 +68,12 @@ def _substeps(joints, index):
     return [start + (end - start) * step / steps for step in range(1, steps + 1)]
 
 
-def _clear_poses(clear_many, joints, first, end):
-    """{waypoint: [clear per substep]} for waypoints first..end-1 (checker.clear_many)."""
+def _pose_doubts(doubts_many, joints, first, end):
+    """{waypoint: [doubts per substep]} for waypoints first..end-1 (checker.doubts_many)."""
     poses = {index: _substeps(joints, index) for index in range(first, end)}
     rows = [pose for index in range(first, end) for pose in poses[index]]
-    flags = iter(clear_many(np.array(rows)) if rows else ())
-    return {index: [bool(next(flags)) for _ in poses[index]] for index in range(first, end)}
+    doubts = iter(doubts_many(np.array(rows)) if rows else ())
+    return {index: [next(doubts) for _ in poses[index]] for index in range(first, end)}
 
 
 def check_track_collisions(checker, track, solution, cancelled=lambda: False, progress=lambda percent: None,
@@ -91,24 +91,28 @@ def check_track_collisions(checker, track, solution, cancelled=lambda: False, pr
     count = len(joints)
     last_percent = -1
     reported = set()
-    clear_many = getattr(checker, "clear_many", None) if hasattr(type(checker), "clear_many") else None
-    clear, batch_end = None, 0
+    doubts_many = checker.doubts_many if hasattr(type(checker), "doubts_many") else None
+    doubts, batch_end = None, 0
     for index in range(count):
         if cancelled():
             return False
         start = joints[max(index - 1, 0)]
         end = joints[index]
         steps = max(1, int(np.ceil(np.abs(end - start).max() / COLLISION_STEP_DEG))) if index else 1
-        if clear_many is not None and index >= batch_end:
+        if doubts_many is not None and index >= batch_end:
             # The next waypoints' poses at once (10.1 #26): only those the quick tests can't
-            # clear go to the guard one by one.
+            # clear go to the guard one by one, and only with the pairs of parts in doubt.
             batch_end = min(count, index + CLEAR_BATCH)
-            clear = _clear_poses(clear_many, joints, index, batch_end)
+            doubts = _pose_doubts(doubts_many, joints, index, batch_end)
         for step in range(1, steps + 1):
-            flags = clear.get(index) if clear is not None else None
-            if flags and len(flags) == steps and flags[step - 1]:
-                continue
-            pairs = checker.collisions(start + (end - start) * step / steps)
+            found = doubts.get(index) if doubts is not None else None
+            limited = {}
+            if found and len(found) == steps:
+                if found[step - 1] is None:
+                    continue
+                only, ground = found[step - 1]
+                limited = {"only": only, "ground": ground}
+            pairs = checker.collisions(start + (end - start) * step / steps, **limited)
             if pairs:
                 solution.failed[index] = True
                 solution.ok[index] = False
@@ -201,7 +205,20 @@ def solve_track(model, track, seed_deg, tool_offset_m, pen_axis, pen_direction, 
     previous = None
     last_percent = -1
     turned_at = []  # pen_angles: waypoints where the pen angle changed.
-    for index, point in enumerate(track.points):
+    remaining = enumerate(track.points)
+    if watch is None and count:
+        # The whole track in closed form; only when a waypoint has a problem, step by step.
+        turned = rotation if pen_angles is None else pen_orientation(pen_axis, pen_direction, pen_angles[0])
+        start, _, _ = model.solve_flange_pose(seed, track.points[0] / 1000.0 - turned @ offset, turned, START_ITERATIONS)
+        exact = _solve_exact(model, track, wanted, _wrap_wrist(start), turned, offset, limits, pen_angles, pen_axis,
+                             pen_direction, screen)
+        if exact is not None and (screen or fail_fast or not exact[3]):
+            joints, ok, failed, problems = exact
+            remaining = ()
+            if pen_angles is not None:
+                turned_at = list(np.flatnonzero((np.abs(np.diff(pen_angles)) > PEN_TURN_SHOWN_DEG) & wanted[1:]) + 1)
+            progress(100)
+    for index, point in remaining:
         if cancelled():
             return None
         if not wanted[index]:
@@ -261,6 +278,96 @@ def solve_track(model, track, seed_deg, tool_offset_m, pen_axis, pen_direction, 
     return TrackSolution(joints, ok, failed, problems, extra_keys=extra)
 
 
+def _pen_orientations(pen_axis, pen_direction, angles):
+    """pen_orientation for every angle, (N, 3, 3): each different angle worked out once."""
+    values, index = np.unique(np.asarray(angles, float), return_inverse=True)
+    return np.array([pen_orientation(pen_axis, pen_direction, value) for value in values])[index.reshape(-1)]
+
+
+EXACT_CHUNK = 20000  # Waypoints solved at once in closed form, at most.
+
+
+def _exact_joints(model, track, wanted, start, rotations, offset, limits, screen):
+    """The waypoints `wanted` (indexes) solved in closed form, all at once: (joints (N, 6), number
+    of them without a problem). `start`: the first one's joints (its wrist, and J4 and J6 as
+    turned there, are kept along the track, as when each waypoint is solved from the one before);
+    after a joint move the arm goes on from the plan's track.seed. `rotations`: one flange
+    rotation, or one per waypoint of `wanted`. The same limits as _waypoint_problem, checked with
+    the model's own forward kinematics. None when the arm's configuration isn't the closed form's."""
+    from .arm_ik import ClosedForm
+    arm = ClosedForm(model)
+    rotations = np.broadcast_to(rotations, (len(wanted), 3, 3))
+    flange = track.points[wanted] / 1000.0 - rotations @ offset
+    jumps = [] if track.joint is None else [k for k in np.flatnonzero(np.asarray(track.joint, bool)[wanted]) if k]
+    edges = [0, *jumps, len(wanted)]
+    joints, good = np.empty((len(wanted), 6)), np.empty(len(wanted), bool)
+    for first, last in zip(edges, edges[1:]):
+        seed = start if first == 0 else np.asarray(track.seed[wanted[first]], float)
+        if not np.isfinite(seed).all():
+            return None
+        part = np.concatenate([arm.joints(flange[i:min(i + EXACT_CHUNK, last)], rotations[i:min(i + EXACT_CHUNK, last)],
+                                          (1.0 if seed[4] >= 0 else -1.0,))[0][:, 0]
+                               for i in range(first, last, EXACT_CHUNK)])
+        part[:, (3, 5)] = np.unwrap(part[:, (3, 5)], axis=0)
+        part = np.degrees(part)
+        part[:, (3, 5)] += 360.0 * np.round((seed[[3, 5]] - part[0, (3, 5)]) / 360.0)
+        if np.abs(part[0] - seed).max() > (POSE_TOLERANCE_DEG if first == 0 else 1.0):
+            return None  # Another configuration (or the wrist straight): solved step by step.
+        joints[first:last] = part
+    for i in range(0, len(wanted), EXACT_CHUNK):
+        poses = model.kinematics.forward(np.radians(joints[i:i + EXACT_CHUNK]))
+        off = np.linalg.norm(poses[:, :3, 3] - flange[i:i + EXACT_CHUNK], axis=1)
+        # The angle between two rotations from the length of their difference (exact near 0).
+        turned = np.linalg.norm(poses[:, :3, :3] - rotations[i:i + EXACT_CHUNK], axis=(1, 2)) / math.sqrt(8.0)
+        good[i:i + EXACT_CHUNK] = ((off <= POSE_TOLERANCE_M)
+                                   & (np.degrees(2.0 * np.arcsin(np.minimum(turned, 1.0))) <= POSE_TOLERANCE_DEG))
+    low, high = np.array(limits, float).T
+    good &= ((joints >= low) & (joints <= high)).all(axis=1) & (np.abs(joints[:, 4]) >= J5_MIN_DEG)
+    if not screen:
+        step = np.abs(np.diff(joints, axis=0)).max(axis=1, initial=0.0) <= MAX_JOINT_STEP_DEG
+        step[[k - 1 for k in jumps]] = True
+        good[1:] &= step
+    return joints, len(good) if good.all() else int(np.argmin(good))
+
+
+def _solve_exact(model, track, wanted, start, orientation, offset, limits, pen_angles, pen_axis, pen_direction, screen):
+    """(joints (M, 6), ok, failed, problems) of a whole track solved in closed form, up to its first
+    problem waypoint as with solve_track's `fail_fast`; None when it must be solved step by step."""
+    if not hasattr(model, "arm_joints"):
+        return None
+    indexes = np.flatnonzero(wanted)
+    rotations = orientation if pen_angles is None else _pen_orientations(pen_axis, pen_direction,
+                                                                         np.asarray(pen_angles)[indexes])
+    solved = _exact_joints(model, track, indexes, start, rotations, offset, limits, screen)
+    if solved is None:
+        return None
+    exact, count = solved
+    joints = np.full((len(track.points), 6), np.nan)
+    ok, failed, problems = ~wanted, np.zeros(len(wanted), bool), []
+    joints[indexes[:count]], ok[indexes[:count]] = exact[:count], True
+    if count < len(indexes):
+        # The first problem waypoint: the step-by-step solver has the last word, and says what is wrong.
+        index = indexes[count]
+        if count == 0:
+            return None
+        rotation = rotations if pen_angles is None else rotations[count]
+        joint_move = track.joint is not None and bool(track.joint[index])
+        seed = np.asarray(track.seed[index], float) if joint_move else exact[count - 1]
+        if pen_angles is not None and not joint_move:
+            seed = _turn_flange(model, seed, rotation)
+        values, position_error, rotation_error = model.solve_flange_pose(
+            seed, track.points[index] / 1000.0 - rotation @ offset, rotation,
+            START_ITERATIONS if joint_move else POSE_ITERATIONS)
+        problem = _waypoint_problem(index, track.points[index], values, position_error, rotation_error, limits,
+                                    None if screen or joint_move else exact[count - 1],
+                                    "with the pen at the same angle")
+        if problem is None:
+            return None
+        ok[index:], failed[index] = False, True
+        problems.append(problem)
+    return joints, ok, failed, problems
+
+
 def _solve_many(model, track, starts, orientations, tool_offset_m, pen_axis, pen_direction, joint_limits,
                 pen_angles=None, cancelled=lambda: False, screen=True, progress=None):
     """solve_track(screen=True), or with `screen` False solve_track(fail_fast=True), for
@@ -284,7 +391,24 @@ def _solve_many(model, track, starts, orientations, tool_offset_m, pen_axis, pen
     seeds = np.array([np.asarray(start, dtype=float)[:6] for start in starts])
     limits = [joint_limits[f"J{i}"] for i in range(1, 7)]
     rotations = np.array([np.asarray(orientation, dtype=float) for orientation in orientations])
-    going = np.arange(rows)  # Rows without a problem waypoint so far.
+    slow = []  # Rows the closed form can't settle: solved step by step.
+    for row in range(rows):
+        if cancelled():
+            return None
+        first, _, _ = model.solve_flange_pose(seeds[row], track.points[0] / 1000.0 - rotations[row] @ offset,
+                                              rotations[row], START_ITERATIONS)
+        exact = _solve_exact(model, track, wanted, _wrap_wrist(first), rotations[row], offset, limits,
+                             None if pen_angles is None else pen_angles[row], pen_axis, pen_direction, screen)
+        if exact is None:
+            slow.append(row)
+            continue
+        joints[row], ok[row], failed[row], problems[row] = exact
+        if pen_angles is not None:
+            turned = np.abs(np.diff(pen_angles[row])) > PEN_TURN_SHOWN_DEG
+            turned_at[row] = list(np.flatnonzero(turned & wanted[1:]) + 1)
+        if progress is not None:
+            progress((row + 1) * 100 // rows)
+    going = np.array(slow, dtype=int)  # Rows without a problem waypoint so far.
     previous = np.full((rows, 6), np.nan)  # Each row's last solved waypoint (the jump check).
     first_done = False
     last_percent = -1
@@ -568,7 +692,7 @@ def wrist_travel_deg(joints):
 def solve_track_best(model, track, tool_offset_m, pen_axis, pen_direction, joint_limits,
                      cancelled=lambda: False, progress=lambda percent: None, check=None,
                      trying=lambda angle: None, angles=PEN_ANGLES_DEG, wrists=WRIST_SEEDS_DEG, watch=None,
-                     along=None, keep_going=False):
+                     along=None, keep_going=False, collides=None, report=True):
     """The pen angle and wrist posture with the least wrist travel that draws the whole track.
 
     Independent of the arm's current pose: angles from `angles` are tried from a fixed
@@ -591,6 +715,11 @@ def solve_track_best(model, track, tool_offset_m, pen_axis, pen_direction, joint
     `along`; solutions have `lines_only` and `along_line` set.
 
     `keep_going`: see solve_track; for the report when no angle works.
+
+    `collides(joints)`: True when some of these poses certainly collides, looked for quickly
+    before `check`, so a candidate that can't pass is turned down at once (2026-12-31).
+    `report` False: when no angle works, the solution returned says only that (not which
+    waypoints): the caller tries something else first.
     """
     arguments = (model, track)
     along = None if along is None else np.asarray(along, float)
@@ -685,7 +814,9 @@ def solve_track_best(model, track, tool_offset_m, pen_axis, pen_direction, joint
     if not screen_all([angle for index, angle in enumerate(angles) if angle not in tried and
                        working.intersection((angles[index - 1], angles[(index + 1) % len(angles)]))]):
         return None
-    candidates.sort(key=lambda candidate: candidate[:2])
+    # The wrist's two postures often travel the same: rounding must not choose between them (a run
+    # turns the wrist to the one nearest the arm anyway, nearest_wrist).
+    candidates.sort(key=lambda candidate: (round(candidate[0], 2), candidate[1]))
     collision_failure = None  # The best solution that only the check failed: the most useful report.
     unchecked = None  # Its marks before its check, which stopped at the first collision.
     solved = {}  # Candidates solved ahead, in a batch.
@@ -722,20 +853,25 @@ def solve_track_best(model, track, tool_offset_m, pen_axis, pen_direction, joint
         before = None
         if solution.reachable and check is not None:
             before = (solution.ok.copy(), solution.failed.copy(), len(solution.problems))
-            if not check(solution, first_only=True):
+            if collides is not None and collides(solution.joints):
+                solution.ok[-1], solution.failed[-1] = False, True  # Which waypoints: the full check below.
+            elif not check(solution, first_only=True):
                 return None
         if solution.reachable:
             return solution
         if collision_failure is None and not np.isnan(solution.joints).any():
             collision_failure, unchecked = solution, before
     if collision_failure is not None:
-        if unchecked is not None:  # Every collision of the one reported (the red waypoints).
+        if unchecked is not None and report:  # Every collision of the one reported (the red waypoints).
             ok, failed, count = unchecked
             collision_failure.ok[:], collision_failure.failed[:] = ok, failed
             del collision_failure.problems[count:]
             if not check(collision_failure):
                 return None
         return collision_failure
+    if not report:
+        count = len(track.points)
+        return TrackSolution(np.full((count, 6), np.nan), np.zeros(count, bool), np.zeros(count, bool), [])
     # Nothing works: the first angle's full report (every problem waypoint, up to MAX_FAILURES).
     seed = [base, SEED_SHOULDER_DEG, SEED_ELBOW_DEG, 0.0, wrists[0], 0.0]
     solution = mark(solve_track(*arguments, seed, *common, cancelled=cancelled, progress=progress,
@@ -750,7 +886,15 @@ def _check_linear_moves(model, track, joints, tool_offset_m, ok, failed, problem
     from ..ui.point_paths import tool_path_mm
 
     keys = np.flatnonzero(track.key if keys is None else keys)
-    for a, b in zip(keys, keys[1:]):
+    # Where the tool keeps its orientation and both ends are on their points, the pen goes straight.
+    poses = model.kinematics.forward(np.radians(joints[keys]))
+    offset = np.zeros(3) if tool_offset_m is None else np.asarray(tool_offset_m, float)
+    off = np.linalg.norm(poses[:, :3, 3] + poses[:, :3, :3] @ offset - track.points[keys] / 1000.0, axis=1) * 1000.0
+    turned = np.linalg.norm(np.diff(poses[:, :3, :3], axis=0), axis=(1, 2)) * np.linalg.norm(offset) * 1000.0
+    straight = np.maximum(off[:-1], off[1:]) + turned < MAX_PEN_DEVIATION_MM / 2
+    for a, b, sure in zip(keys, keys[1:], straight):
+        if sure:
+            continue
         if track.via is not None and track.via[b] >= 0:
             # Move C: the controller moves the flange on the circle through the three
             # solved flange positions. The tool keeps one orientation, so the pen tip

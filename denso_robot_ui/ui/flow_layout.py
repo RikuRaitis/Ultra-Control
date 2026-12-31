@@ -8,10 +8,11 @@ from PySide6.QtWidgets import QHBoxLayout, QLayout, QLabel, QSizePolicy, QWidget
 
 
 class FlowLayout(QLayout):
-    def __init__(self, parent=None, spacing=8, row_spacing=6):
+    def __init__(self, parent=None, spacing=8, row_spacing=6, justify=False):
         super().__init__(parent)
         self._items = []
         self._spacing, self._row_spacing = spacing, row_spacing
+        self._justify = justify  # Every row from the left edge to the right one, the rows about as full.
         self.setContentsMargins(QMargins(0, 0, 0, 0))
 
     def addItem(self, item):
@@ -55,18 +56,48 @@ class FlowLayout(QLayout):
     def _arrange(self, rect, apply):
         margins = self.contentsMargins()
         area = rect.adjusted(margins.left(), margins.top(), -margins.right(), -margins.bottom())
-        x, y, line_height = area.x(), area.y(), 0
-        visible = [item for item in self._items if not item.isEmpty()]
-        for item in visible:
-            hint = item.sizeHint()
-            if x > area.x() and x + hint.width() > area.right() + 1:
-                x, y = area.x(), y + line_height + self._row_spacing
-                line_height = 0
-            if apply:
-                item.setGeometry(QRect(QPoint(x, y), QSize(min(hint.width(), area.width()), hint.height())))
-            x += hint.width() + self._spacing
-            line_height = max(line_height, hint.height())
-        return y + line_height - rect.y() + margins.bottom()
+        y = area.y()
+        for number, row in enumerate(self._rows(area.width())):
+            if number:
+                y += self._row_spacing
+            widths = [min(item.sizeHint().width(), area.width()) for item in row]
+            free = area.width() - sum(widths) - self._spacing * (len(row) - 1)
+            if self._justify and free > 0:
+                widths = [width + free * (k + 1) // len(row) - free * k // len(row) for k, width in enumerate(widths)]
+            x = area.x()
+            for item, width in zip(row, widths):
+                if apply:
+                    item.setGeometry(QRect(QPoint(x, y), QSize(width, item.sizeHint().height())))
+                x += width + self._spacing
+            y += max(item.sizeHint().height() for item in row)
+        return y - rect.y() + margins.bottom()
+
+    def _rows(self, width):
+        """The items in rows no wider than `width`; justified, as few rows as fit, about as full."""
+        items = [item for item in self._items if not item.isEmpty()]
+        rows = self._wrap(items, width)
+        if self._justify and len(rows) > 1:
+            low, high = 0, width
+            while low < high:  # The narrowest width that still needs no more rows.
+                middle = (low + high) // 2
+                if len(self._wrap(items, middle)) <= len(rows):
+                    high = middle
+                else:
+                    low = middle + 1
+            rows = self._wrap(items, high)
+        return rows
+
+    def _wrap(self, items, width):
+        rows, used = [], 0
+        for item in items:
+            wide = item.sizeHint().width()
+            if rows and used + self._spacing + wide <= width:
+                rows[-1].append(item)
+                used += self._spacing + wide
+            else:
+                rows.append([item])
+                used = wide
+        return rows
 
 
 def labelled(text, widget, tooltip=None):

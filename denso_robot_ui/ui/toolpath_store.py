@@ -20,7 +20,7 @@ LOG = logging.getLogger("denso_robot_ui.ui.plotter_tab")  # The plotter's log li
 # a change to the solver, the robot model, the pen path check or the self-collision check
 # means solving again. Track building is not listed: the key hashes the built track itself.
 SOLVER_SOURCES = tuple(Path(__file__).resolve().parents[1] / name for name in
-                       ("plotter/solve.py", "plotter/reach.py", "ui/robot_model.py", "ui/point_paths.py", "robot/collision.py"))
+                       ("plotter/solve.py", "plotter/arm_ik.py", "plotter/reach.py", "ui/robot_model.py", "ui/point_paths.py", "robot/collision.py"))
 
 
 class ToolpathStoreMixin:

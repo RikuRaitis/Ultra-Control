@@ -160,14 +160,6 @@ def run_points(session, visits, plane, args):
             f"{pen_angle_deg(window, joints, plane):.2f}° off the normal. Measure the gap now.")
 
 
-def lifted(surface, plane, lift):
-    """A copy of the surface `lift` mm out along its normal (never saved)."""
-    from ..plotter.surface import Surface, SurfacePoint
-    copy = Surface(f"{surface.name} +{lift:g} mm (check)", flip=surface.flip)
-    copy.points = [SurfacePoint(p.name, list(np.asarray(p.xyz, float) + plane.normal * lift)) for p in surface.points]
-    return copy
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--surface", help="a surface saved in settings.json (default: the one selected)")
@@ -190,7 +182,7 @@ def main():
         raise SystemExit("--hover and --lift are 0 or more; --clearance at least 10 mm and above --hover")
     typed = parse_points(args.points) if args.points else None
 
-    from ..plotter.surface import Surface, SurfacePoint, fit_plane
+    from ..plotter.surface import Surface, SurfacePoint
     from .session import Session
     session = Session("Surface check", go=args.go, mock=args.mock, tool=args.tool)
     window, say, wait, abort, spin = session.window, session.say, session.wait, session.abort, session.spin
@@ -199,17 +191,19 @@ def main():
     say(f"Surface check, {'ON THE ROBOT (--go)' if args.go else 'DRY RUN (nothing moves)'}")
     session.connect()
     window.self_collision_guard.setChecked(True)
-    window.ground_check.setChecked(True)
+    window.check_surface("Ground", True)
     window.speed.setValue(args.speed)
     if typed:
         surface = Surface("Check surface", [SurfacePoint(f"P{i}", xyz) for i, xyz in enumerate(typed, 1)], args.flip)
-        tab.surfaces.append(surface)
+        tab.add(surface)
     else:
         surface = tab.surface(args.surface) if args.surface else tab.selected()
         if surface is None:
             abort(f"no surface {args.surface or '(none selected)'} in settings.json; saved: "
                   f"{[s.name for s in tab.surfaces] or 'none'}. Teach one on the Surface tab, or use --points")
-    plane = fit_plane(surface.xyz(), surface.flip)
+    if surface.fixed and not args.no_points:
+        abort(f"{surface.name} has no points to visit: use --no-points, or --surface with a taught one")
+    plane = surface.plane()
     say(f"{surface.name}: {len(surface.points)} points, tilt {plane.tilt_deg:.1f}°, normal "
         f"{np.round(plane.normal, 3).tolist()}, centre {np.round(plane.centre, 1).tolist()}, flatness "
         f"{plane.flatness_mm:.2f} mm; tool {window.tool_tab.tool.name}")
@@ -230,12 +224,9 @@ def main():
                            (plotter.pen_change_blend, False), (plotter.return_to_start, True),
                            (plotter.skip_unreachable, False), (plotter.change_config, False)):
             box.setChecked(value)
-        copy = lifted(surface, plane, args.lift)
-        tab.surfaces.append(copy)
-        tab._fill_list(copy.name)
-        tab._changed()
-        wait(lambda: plotter.paper_on.findData(copy.name) >= 0, 5, "the lifted surface in Paper on")
-        plotter.paper_on.setCurrentIndex(plotter.paper_on.findData(copy.name))
+        wait(lambda: plotter.paper_on.findData(surface.name) >= 0 or plotter._fill_paper_on(), 5, "the surface in Plot to")
+        plotter.surface_lift_mm = args.lift  # Out along the normal.
+        plotter.plot_on(surface.name)
         drawn_on = plotter.surface_plane()[0]
         if drawn_on is None:
             abort(f"can't plot on {surface.name}: {plotter.surface_info.text()}")

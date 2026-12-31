@@ -441,14 +441,14 @@ class ToolTabTests(unittest.TestCase):
     def test_ground_check_setting(self):
         window = self.window
         with patch.object(config, "COLLISION_GROUND_CHECK", True, create=True):
-            window.ground_check.setChecked(True)
+            window.check_surface("Ground", True)
         guard = window.collision_checker()
         self.assertTrue(guard.ground_check)
         window._copy_joint_targets([0, 105, 60, 0, 15, 0])  # The arm down at the ground.
         window._refresh_collision_preview()
         self.assertIn("ground", window.collision_status.text())
         key = window.tool_key()
-        window.ground_check.setChecked(False)
+        window.check_surface("Ground", False)
         self.assertFalse(guard.ground_check)
         self.assertNotEqual(window.tool_key(), key)
         window._refresh_collision_preview()

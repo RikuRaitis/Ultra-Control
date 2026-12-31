@@ -208,6 +208,15 @@ class ExactTrackTests(unittest.TestCase):
         self.assertLess(cKDTree(truth).query(drawn)[0].max(), SPLINE_TOLERANCE_MM + 0.01)
         self.assertLess(cKDTree(drawn).query(truth)[0].max(), SPLINE_TOLERANCE_MM + 0.01)
 
+    def test_random_curves_stay_within_tolerance(self):
+        # Measured every 0.02 mm, five times finer than curve_points' own check.
+        rng = np.random.default_rng(1)
+        for size in (1, 5, 30, 5, 30, 30):
+            controls = np.column_stack([rng.uniform(-size, size, (4, 2)), np.zeros(4)])
+            dense = bezier(*controls, np.linspace(0, 1, 6001))
+            with self.subTest(size=size):
+                self.assert_drawn_within_tolerance(curve_points([("curve", dense)]), dense)
+
     def test_closed_curve_is_checked_as_the_preview_draws_it(self):
         t = np.linspace(0, 2 * math.pi, 40001)
         ellipse = np.c_[40 * np.cos(t), 15 * np.sin(t), np.zeros_like(t)]

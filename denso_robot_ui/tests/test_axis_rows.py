@@ -158,27 +158,29 @@ class AnglesTabTests(unittest.TestCase):
 
     def test_restriction_kept_by_the_wrist_for_j1_to_j3(self):
         window, view = self.window, self.window.robot_view
+        window.tool_axis = lambda: 2  # A tool whose axis is the flange's Z.
         names = [f"joint{i}" for i in range(1, 7)]
         window._copy_joint_targets([0, 30, 90, 0, 60, 0])  # Flange Z axis down.
-        with QSignalBlocker(window.axis_down):
-            window.axis_down.setCurrentIndex(1)  # Tool Z down.
+        with QSignalBlocker(window.orientation):
+            window.orientation.setCurrentIndex(1)  # Perpendicular to the Ground.
         for joint, value in ((0, 25), (1, 40), (2, 100)):
             window.joint_spins[joint].setValue(value)
-            self.assertEqual(window.axis_down.currentText(), "Tool Z down")
+            self.assertEqual(window.orientation_text(), "Perpendicular to Ground")
             self.assertEqual(window.joint_spins[joint].value(), value)
             pose = view.model.tcp_pose(dict(zip(names, [s.value() for s in window.joint_spins])))
             self.assertLess(np.degrees(np.arccos(np.clip(-pose[2, 2], -1, 1))), 0.5)
         window.joint_spins[4].setValue(30)  # J5 sets the orientation itself.
-        self.assertEqual(window.axis_down.currentText(), "Free")
+        self.assertEqual(window.orientation.currentText(), "Free")
 
     def test_copied_targets_keep_the_restriction_only_if_they_satisfy_it(self):
         window = self.window
-        with QSignalBlocker(window.axis_down):
-            window.axis_down.setCurrentIndex(1)  # Tool Z down (the saved TOOL_DOWN_AXIS, say).
+        window.tool_axis = lambda: 2
+        with QSignalBlocker(window.orientation):
+            window.orientation.setCurrentIndex(1)
         window._copy_joint_targets([10, 30, 90, 0, 60, 0])  # As copying from the robot: flange Z axis down.
-        self.assertEqual(window.axis_down.currentText(), "Tool Z down")
+        self.assertEqual(window.orientation_text(), "Perpendicular to Ground")
         window._copy_joint_targets([10, 30, 90, 0, 30, 0])  # The tool is tilted: the restriction cannot hold.
-        self.assertEqual(window.axis_down.currentText(), "Free")
+        self.assertEqual(window.orientation.currentText(), "Free")
 
     def test_tabs_scroll_on_their_own_and_never_sideways(self):
         window = self.window
@@ -215,9 +217,9 @@ class AnglesTabTests(unittest.TestCase):
         self.connect()
         window.execute_mode.setChecked(True)
         window.tabs.setCurrentWidget(window.joint_page)
-        # Target edits (joint fields, the plotter's paper height) are not sent.
+        # Target edits (joint fields, the surface plotted on) are not sent.
         window.joint_spins[0].setValue(window.joint_spins[0].value() + 5)
-        window.plotter.place_spins["z"].setValue(window.plotter.place_spins["z"].value() - 20)
+        window.plotter.plot_at_height(-20)
         self.app.processEvents()
         self.assertEqual(moves, [])
         # A jog step button moves the robot straight away, from its actual pose.
@@ -273,19 +275,21 @@ class AnglesTabTests(unittest.TestCase):
 
     def test_plotter_pen_z_row_shows_and_moves_the_pen_tip(self):
         window, plotter = self.window, self.window.plotter
-        # Paper height is given by hand: no actual box, no reset.
-        self.assertFalse(plotter.z_row.actual.isVisibleTo(plotter) or plotter.z_row.reset.isVisibleTo(plotter))
         self.assertIsNone(plotter.pen_row.actual_value)
         self.connect()
         tip = window.robot_view.model.tcp_pose(window.robot_view.current, window.robot_view.tool_offset)[2, 3]
-        self.assertAlmostEqual(plotter.pen_row.actual_value, tip * 1000, places=6)
-        self.assertIsNone(plotter.z_row.actual_value)
+        self.assertAlmostEqual(plotter.pen_row.actual_value, tip * 1000, places=6)  # Above the Ground: Z.
+        window._copy_joint_targets([1.66, 64.83, 109.09, 13.55, -84.01, -1.43])  # Low enough for the pen to stand upright.
         before = plotter.pen_target_z()
         plotter.pen_row.spin.setValue(before - 5.0)  # Lower the pen tip 5 mm (target only).
         self.assertAlmostEqual(plotter.pen_target_z(), before - 5.0, delta=0.1)
+        self.assertLess(plotter.off_perpendicular_deg(), 0.1)  # And turned perpendicular.
         self.assertAlmostEqual(plotter.pen_row.spin.value(), plotter.pen_target_z(), places=1)
         window.xyz[2].setValue(window.xyz[2].value() + 3.0)  # A Cartesian Z edit shows in Pen Z.
         self.assertAlmostEqual(plotter.pen_row.spin.value(), plotter.pen_target_z(), places=1)
+        plotter.plot_at_height(40.0)  # Another surface: the height above it.
+        self.assertAlmostEqual(plotter.pen_row.spin.value(), window.robot_view.model.tcp_pose(
+            window.robot_view.target, window.robot_view.tool_offset)[2, 3] * 1000 - 40.0, delta=0.06)
 
     def test_tool_tip_ball_marks_the_cartesian_target_point(self):
         window, view = self.window, self.window.robot_view

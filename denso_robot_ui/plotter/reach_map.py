@@ -80,9 +80,10 @@ def _smooth_edge(values, rays, closed):
 
 def trace_reach(reachable, z_mm=0.0, extent_mm=EXTENT_MM, azimuth_step_deg=AZIMUTH_STEP_DEG,
                 ray_step_mm=RAY_STEP_MM, edge_mm=EDGE_MM, smooth_rays=SMOOTH_RAYS,
-                progress=lambda percent: None):
+                progress=lambda percent: None, to_points=None):
     """The reachable area's edge as one closed line (N, 2) in mm, or None when nothing is
-    reachable. `reachable(points (N, 3) mm)` -> (N,) bool. On each ray the outer reachable
+    reachable. `reachable(points (N, 3) mm)` -> (N,) bool. `to_points((N, 2) mm)` puts the rays on
+    another plane than the level one at `z_mm` (surface_reach). On each ray the outer reachable
     stretch counts (a pocket of one sample inside it is left out)."""
     azimuths = np.radians(np.arange(0.0, 360.0, azimuth_step_deg))
     radii = np.arange(0.0, extent_mm + 1e-9, ray_step_mm)
@@ -90,7 +91,7 @@ def trace_reach(reachable, z_mm=0.0, extent_mm=EXTENT_MM, azimuth_step_deg=AZIMU
 
     def points(rays, r):
         xy = directions[rays] * np.asarray(r, float)[:, None]
-        return np.column_stack([xy, np.full(len(xy), float(z_mm))])
+        return np.column_stack([xy, np.full(len(xy), float(z_mm))]) if to_points is None else to_points(xy)
     # Each ray from the outside in, all rays a radius at a time, until two unreachable samples
     # in a row after reachable ones: the hole near the base, where every pose must be checked
     # (about 72 a point), is not searched further.
@@ -222,16 +223,42 @@ def radius_range_mm(outline_mm):
     return float(r.min()), float(r.max())
 
 
+def _planner(model, checker, offset_m, pen_axis, direction, joint_limits):
+    from .reach import ReachPlanner
+    from .solve import pen_orientation
+    planner = ReachPlanner(model, [], -direction, 0.0, 0.0, offset_m, pen_axis, direction, joint_limits, checker)
+    planner.angles = np.arange(0.0, 360.0, ANGLE_STEP_DEG)
+    planner.rotations = np.array([pen_orientation(pen_axis, direction, a) for a in planner.angles])
+    return planner
+
+
+def surface_reach(model, checker, offset_m, pen_axis, plane, joint_limits, cancelled=lambda: False,
+                  progress=lambda percent: None):
+    """The reach line (N, 3) mm on a surface (Surface tab): as a tool's reach limit, but on its plane,
+    the pen perpendicular to it. The rays start where the shoulder is nearest the plane: the arm
+    reaches about equally far from there in every direction. ValueError when nothing is reachable."""
+    from .arm_ik import ClosedForm
+    from .track import Placement
+    rx, ry = plane.angles()
+    axes = Placement(rx=rx, ry=ry).rotation()[:, :2]
+    shoulder = np.array([0.0, 0.0, ClosedForm(model).shoulder_z * 1000.0])
+    foot = shoulder - ((shoulder - plane.centre) @ plane.normal) * plane.normal
+
+    def to_points(uv):
+        return foot + np.asarray(uv, float) @ axes.T
+    planner = _planner(model, checker, offset_m, pen_axis, -np.asarray(plane.normal, float), joint_limits)
+    line = trace_reach(lambda points: _reachable(planner, points, cancelled), progress=progress, to_points=to_points)
+    if line is None:
+        raise ValueError("no point on this surface is within reach with the pen perpendicular to it")
+    progress(100.0)
+    return to_points(line)
+
+
 def generate_reach(model, checker, offset_m, pen_axis, z_mm, joint_limits, folder, tool_name,
                    cancelled=lambda: False, progress=lambda percent: None):
     """Compute a tool's reach limit and save it as `folder`/reach.svg. Returns (points (N, 3) mm,
     info); raises ValueError when no point is reachable, reach.Cancelled when cancelled."""
-    from .reach import ReachPlanner
-    from .solve import pen_orientation
-    direction = np.array([0.0, 0.0, -1.0])
-    planner = ReachPlanner(model, [], -direction, 0.0, 0.0, offset_m, pen_axis, direction, joint_limits, checker)
-    planner.angles = np.arange(0.0, 360.0, ANGLE_STEP_DEG)
-    planner.rotations = np.array([pen_orientation(pen_axis, direction, a) for a in planner.angles])
+    planner = _planner(model, checker, offset_m, pen_axis, np.array([0.0, 0.0, -1.0]), joint_limits)
     line = trace_reach(lambda points: _reachable(planner, points, cancelled), z_mm, progress=progress)
     if line is None:
         raise ValueError("no point at this paper height is within reach")

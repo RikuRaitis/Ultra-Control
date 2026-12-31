@@ -14,6 +14,8 @@ MAX_POLL_HZ = 50
 # Free curves are defined in parts of about this long, so queued moves go out in between
 # (a 93-point curve held the next moves back for 1.4 s, app.log 2026-12-11).
 SPLINE_PART_S = 0.03
+# The arm stands still when two joint readings SETTLE_READ_S apart agree within SETTLED_DEG.
+SETTLE_READ_S, SETTLED_DEG, SETTLE_WAIT_S = 0.05, 0.003, 1.0
 
 
 class RobotWorker(QObject):
@@ -140,6 +142,22 @@ class RobotWorker(QObject):
             raise
         except Exception as exc:
             raise MotionRejected(f"Self-collision check failed; no move sent: {exc}") from exc
+
+    def _settled_joints(self, current):
+        """The live joints once the arm stands still. MotionComp comes while it still settles
+        (robot, 2026-12-31: up to 0.04° in the next 0.1 s), and the self-collision check of the
+        next move then refused it as "Robot moved". After SETTLE_WAIT_S the last reading is
+        returned; an arm that really moves is still refused by the check."""
+        deadline = time.monotonic() + SETTLE_WAIT_S
+        while time.monotonic() < deadline:
+            self._check_move_cancelled()
+            time.sleep(SETTLE_READ_S)
+            fresh = self.client.get_joint_positions()
+            still = len(fresh) >= 6 and all(abs(a - b) <= SETTLED_DEG for a, b in zip(current[:6], fresh[:6]))
+            current = fresh
+            if still:
+                break
+        return current
 
     @Slot(str, int, int)
     def connect_robot(self, ip, port, hz):
@@ -367,6 +385,8 @@ class RobotWorker(QObject):
             status = self.client.motion_status()
             if not status.can_execute:
                 raise MotionRejected(status.reason)
+            if self.collision_guard_enabled and not self._is_prechecked(targets):
+                current = self._settled_joints(current)
             self._validate_collision_path(current, targets, path)
             self._check_move_cancelled()
             if status.motors_on is False:

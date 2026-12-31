@@ -161,6 +161,9 @@ class BatchedScreenTests(unittest.TestCase):
         from denso_robot_ui.ui.robot_model import VP6242Model
         cls.model = VP6242Model(Path(__file__).resolve().parents[1] / "model" / "vp6242.urdf")
 
+    def solve_rows(self, along, screen):
+        return self.check(along, screen)
+
     def check(self, along, screen=True):
         from denso_robot_ui.plotter.solve import (_solve_many, _start_pose, along_line_track, solve_track,
                                                   SEED_ELBOW_DEG, SEED_SHOULDER_DEG)
@@ -193,6 +196,24 @@ class BatchedScreenTests(unittest.TestCase):
             np.testing.assert_array_equal(one.ok, alone.ok)
             np.testing.assert_array_equal(one.failed, alone.failed)
             self.assertEqual(one.problems, alone.problems)
+        return batched
+
+    def test_closed_form_solves_as_step_by_step(self):
+        from unittest.mock import patch
+        for along in (False, True):
+            for screen in (False, True):
+                solved = []
+                for closed in (True, False):
+                    keep = {} if closed else {"return_value": None}
+                    from denso_robot_ui.plotter import solve
+                    with patch.object(solve, "_solve_exact", **({"wraps": solve._solve_exact} if closed else keep)):
+                        solved.append(self.solve_rows(along, screen))
+                for exact, steps in zip(*solved):
+                    self.assertEqual(exact.reachable, steps.reachable)
+                    np.testing.assert_array_equal(exact.ok, steps.ok)
+                    np.testing.assert_array_equal(exact.failed, steps.failed)
+                    np.testing.assert_allclose(exact.joints, steps.joints, atol=0.05)
+                    self.assertEqual(len(exact.problems), len(steps.problems))
 
     def test_one_pen_angle_per_row(self):
         self.check(along=False)

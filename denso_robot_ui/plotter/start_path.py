@@ -30,6 +30,24 @@ class NoSafeStart(ValueError):
     """No crossing height up to MAX_HEIGHT_MM keeps the pen above the safe height."""
 
 
+def lifted_pose(model, joints, normal, rise_mm, joint_limits):
+    """The pose `rise_mm` along `normal` from `joints`, the orientation unchanged, that a line can
+    reach; None without one."""
+    if abs(rise_mm) < MIN_LEG_MM:
+        return np.asarray(joints[:6], float)
+    limits = [joint_limits.get(f"J{i}", (-360.0, 360.0)) for i in range(1, 7)]
+    flange = model.tcp_pose(dict(zip(NAMES, joints[:6])))
+    target = flange[:3, 3] + np.asarray(normal, float) * rise_mm / 1000.0
+    solved, position_error, rotation_error = model.solve_flange_pose(joints[:6], target, flange[:3, :3])
+    if position_error > IK_POSITION_M or rotation_error > IK_ROTATION_DEG:
+        return None
+    if any(not low <= value <= high for value, (low, high) in zip(solved, limits)):
+        return None
+    if solved[4] * joints[4] < 0:  # A line can't pass J5 = 0° (RC7 error 607F, figure mismatch).
+        return None
+    return np.asarray(solved, float)
+
+
 def start_moves(model, tool_offset_m, from_joints, start_joints, normal, paper_point_mm, joint_limits,
                 safe_height_mm, tool_points_mm=None):
     """Moves from `from_joints` to `start_joints`: a list of (joints, path, label), path
@@ -39,7 +57,6 @@ def start_moves(model, tool_offset_m, from_joints, start_joints, normal, paper_p
     normal = np.asarray(normal, float) / np.linalg.norm(normal)
     paper = np.asarray(paper_point_mm, float)
     offset = np.asarray(tool_offset_m, float)
-    limits = [joint_limits.get(f"J{i}", (-360.0, 360.0)) for i in range(1, 7)]
 
     def height(joints):
         tip = model.tcp_pose(dict(zip(NAMES, joints[:6])), offset)[:3, 3] * 1000.0
@@ -47,19 +64,7 @@ def start_moves(model, tool_offset_m, from_joints, start_joints, normal, paper_p
 
     def lifted(joints, to_height):
         """The pose with the same orientation and the pen at `to_height`, or None."""
-        rise = to_height - height(joints)
-        if abs(rise) < MIN_LEG_MM:
-            return np.asarray(joints[:6], float)
-        flange = model.tcp_pose(dict(zip(NAMES, joints[:6])))
-        target = flange[:3, 3] + normal * rise / 1000.0
-        solved, position_error, rotation_error = model.solve_flange_pose(joints[:6], target, flange[:3, :3])
-        if position_error > IK_POSITION_M or rotation_error > IK_ROTATION_DEG:
-            return None
-        if any(not low <= value <= high for value, (low, high) in zip(solved, limits)):
-            return None
-        if solved[4] * joints[4] < 0:  # A line can't pass J5 = 0° (RC7 error 607F, figure mismatch).
-            return None
-        return np.asarray(solved, float)
+        return lifted_pose(model, joints, normal, to_height - height(joints), joint_limits)
 
     corners = None if tool_points_mm is None else np.asarray(tool_points_mm, float) / 1000.0
 

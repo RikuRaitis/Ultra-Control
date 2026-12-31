@@ -735,18 +735,27 @@ class ToolTab(QWidget):
         self.reach_button.setEnabled(self.tool.folder is not None)
         self.reach_button.setText(self.tr("Update reach limit"))
         read = None if self.tool.folder is None else read_reach_svg(Path(self.tool.folder) / REACH_FILE)
-        view = getattr(self.window, "robot_view", None)
-        if view is not None:
-            # The reach limit is for the level paper: hidden on a surface (Plotter tab, Paper on).
-            plotter = getattr(self.window, "plotter", None)
-            on_surface = plotter is not None and plotter.on_surface()
-            view.set_plotter_layer("reach", None if read is None or on_surface else read[0])
+        self._reach_outline = None if read is None else read[0]
+        self.show_reach_layer()
         if read is None:
             self.reach_label.setText(self.tr("No reach limit yet: press Update reach limit."))
         else:
             info = read[1]
             self.reach_label.setText(self.tr("Reach limit of {0}, at paper height {1:g} mm ({2}).").format(
                 info.get("tool", self.tool.name), float(info.get("paper_height_mm", 0.0)), info.get("generated", "?")))
+
+    def show_reach_layer(self):
+        """The tool's reach limit in the 3D view: it is for level paper, so not on a tilted surface, nor
+        where the surface has a reach line of its own (Surface tab)."""
+        plotter = getattr(self.window, "plotter", None)
+        line = getattr(self, "_reach_outline", None)
+        if plotter is not None and line is not None:
+            tab, frame = self.window.surface_tab, plotter.frame()
+            if max(abs(frame.rx), abs(frame.ry)) > 0.5 or tab.reach_line(tab.surface(plotter.on_surface())) is not None:
+                line = None
+        view = getattr(self.window, "robot_view", None)
+        if view is not None:
+            view.set_plotter_layer("reach", line)
 
     def update_reach(self):
         """Work out the reach limit in the background and save it (reach_map.generate_reach)."""
@@ -758,7 +767,7 @@ class ToolTab(QWidget):
         checker = window.collision_checker()
         plotter = window.plotter
         params = (window.robot_view.model, checker, np.asarray(window.robot_view.tool_offset, float).copy(),
-                  plotter.pen_axis.currentData(), plotter.place_spins["z"].value(), dict(config.JOINT_LIMITS),
+                  plotter.pen_axis.currentData(), plotter.frame().z, dict(config.JOINT_LIMITS),
                   Path(tool.folder), tool.name)
         generation = self._reach_generation
         self._reach_progress = 0.0

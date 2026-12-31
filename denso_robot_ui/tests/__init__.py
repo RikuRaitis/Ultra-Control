@@ -14,8 +14,12 @@ _config.TOOL_DOWN_AXIS = 0  # No restriction, whatever the user last chose.
 _config.PLOTTER_PEN_AXIS = 0  # The test tool's pen points along Tool X; the user's last tool may differ.
 _config.SURFACES = []  # Surface tab: none of the user's surfaces.
 _config.SURFACE_SELECTED = None
-_config.PLOTTER_SURFACE = None  # Plot on the level paper.
+_config.PLOTTER_SURFACE = None  # Plot on the Ground.
 _config.ORIENTATION_REFERENCE = "down"
+_config.CARTESIAN_SURFACE = None
+_config.CARTESIAN_PERPENDICULAR = False
+_config.COLLISION_GROUND_CHECK = True
+_config.PLOTTER_PLACEMENT = {"x": 300.0, "y": 0.0}
 
 # Tests use their own tool (a box, no 3D parts) in a temporary folder: the Tool tab saves every
 # edit to the loaded tool's tool.json, and tests must not change the user's tools.

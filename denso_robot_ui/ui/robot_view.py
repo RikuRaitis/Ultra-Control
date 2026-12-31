@@ -8,13 +8,13 @@ import pyqtgraph as pg
 import pyqtgraph.opengl as gl
 from pyqtgraph.opengl import shaders
 from pyqtgraph.opengl.GLGraphicsItem import GLOptions
-from OpenGL.GL import GL_LEQUAL, GL_LESS, GL_POLYGON_OFFSET_FILL
+from OpenGL.GL import GL_DEPTH_TEST, GL_FALSE, GL_LEQUAL, GL_LESS, GL_POLYGON_OFFSET_FILL, GL_TRUE, glDepthMask
 from PySide6.QtGui import QVector3D, QColor, QFont
 from PySide6.QtWidgets import QButtonGroup, QHBoxLayout, QPushButton, QVBoxLayout, QWidget
 
 from .robot_model import VP6242Model, tool_pose
 from .scene_view import (COMPASS_SIZE, COMPASS_TOP, DEFAULT_FOV_DEG, OVERLAY_MARGIN, TOP_FIT_MARGIN,
-                         TOP_FOV_DEG, TOP_MAX_DISTANCE, TOP_MIN_DISTANCE, MarkerLayer, ScaledGLViewWidget,
+                         TOP_FOV_DEG, TOP_MAX_DISTANCE, TOP_MIN_DISTANCE, MarkerLayer, NameLabel, RobotDepth, ScaledGLViewWidget,
                          TypedLayer)
 from .view_help import ViewHelp
 from .view_panel import ViewPanel, light_shade, rgba, xray_icon
@@ -29,6 +29,8 @@ AXIS_COLORS = ((1.0, 0.2, 0.2), (0.2, 1.0, 0.2), (0.3, 0.5, 1.0))
 POINT_COLOR = (1.0, 0.62, 0.1, 1.0)
 POINT_UNREACHABLE_COLOR = (1.0, 0.25, 0.25, 1.0)
 POINT_PATH_COLOR = (1.0, 0.45, 0.85, 0.9)
+PICKED_COLOR = (1.0, 0.9, 0.2, 1.0)  # What is selected: workspace object, point, surface or paper sheet.
+PICK_PX = 10  # A click this near a point's marker selects it.
 DRAWING_OUTLINE_COLOR = (0.55, 1.0, 0.45, 0.35)
 OBJECT_OUTLINE_COLOR = (0.75, 0.78, 0.82, 0.45)  # Workspace objects that are not selected: thin grey.
 TRACK_DOWN_COLOR = (1.0, 0.85, 0.2, 1.0)
@@ -41,7 +43,6 @@ MOVE_COLORS = {
     "arc": ((1.0, 0.2, 0.85, 1.0), (1.0, 0.72, 0.96, 1.0)),      # Move C: bright / light pink.
     "spline": ((0.0, 0.7, 1.0, 1.0), (0.62, 0.9, 1.0, 1.0)),     # Move S: bright / light blue.
 }
-DRAWING_DISPLAY_STRIDE = 5  # Curve samples are 0.02 mm apart; every 5th (0.1 mm) is plenty on screen.
 JOIN_COLOR = (0.65, 0.65, 0.7, 1.0)  # Where one move flows into the next without stopping.
 PEN_DOWN_COLOR = (0.3, 1.0, 0.4, 1.0)
 PEN_UP_COLOR = (1.0, 0.45, 0.25, 1.0)
@@ -67,7 +68,8 @@ TYPED_LAYERS = {"drawing": ("drawing_", ("line", "arc", "curve")),
 MARKER_LAYERS = {"track_bad": (POINT_UNREACHABLE_COLOR, 7), "sim_pen": ((1.0, 1.0, 1.0, 1.0), 12),
                  "pen_down": (PEN_DOWN_COLOR, 9), "pen_up": (PEN_UP_COLOR, 9), "stops": (STOP_COLOR, 6),
                  "joins": (JOIN_COLOR, 5), "waypoints": (WAYPOINT_COLOR, 5), "search_fail": (SEARCH_FAIL_COLOR, 16),
-                 "pen_turns": (PEN_TURN_COLOR, 7)}
+                 "pen_turns": (PEN_TURN_COLOR, 7),
+                 "start_from": (PICKED_COLOR, 16)}  # Start from move, whatever the View panel hides.
 OVERLAY_SUFFIXES = ("", "_target")  # Live robot, target preview.
 
 def _register_robot_lighting():
@@ -93,6 +95,18 @@ def _register_robot_lighting():
 
 
 _register_robot_lighting()
+
+
+class SeeThroughMesh(gl.GLMeshItem):
+    """A translucent mesh that leaves the depth alone: what lies behind it and is drawn after it (the
+    drawing and the toolpath, X-ray off) still shows; what stands in front of it hides it as usual."""
+
+    def paint(self):
+        glDepthMask(GL_FALSE)
+        try:
+            super().paint()
+        finally:
+            glDepthMask(GL_TRUE)
 
 
 class RobotView(QWidget):
@@ -232,6 +246,7 @@ class RobotView(QWidget):
             self.tool_box_items.append((edges, faces))
         for alpha in (1.0, 0.45):
             centers = MarkerLayer((1.0, 0.8, 0.15, alpha), 9)
+            centers.behind = False  # Inside the robot: X-ray off would always hide them.
             self.view.add_marker_layer(centers)
             axes = gl.GLLinePlotItem(
                 pos=np.zeros((6, 3)),
@@ -245,6 +260,7 @@ class RobotView(QWidget):
         # Saved points (tool-head positions) and the estimated path between them.
         self.points_path_item = gl.GLLinePlotItem(
             pos=np.zeros((2, 3)), color=POINT_PATH_COLOR, width=2, mode="lines", glOptions="additive")
+        self.view.addItem(RobotDepth())
         self.points_item = MarkerLayer(POINT_COLOR, 11)
         self.points_path_item.setVisible(False)
         self.points_item.setVisible(False)
@@ -256,7 +272,7 @@ class RobotView(QWidget):
         self._points_visible = True
         self._has_points = self._has_path = False
         # Surfaces (Surface tab): a faint fill, the outlines and normals, the points and their names.
-        self.surface_fill_item = gl.GLMeshItem(vertexes=np.zeros((3, 3)), faces=np.array([[0, 1, 2]]), smooth=False,
+        self.surface_fill_item = SeeThroughMesh(vertexes=np.zeros((3, 3)), faces=np.array([[0, 1, 2]]), smooth=False,
                                                drawEdges=False, glOptions="translucent")
         self.surface_line_item = gl.GLLinePlotItem(pos=np.zeros((2, 3)), width=2, mode="lines", glOptions="additive")
         self.surface_point_item = MarkerLayer((0.25, 0.82, 0.75, 1.0), 9)
@@ -268,11 +284,19 @@ class RobotView(QWidget):
         self.view.add_marker_layer(self.surface_point_item)
         self.surface_label_items = []
         self._surfaces = []
+        self.picked = None  # The item selected in the view (ui/selection.py), other than a workspace object.
         # Plotter layers (all positions in mm on input): drawing, track, simulation.
         self.plotter_items = {}
+        self.selected_fill_item = SeeThroughMesh(vertexes=np.zeros((4, 3)), faces=np.array([[0, 1, 2], [0, 2, 3]]),
+                                                 smooth=False, drawEdges=False, glOptions="translucent",
+                                                 color=(*PICKED_COLOR[:3], 0.16))
+        self.selected_fill_item.setDepthValue(3)
+        self.selected_fill_item.setVisible(False)
+        self.view.addItem(self.selected_fill_item)
         for key, color, width, mode in (
                 ("outline", DRAWING_OUTLINE_COLOR, 1, "line_strip"),
                 ("outlines", OBJECT_OUTLINE_COLOR, 1, "lines"),  # Workspace objects not selected.
+                ("selected", PICKED_COLOR, 4, "line_strip"),  # Round the selected object, whatever the View panel hides.
                 ("paper", DRAWING_OUTLINE_COLOR, 1, "line_strip"),
                 ("reach", DRAWING_OUTLINE_COLOR, 1, "line_strip"),
                 ("track_up", TRACK_UP_COLOR, 1, "lines"),
@@ -314,9 +338,9 @@ class RobotView(QWidget):
         self._show_xray()
 
     def xray_items(self):
-        """The lines X-ray applies to: drawing, toolpath, tracks, paper sheet, reach limit and the
-        Points path (markers, axes and labels always stay on top)."""
-        items = [self.points_path_item]
+        """The lines X-ray applies to: everything but the robots' own axes. Markers and names follow it
+        too (ScaledGLViewWidget.behind_robot), the fills in _show_xray."""
+        items = [self.points_path_item, self.surface_line_item]
         for key, item in self.plotter_items.items():
             if key == "acceleration":  # Already hidden behind the robot (its dark end would vanish additively).
                 continue
@@ -340,11 +364,14 @@ class RobotView(QWidget):
             item.resetTransform()
             if not self.xray:
                 item.translate(0.0, 0.0, XRAY_OFF_LIFT_M)
+        for item in (self.surface_fill_item, self.selected_fill_item):
+            item.setGLOptions({**GLOptions["translucent"], GL_DEPTH_TEST: not self.xray})
+        self.view.xray = self.xray
         self.xray_button.setIcon(xray_icon(self.xray))
         self.xray_button.setToolTip(
-            "X-ray on: drawings, toolpaths and tracks show through the robot. Click to hide them behind it."
+            "X-ray on: drawings, toolpaths, surfaces and points show through the robot. Click to hide them behind it."
             if self.xray else
-            "X-ray off: the robot hides the drawings, toolpaths and tracks behind it. Click to show them through it.")
+            "X-ray off: the robot hides the drawings, toolpaths, surfaces and points behind it. Click to show them through it.")
         self.view.update()
 
     def _add_world_axes(self):
@@ -479,6 +506,9 @@ class RobotView(QWidget):
             self._apply_points()
         elif key == "surfaces":
             self._apply_surfaces()
+        elif key == "reach":  # The tool's, and the surfaces' own.
+            self._apply_surfaces()
+            self._redraw_plot()
         else:
             self._redraw_plot()
 
@@ -544,6 +574,8 @@ class RobotView(QWidget):
         if self._has_points:
             colors = np.array([rgba(points["color"], points["opacity"]) if ok else
                                (*POINT_UNREACHABLE_COLOR[:3], points["opacity"]) for ok in self._points_reachable])
+            if self.picked is not None and self.picked[0] == "point" and self.picked[1] < len(colors):
+                colors[self.picked[1]] = PICKED_COLOR
             self.points_item.setData(color=colors, size=points["size"], marker=points["marker"])
         self.points_item.setVisible(points["visible"] and self._has_points)
         for item in self.point_label_items:
@@ -634,8 +666,8 @@ class RobotView(QWidget):
         if self._has_points:
             self.points_item.setData(pos=points)
             for name, position, ok in zip(names, points, reachable):
-                label = gl.GLTextItem(
-                    pos=position + np.array([0.0, 0.0, 0.015]), text=name if ok else f"{name} (unreachable)",
+                label = NameLabel(
+                    position, pos=position + np.array([0.0, 0.0, 0.015]), text=name if ok else f"{name} (unreachable)",
                     color=QColor.fromRgbF(*(POINT_COLOR if ok else POINT_UNREACHABLE_COLOR)),
                     font=QFont("Segoe UI", 10, QFont.Bold))
                 label.setDepthValue(3)
@@ -650,8 +682,7 @@ class RobotView(QWidget):
         self._apply_points()
 
     def set_surfaces(self, surfaces):
-        """Surfaces (Surface tab): [(outline mm or None, points mm, names, selected, centre mm or None,
-        normal or None)]; see SurfaceTab.view_data."""
+        """Surfaces (Surface tab): one dict each, see SurfaceTab.view_data."""
         self._surfaces = list(surfaces)
         self._apply_surfaces()
 
@@ -661,30 +692,45 @@ class RobotView(QWidget):
             self.view.removeItem(item)
         self.surface_label_items = []
         base = rgba(style["color"], style["opacity"])
+        reach_style = self.style("reach")
+        reach_color = rgba(reach_style["color"], reach_style["opacity"])
         vertices, faces, face_colors, lines, line_colors, points, point_colors = [], [], [], [], [], [], []
-        for outline, xyz, names, selected, centre, normal in self._surfaces:
+        for data in self._surfaces:
+            if not data["visible"]:
+                continue
+            surface, selected, names = data["surface"], data["selected"], data["names"]
+            xyz, centre, normal = data["points"], data["centre"], data["normal"]
             alpha = style["opacity"] * (1.0 if selected else 0.45)
-            color = (*base[:3], alpha)
-            if outline is not None and len(outline) >= 4:
-                ring = np.asarray(outline, float)[:-1] / 1000.0
+            picked = self.picked == ("surface", surface)
+            color = PICKED_COLOR if picked else (*base[:3], alpha)
+            # The points' outline, and round it the disc: the plane goes on past both.
+            for ring_mm, fill in ((data["outline"], 0.25), (data["disc"], 0.12 if picked else 0.06)):
+                if ring_mm is None or len(ring_mm) < 4:
+                    continue
+                ring = np.asarray(ring_mm, float)[:-1] / 1000.0
                 first = sum(len(v) for v in vertices)
                 vertices.append(ring)
                 for k in range(1, len(ring) - 1):  # A fan: the outline is convex.
                     faces.append([first, first + k, first + k + 1])
-                    face_colors.append((*base[:3], alpha * 0.25))
-                pairs = self._line_pairs([np.asarray(outline, float)])
+                    face_colors.append((*color[:3], alpha * fill))
+                pairs = self._line_pairs([np.asarray(ring_mm, float)])
                 lines.append(pairs)
                 line_colors.append(np.tile(color, (len(pairs), 1)))
+            if data["reach"] is not None and reach_style["visible"]:
+                pairs = self._line_pairs([data["reach"]])
+                lines.append(pairs)
+                line_colors.append(np.tile(reach_color, (len(pairs), 1)))
             if centre is not None and normal is not None:
                 arrow = np.array([centre, np.asarray(centre) + np.asarray(normal) * 20.0]) / 1000.0
                 lines.append(arrow)
                 line_colors.append(np.tile(color, (2, 1)))
             xyz = np.asarray(xyz, float).reshape(-1, 3) / 1000.0
-            for name, position in zip(names, xyz):
+            for index, (name, position) in enumerate(zip(names, xyz)):
                 points.append(position)
-                point_colors.append(color)
+                point_colors.append(PICKED_COLOR if self.picked == ("surface_point", surface, data["items"][index])
+                                    else color)
                 if selected and style["visible"]:
-                    label = gl.GLTextItem(pos=position + np.array([0.0, 0.0, 0.008]), text=name,
+                    label = NameLabel(position, pos=position + np.array([0.0, 0.0, 0.008]), text=name,
                                           color=QColor.fromRgbF(*base[:3], 1.0), font=QFont("Segoe UI", 9))
                     label.setDepthValue(3)
                     self.view.addItem(label)
@@ -700,6 +746,68 @@ class RobotView(QWidget):
         if points:
             self.surface_point_item.setData(pos=np.array(points), color=np.array(point_colors), size=9)
         self.surface_point_item.setVisible(shown and bool(points))
+
+    # ----- Selecting in the view (ui/selection.py) -----
+    def set_picked(self, picked):
+        """Highlight the selected item: ("point", row), ("surface", surface), ("surface_point", surface,
+        point), ("paper",) or None."""
+        if picked == self.picked:
+            return
+        self.picked = picked
+        self._apply_points()
+        self._apply_surfaces()
+        self._redraw_layer("paper")
+
+    def _redraw_layer(self, key):
+        data = self.__dict__.get("_plotter_data", {}).get(key)
+        if data is not None:
+            self.set_plotter_layer(key, data)
+
+    def marker_at(self, x, y):
+        """The shown point nearest widget pixel (x, y) within PICK_PX, as in set_picked; or None."""
+        found, best = None, PICK_PX
+        candidates = []
+        if self.points_item.visible():
+            candidates += [(position, ("point", row)) for row, position in enumerate(self.points_item.pos)]
+        if self.style("surfaces")["visible"]:
+            for data in self._surfaces:
+                if data["visible"]:
+                    candidates += [(np.asarray(xyz, float) / 1000.0, ("surface_point", data["surface"], point))
+                                   for xyz, point in zip(data["points"], data["items"])]
+        for position, item in candidates:
+            pixel = self.view.screen_point(position)
+            if pixel is None or self.view.behind_robot(position)[0]:
+                continue
+            distance = math.hypot(pixel.x() - x, pixel.y() - y)
+            if distance <= best:
+                found, best = item, distance
+        return found
+
+    def surface_at(self, x, y):
+        """The shown surface under widget pixel (x, y): one whose outline is hit before one whose
+        disc is, then the nearest; or None."""
+        from ..plotter.surface import DISC_RADIUS_MM, inside_outline
+        if not self.style("surfaces")["visible"]:
+            return None
+        origin, direction = self.view.ray(x, y)
+        hits = []
+        for data in self._surfaces:
+            if not data["visible"] or data["normal"] is None:
+                continue
+            slope = float(data["normal"] @ direction)
+            if abs(slope) < 1e-6:
+                continue
+            distance = float(data["normal"] @ (np.asarray(data["centre"]) / 1000.0 - origin)) / slope
+            if distance <= 0:
+                continue
+            hit = (origin + distance * direction) * 1000.0
+            inside = False
+            if data["outline"] is not None:
+                plane = data["surface"].plane()
+                inside = bool(inside_outline(plane.to_local(hit), plane.to_local(data["outline"][:-1]))[0])
+            if inside or np.linalg.norm(hit - data["centre"]) <= DISC_RADIUS_MM:
+                hits.append((not inside, distance, data["surface"]))
+        return min(hits, key=lambda entry: entry[:2])[2] if hits else None
 
     @staticmethod
     def _line_pairs(strokes_mm):
@@ -721,9 +829,15 @@ class RobotView(QWidget):
         if key == "drawing":
             runs = [run if isinstance(run, tuple) and isinstance(run[0], str) else ("line", run)
                     for run in (data_mm if data_mm is not None else [])]
-            self._show_typed_runs("drawing", runs, DRAWING_DISPLAY_STRIDE)
+            self._show_typed_runs("drawing", runs)
             return
         item = self.plotter_items[key]
+        if key == "selected":  # The outline and a faint fill.
+            filled = data_mm is not None and len(data_mm) >= 4
+            if filled:
+                self.selected_fill_item.setMeshData(vertexes=np.asarray(data_mm, float)[:4] / 1000.0,
+                                                    faces=np.array([[0, 1, 2], [0, 2, 3]]))
+            self.selected_fill_item.setVisible(filled)
         if data_mm is None or len(data_mm) == 0:
             item.setVisible(False)
             return
@@ -743,34 +857,28 @@ class RobotView(QWidget):
                 item.setData(color=rgba(style["color"], style["opacity"]), size=style["size"], marker=style["marker"])
             else:
                 item.setData(color=rgba(style["color"], style["opacity"]), width=style["width"])
+                if key == "paper" and self.picked == ("paper",):
+                    item.setData(color=PICKED_COLOR, width=style["width"] + 1.5)
             shown = style["visible"]
         item.setVisible(shown and not self._covers_tcp_marker(key))
 
-    def _show_typed_runs(self, layer, runs, stride=1):
+    def _show_typed_runs(self, layer, runs):
         """Polylines coloured by type, (type, polyline mm) each, one line item per type: every
         type alternates its style's base colour and light shade; hidden types are left out."""
         prefix, kinds = TYPED_LAYERS[layer]
-        grouped = {kind: ([], []) for kind in kinds}
-        counts = {}
+        grouped = {kind: [] for kind in kinds}
         for kind, polyline in runs:
-            kind = kind if kind in grouped else kinds[0]
-            style = self.style(prefix + kind)
-            base = rgba(style["color"], style["opacity"])
-            shade = base if counts.get(kind, 0) % 2 == 0 else (*light_shade(base), style["opacity"])
-            counts[kind] = counts.get(kind, 0) + 1  # Also for hidden types: shades stay put when toggling.
-            polyline = np.asarray(polyline, dtype=float)
-            if stride > 1 and len(polyline) > stride + 1:
-                polyline = np.vstack([polyline[:-1:stride], polyline[-1:]])
-            pairs = self._line_pairs([polyline])
-            if pairs is None:
-                continue
-            grouped[kind][0].append(pairs)
-            grouped[kind][1].append(np.tile(shade, (len(pairs), 1)))
-        for kind, (positions, colors) in grouped.items():
+            grouped[kind if kind in grouped else kinds[0]].append(polyline)
+        for kind, polylines in grouped.items():
             item, style = self.plotter_items[layer].items[kind], self.style(prefix + kind)
-            if positions:
-                item.setData(pos=np.vstack(positions), color=np.vstack(colors), width=style["width"])
-            item.setVisible(bool(positions) and style["visible"])
+            positions = self._line_pairs(polylines)
+            if positions is not None:
+                base = rgba(style["color"], style["opacity"])
+                shades = np.array([base, (*light_shade(base), style["opacity"])])
+                counts = [max(2 * len(polyline) - 2, 0) for polyline in polylines]  # Line pairs' points.
+                item.setData(pos=positions, color=np.repeat(shades[np.arange(len(polylines)) % 2], counts, axis=0),
+                             width=style["width"])
+            item.setVisible(positions is not None and style["visible"])
 
     def set_plotter_gradient(self, points_mm, values, full):
         """The acceleration layer: the polyline `points_mm` coloured per point by `values`, black
@@ -804,6 +912,9 @@ class RobotView(QWidget):
         path "linear", "arc" or "spline"; consecutive moves of one kind alternate shades."""
         self._plotter_moves = runs_mm
         self._show_typed_runs("track_moves", runs_mm)
+
+    def has_plotter_layer(self, key):
+        return self.__dict__.get("_plotter_data", {}).get(key) is not None
 
     def clear_plotter_layers(self, *keys):
         data = self.__dict__.setdefault("_plotter_data", {})

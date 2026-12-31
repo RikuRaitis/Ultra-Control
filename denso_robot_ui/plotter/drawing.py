@@ -19,6 +19,7 @@ including those inside blocks (INSERT). $INSUNITS sets the unit. Other entities
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import cached_property
 import io
 import math
 from pathlib import Path
@@ -53,14 +54,14 @@ class Piece:
     points: np.ndarray
 
 
-@dataclass
+@dataclass(eq=False)  # Compared by identity, not point by point.
 class Drawing:
     strokes: list  # [(N, 2) float arrays, mm]
     name: str = ""
     skipped: dict = field(default_factory=dict)  # Unsupported element -> count.
     paths: list = None  # [[Piece, ...] per line]: the segments themselves (exact free-curve track).
 
-    @property
+    @cached_property  # The strokes don't change once read; `center` is asked for every piece placed.
     def bounds(self):
         """(min_xy, max_xy) in mm."""
         points = np.vstack(self.strokes)
@@ -90,8 +91,9 @@ def parse_drawing(name, data) -> Drawing:
     """Parse file contents by the file name's extension (.svg or .dxf)."""
     suffix = Path(name).suffix.lower()
     if suffix == ".svg":
-        strokes, skipped = parse_svg(data)
-        paths = svg_paths(data)
+        svg = _read_svg(data)
+        strokes, skipped = parse_svg(data, svg)
+        paths = svg_paths(data, svg)
     elif suffix == ".dxf":
         strokes, skipped = parse_dxf(data)
         paths = dxf_paths(data)
@@ -192,8 +194,8 @@ def _count(skipped, kind):
 
 
 # ----- SVG -----
-def parse_svg(data):
-    """(strokes in mm, skipped counts) from SVG bytes."""
+def _read_svg(data):
+    """The svgelements document (transforms applied) from SVG bytes."""
     import svgelements as se
 
     try:
@@ -202,6 +204,36 @@ def parse_svg(data):
         raise DrawingError(f"Not a readable SVG file: {exc}") from exc
     if not isinstance(svg, se.SVG):
         raise DrawingError("Not an SVG file")
+    return svg
+
+
+# Gauss-Legendre nodes and weights on 0..1, for the length of a cubic Bézier.
+_NODES, _WEIGHTS = np.polynomial.legendre.leggauss(16)
+_NODES, _WEIGHTS = (_NODES + 1.0) / 2.0, _WEIGHTS / 2.0
+_CUBIC_SPEED = 3.0 * np.array([(1 - _NODES) ** 2, 2 * (1 - _NODES) * _NODES, _NODES ** 2])
+
+
+def _length_mm(segment, se):
+    """A curved segment's length (mm); it only sets how many points are sampled on it."""
+    if isinstance(segment, se.CubicBezier):  # svgelements integrates these one point at a time (slow).
+        points = np.array([(p.x, p.y) for p in (segment.start, segment.control1, segment.control2, segment.end)])
+        speed = np.hypot(*(np.diff(points, axis=0).T @ _CUBIC_SPEED))
+        return float(speed @ _WEIGHTS) * MM_PER_PX
+    return segment.length(error=1e-4) * MM_PER_PX
+
+
+def _curve_points(segment, ts):
+    """(N, 2) points of a curved segment (px, Y down) at the parameters `ts`."""
+    if hasattr(segment, "npoint"):
+        return np.asarray(segment.npoint(ts), dtype=float).reshape(-1, 2)
+    return np.array([(q.x, q.y) for q in (segment.point(t) for t in ts)], dtype=float)
+
+
+def parse_svg(data, svg=None):
+    """(strokes in mm, skipped counts) from SVG bytes (`svg`: already read by _read_svg)."""
+    import svgelements as se
+
+    svg = _read_svg(data) if svg is None else svg
     strokes, skipped = [], {}
     for element in svg.elements():
         if isinstance(element, se.SVGText):
@@ -220,33 +252,33 @@ def _shape_strokes(shape, se):
     strokes, current = [], None
     for segment in shape.segments(transformed=True):
         if isinstance(segment, se.Move):
-            current = [segment.end]
+            current = [(segment.end.x, segment.end.y)]
             strokes.append(current)
             continue
         if segment.end is None:
             continue
         if current is None:
-            current = [segment.start]
+            current = [(segment.start.x, segment.start.y)]
             strokes.append(current)
         if isinstance(segment, (se.Line, se.Close)):
-            current.append(segment.end)
+            current.append((segment.end.x, segment.end.y))
         else:
-            length_mm = segment.length(error=1e-4) * MM_PER_PX
-            count = int(min(MAX_CURVE_SEGMENTS, max(4, math.ceil(length_mm / SVG_STEP_MM))))
-            current.extend(segment.point(t) for t in np.linspace(0.0, 1.0, count + 1)[1:])
+            count = int(min(MAX_CURVE_SEGMENTS, max(4, math.ceil(_length_mm(segment, se) / SVG_STEP_MM))))
+            current.extend(_curve_points(segment, np.linspace(0.0, 1.0, count + 1)[1:]).tolist())
     # SVG Y points down; the drawing's Y points up.
-    return [np.array([(p.x, -p.y) for p in stroke], dtype=float) * MM_PER_PX
+    return [np.array(stroke, dtype=float) * [MM_PER_PX, -MM_PER_PX]
             for stroke in strokes if len(stroke) > 1]
 
 
-def svg_paths(data):
-    """Each SVG line as its pieces (see Piece), in mm with Y up."""
+def svg_paths(data, svg=None):
+    """Each SVG line as its pieces (see Piece), in mm with Y up (`svg`: already read by _read_svg)."""
     import svgelements as se
 
-    try:
-        svg = se.SVG.parse(io.BytesIO(data), reify=True, ppi=96.0)
-    except Exception:
-        return []
+    if svg is None:
+        try:
+            svg = _read_svg(data)
+        except DrawingError:
+            return []
     paths = []
     for element in svg.elements():
         if not isinstance(element, se.Shape) or isinstance(element, (se.SVGText, se.SVGImage)):
@@ -268,13 +300,7 @@ def svg_paths(data):
                 points = np.array([(segment.start.x, segment.start.y), (segment.end.x, segment.end.y)], dtype=float)
                 kind = "line"
             else:
-                count = _samples(segment.length(error=1e-4) * MM_PER_PX)
-                ts = np.linspace(0.0, 1.0, count + 1)
-                if hasattr(segment, "npoint"):
-                    xy = np.asarray(segment.npoint(ts), dtype=float).reshape(-1, 2)
-                    points = xy
-                else:
-                    points = np.array([(q.x, q.y) for q in (segment.point(t) for t in ts)], dtype=float)
+                points = _curve_points(segment, np.linspace(0.0, 1.0, _samples(_length_mm(segment, se)) + 1))
                 circular = (isinstance(segment, se.Arc)
                             and abs(abs(segment.rx) - abs(segment.ry)) <= 1e-9 * max(abs(segment.rx), 1.0))
                 kind = "arc" if circular else "curve"

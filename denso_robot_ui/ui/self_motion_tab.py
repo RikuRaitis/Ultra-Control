@@ -406,10 +406,10 @@ def plan_in_process(job):
     model = _PLANNER["model"]
     if job.get("warm_up"):
         return None
-    spec = (job["wrist_check"], job["ground_check"], repr(job["shapes"]))
+    spec = (job["wrist_check"], repr(job["planes"]), repr(job["shapes"]))
     if _PLANNER.get("spec") != spec:
         checker = SelfCollisionChecker(model)
-        checker.tool_wrist_check, checker.ground_check = job["wrist_check"], job["ground_check"]
+        checker.tool_wrist_check, checker.planes = job["wrist_check"], job["planes"]
         checker.set_tool_shapes(job["shapes"])
         _PLANNER.update(spec=spec, checker=checker)
     return plan_step(model, _PLANNER["checker"], job["seed"], job["tcp"], job["offset"], job["axis"], job["tilt"],
@@ -453,11 +453,12 @@ class SelfMotionTab(QWidget):
         v.addWidget(note)
         box = QGroupBox(self.tr("Self-motion")); g = QGridLayout(box); g.setColumnStretch(1, 1)
         self.orientation = QComboBox()
-        for index in (0, 1, 2, 3):  # Same terms and order as the Orientation on Angles & target.
-            self.orientation.addItem(window.axis_down.itemText(index), index)
+        from .ultra_window import ORIENTATIONS
+        for index, text in enumerate(ORIENTATIONS):
+            self.orientation.addItem(QCoreApplication.translate("UltraWindow", text), index)
         saved = getattr(config, "SELF_MOTION_ORIENTATION", None)
-        jog = window.axis_down.currentIndex()  # Its Free does not carry over: Tool Z down is the default.
-        index = self.orientation.findData(saved if saved in (0, 1, 2, 3) else jog if jog else 1)
+        jog = {2: 1, 0: 2, 1: 3}[window.tool_axis()]  # The tool's axis down is the default.
+        index = self.orientation.findData(saved if saved in (0, 1, 2, 3) else jog)
         self.orientation.setCurrentIndex(max(0, index))
         self.orientation.setAccessibleName(self.tr("Orientation"))
         self.orientation.setToolTip(self.tr("The tool axis that is kept within the tilt limit of straight down. "
@@ -518,7 +519,7 @@ class SelfMotionTab(QWidget):
         self._speed = run_speed(window.speed.value(), offset)
         self._run += 1
         self._planned_end, self._lead, self._ready, self._waiting = list(joints), None, [], True
-        self._checker_spec = (window.tool_wrist_check.isChecked(), window.ground_check.isChecked(),
+        self._checker_spec = (window.tool_wrist_check.isChecked(), window.checked_planes(),
                               [np.asarray(shape, float).tolist() for shape in window.tool_tab.shapes_mm])
         limit = "" if self.axis is None else f", tilt limit {self.tilt.value():g}°"
         window.message(f"Self-motion started ({self.orientation.currentText()}{limit}, "
@@ -570,12 +571,12 @@ class SelfMotionTab(QWidget):
     def _plan_next(self):
         window = self.window
         speed = self._speed
-        wrist, ground, shapes = self._checker_spec
+        wrist, planes, shapes = self._checker_spec
         job = dict(urdf=str(window.robot_view.model.urdf_path), seed=[float(v) for v in self._planned_end],
                    tcp=np.asarray(self.tcp, float).copy(), offset=np.asarray(window.robot_view.tool_offset, float).copy(),
                    axis=self.axis, tilt=self.tilt.value(), limits=list(config.JOINT_LIMITS.values()),
                    joint_speed=None, linear_speed=speed_mm_s(speed), lead=self._lead,
-                   rng_seed=int(self.rng.integers(2 ** 63)), wrist_check=wrist, ground_check=ground, shapes=shapes)
+                   rng_seed=int(self.rng.integers(2 ** 63)), wrist_check=wrist, planes=planes, shapes=shapes)
         if self._pool is None:
             self._pool = ProcessPoolExecutor(max_workers=1)
         try:

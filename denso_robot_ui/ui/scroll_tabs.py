@@ -7,8 +7,8 @@ beside the titles). Qt's QTabBar has one row only, so it stays hidden and keeps 
 order and the current tab; TabTitles shows them as buttons in a FlowLayout above the pages."""
 from __future__ import annotations
 
-from PySide6.QtCore import QSize, Qt
-from PySide6.QtWidgets import QButtonGroup, QFrame, QScrollArea, QTabWidget, QToolButton, QVBoxLayout, QWidget
+from PySide6.QtCore import QEvent, QMargins, QPoint, QSize, Qt
+from PySide6.QtWidgets import QButtonGroup, QFrame, QScrollArea, QSizePolicy, QTabWidget, QToolButton, QVBoxLayout, QWidget
 
 from .flow_layout import FlowLayout
 
@@ -57,12 +57,43 @@ class TabTitles(QWidget):
         super().__init__()
         self.tabs = tabs
         self.setStyleSheet(TITLE_STYLE)
-        self.flow = FlowLayout(self, spacing=2, row_spacing=2)
+        self.flow = FlowLayout(self, spacing=2, row_spacing=2, justify=True)
+        self._between = None
         self.group = QButtonGroup(self)
         self.group.setExclusive(True)
         self.group.idClicked.connect(tabs.setCurrentIndex)
         tabs.currentChanged.connect(self._show_current)
         tabs.tabBar().tabMoved.connect(lambda *_: self.rebuild())
+
+    def align_with(self, first, last):
+        """Every row starts at the left edge of the widget `first` and ends at the right edge of `last`
+        (user, 2026-12-31: Simulate and Execute in the box above)."""
+        self._between = (first, last)
+        for widget in (first, last):
+            widget.installEventFilter(self)
+        self._align()
+
+    def _align(self):
+        first, last = self._between
+        if not all(self.window().isAncestorOf(widget) for widget in (first, last)):
+            return  # The window is still being built; its first Resize aligns them.
+        left = first.mapTo(self.window(), QPoint(0, 0)).x() - self.mapTo(self.window(), QPoint(0, 0)).x()
+        right = self.width() - (last.mapTo(self.window(), QPoint(0, 0)).x() + last.width()
+                                - self.mapTo(self.window(), QPoint(0, 0)).x())
+        if 0 <= left < self.width() // 2 and 0 <= right < self.width() // 2:
+            margins = QMargins(left, 0, right, 0)
+            if margins != self.flow.contentsMargins():
+                self.flow.setContentsMargins(margins)
+
+    def eventFilter(self, watched, event):
+        if event.type() in (QEvent.Resize, QEvent.Move, QEvent.Show):
+            self._align()
+        return False
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self._between is not None:
+            self._align()
 
     def buttons(self):
         return self.group.buttons()
@@ -79,6 +110,7 @@ class TabTitles(QWidget):
             button.setToolTip(self.tabs.tabToolTip(index))
             button.setAccessibleName(button.text().replace("&&", "&"))
             button.setFocusPolicy(Qt.TabFocus)
+            button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
             self.group.addButton(button, index)
             self.flow.addWidget(button)
         self._show_current(self.tabs.currentIndex())

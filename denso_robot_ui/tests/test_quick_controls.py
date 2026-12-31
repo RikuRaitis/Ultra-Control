@@ -84,9 +84,12 @@ class QuickControlTests(unittest.TestCase):
     def test_only_the_plotters_pen_z_steps_ignore_the_ground(self):
         window, plotter = self.window, self.window.plotter
         self.assertFalse(hasattr(plotter, "ground_check"))  # Only on the Settings tab since 2026-12-17.
-        window.ground_check.setChecked(True)
+        window.check_surface("Ground", True)
         window.self_collision_guard.setChecked(True)
         window.collision_checker().set_tool_shapes([])
+        window._copy_joint_targets([1.66, 64.83, 109.09, 13.55, -84.01, -1.43])
+        plotter.pen_step(0.0)  # Upright on the Ground: Pen Z refuses a tilted pen in Execute.
+        window.client._joints = [spin.value() for spin in window.joint_spins]
         self.connect()
         window.execute_mode.setChecked(True)
         self.wait_for(lambda: window._can_run)
@@ -97,7 +100,7 @@ class QuickControlTests(unittest.TestCase):
             dict(zip([f"joint{i}" for i in range(1, 7)], window.snapshot.joints)), window.robot_view.tool_offset)[2, 3] * 1000
         checker, start = window.collision_checker(), z()
         # A ground that the arm is already below: only the ground stands in the way.
-        with patch.object(checker, "ground_depths", lambda joints: {"link6": 0.005 - 0.0001 * joints[1]}):
+        with patch.object(checker, "ground_depths", lambda joints: {("ground", "link6"): 0.005 + 0.0001 * joints[1]}):
             window.xyz_rows[2].step_buttons[2].click()  # -1 mm on the Angles & target tab.
             self.assertEqual(sent, {"checked": [], "ground free": []})
             self.assertTrue(any("ground" in m and "not sent" in m for m in window.recent_messages))

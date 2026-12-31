@@ -6,6 +6,8 @@ import math
 
 import numpy as np
 import pyqtgraph.opengl as gl
+from pyqtgraph.opengl.GLGraphicsItem import GLGraphicsItem
+from OpenGL.GL import GL_DEPTH_COMPONENT, GL_FLOAT, GL_SAMPLES, GL_VIEWPORT, glGetIntegerv, glReadPixels
 from PySide6.QtCore import Qt, QPointF, QRectF
 from PySide6.QtGui import QVector3D, QColor, QFont, QPainter, QPen
 
@@ -19,6 +21,7 @@ TOP_MAX_DISTANCE = 3.0 / (2 * math.tan(math.radians(TOP_FOV_DEG) / 2))   # About
 DEFAULT_FOV_DEG = 60.0
 TOP_ROTATE_DEG_PER_PX = 0.4   # 2D right-drag: turn per pixel of horizontal movement.
 TOP_SNAP_DEG = 15.0           # 2D right-drag with Ctrl: turn in steps from the fitted angle.
+BEHIND_M = 0.003  # X-ray off: a marker is hidden when the robot is this much nearer than it.
 CLICK_PX = 4  # A press and release this close (pixels) is a click, not a drag.
 OVERLAY_MARGIN = 12  # The 3D / 2D switch and the 2D compass: top right, this far from the edges.
 COMPASS_SIZE, COMPASS_TOP = 44, 62  # 2D: robot X arrow under the 3D / 2D switch (click: refit).
@@ -45,6 +48,8 @@ class ScaledGLViewWidget(gl.GLViewWidget):
     key_handler = None
     show_scale = True  # The scale panel in the lower left corner.
     marker_layers = ()  # MarkerLayer objects painted over the scene.
+    xray = True  # Off: markers with `behind` True and names are hidden where the robot covers them.
+    robot_depth = None  # X-ray off: the depth picture of the robots alone (RobotDepth), top row first.
     top_down = False
     top_base_azimuth = 180.0
     top_right_widget = None  # Kept in the top-right corner (the 3D / 2D switch).
@@ -232,8 +237,32 @@ class ScaledGLViewWidget(gl.GLViewWidget):
         self.marker_layers = (*self.marker_layers, layer)
         layer.widget = self
 
+    def behind_robot(self, pos):
+        """For each of the (N, 3) points (metres), whether the robot covers it; none with X-ray on."""
+        pos = np.asarray(pos, dtype=float).reshape(-1, 3)
+        hidden = np.zeros(len(pos), bool)
+        depth = self.robot_depth
+        if self.xray or depth is None or not len(pos):
+            return hidden
+        camera = np.array(self.cameraPosition(), dtype=float)
+        away = camera - pos
+        nearer = pos + away * (BEHIND_M / np.maximum(np.linalg.norm(away, axis=1), 1e-9))[:, None]
+        viewport = (0, 0, max(1, self.width()), max(1, self.height()))
+        matrix = np.array((self.projectionMatrix(viewport, viewport) * self.viewMatrix()).data(),
+                          dtype=float).reshape(4, 4).T
+        clip = np.c_[nearer, np.ones(len(pos))] @ matrix.T
+        ahead = clip[:, 3] > 1e-9
+        ndc = clip[:, :3] / np.where(ahead, clip[:, 3], 1.0)[:, None]
+        rows, columns = depth.shape
+        inside = ahead & (np.abs(ndc[:, 0]) < 1.0) & (np.abs(ndc[:, 1]) < 1.0)
+        column = ((ndc[inside, 0] + 1.0) / 2.0 * columns).astype(int).clip(0, columns - 1)
+        row = ((1.0 - ndc[inside, 1]) / 2.0 * rows).astype(int).clip(0, rows - 1)
+        hidden[inside] = depth[row, column] < (ndc[inside, 2] + 1.0) / 2.0
+        return hidden
+
     def _paint_markers(self, painter):
-        """Markers as flat shapes over the scene (any shape; always on top, as points were)."""
+        """Markers as flat shapes over the scene (any shape), on top of everything except, with X-ray
+        off, where the robot covers one."""
         layers = [layer for layer in self.marker_layers if layer.visible() and len(layer.pos)]
         if not layers:
             return
@@ -249,6 +278,8 @@ class ScaledGLViewWidget(gl.GLViewWidget):
             x, y = (ndc[:, 0] + 1.0) / 2.0 * w, (1.0 - ndc[:, 1]) / 2.0 * h
             margin = layer.size
             shown = ahead & (x > -margin) & (x < w + margin) & (y > -margin) & (y < h + margin)
+            if layer.behind:
+                shown &= ~self.behind_robot(pos)
             colors = np.asarray(layer.color, dtype=float)
             if colors.ndim == 1:
                 groups = [(tuple(colors), shown)]
@@ -307,9 +338,41 @@ class ScaledGLViewWidget(gl.GLViewWidget):
             painter.end()
 
 
+class RobotDepth(GLGraphicsItem):
+    """Draws nothing: with X-ray off, keeps the depth picture once the robots are drawn (depth value
+    1.5, after theirs and before the lines'), for behind_robot."""
+
+    def __init__(self):
+        super().__init__()
+        self.setDepthValue(1.5)
+
+    def paint(self):
+        view = self.view()
+        view.robot_depth = None
+        if view.xray or glGetIntegerv(GL_SAMPLES) > 0:  # A multisampled picture can't be read directly.
+            return
+        x, y, width, height = (int(v) for v in glGetIntegerv(GL_VIEWPORT))
+        depth = glReadPixels(x, y, width, height, GL_DEPTH_COMPONENT, GL_FLOAT)
+        view.robot_depth = np.asarray(depth, dtype=np.float32).reshape(height, width)[::-1]
+
+
+class NameLabel(gl.GLTextItem):
+    """A point's name, hidden with its point (`at`, metres) behind the robot with X-ray off."""
+
+    def __init__(self, at, **options):
+        self.at = np.asarray(at, dtype=float)
+        super().__init__(**options)
+
+    def paint(self):
+        if not self.view().behind_robot(self.at)[0]:
+            super().paint()
+
+
 class MarkerLayer:
     """Points drawn as flat markers over the scene (see ScaledGLViewWidget._paint_markers).
     Works like a GL scatter item for the view's code: setData, setVisible, visible, pos."""
+
+    behind = True  # Hidden behind the robot with X-ray off; False: always on top (the robot's own markers).
 
     def __init__(self, color=(1.0, 1.0, 1.0, 1.0), size=8.0, marker="dot"):
         self.pos = np.zeros((0, 3))

@@ -92,7 +92,7 @@ def main():
     say(f"{'ON THE ROBOT (--go)' if args.go else 'DRY RUN (nothing moves)'}: {args.steps} steps at {args.speed:g}%")
     session.connect()
     window.self_collision_guard.setChecked(True)
-    window.ground_check.setChecked(True)
+    window.check_surface("Ground", True)
     window.speed.setValue(args.speed)
     window.acceleration.setValue(args.accel)
     offset = np.array(window.robot_view.tool_offset)

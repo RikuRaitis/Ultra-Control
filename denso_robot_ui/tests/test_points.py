@@ -83,7 +83,7 @@ class PointsTests(unittest.TestCase):
         window = self.window
         self.add_points()
         window._copy_joint_targets(POSES[0])
-        window.axis_down.setCurrentIndex(0)
+        window.orientation.setCurrentIndex(0)
         window.points_table.selectRow(1)
         window.preview_selected_point()
         reached = self.tool_xyz([s.value() for s in window.joint_spins])

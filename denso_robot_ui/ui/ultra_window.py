@@ -6,13 +6,15 @@ import math
 import re
 import time
 from PySide6.QtCore import QT_TRANSLATE_NOOP, QThread, QTimer, QUrl, Signal, Slot, Qt, QSignalBlocker
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtGui import QActionGroup, QDesktopServices
 import numpy as np
 from PySide6.QtWidgets import (QMainWindow, QWidget, QHBoxLayout, QVBoxLayout, QGridLayout,
     QGroupBox, QLabel, QLineEdit, QSpinBox, QDoubleSpinBox, QPushButton, QCheckBox,
-    QComboBox, QSplitter, QToolButton, QButtonGroup)
+    QComboBox, QMenu, QSizePolicy, QSplitter, QToolButton, QButtonGroup)
 from .. import config
 from ..logging_setup import LOG_FILE
+from ..plotter.surface import GROUND_NAME
+from ..robot.collision import GROUND, SURFACE
 from ..robot.robot_worker import MAX_POLL_HZ, RobotWorker
 from .axis_row import JOG_STEPS, AxisHeader, AxisRow
 from .form_grid import align_columns, pairs
@@ -26,8 +28,10 @@ from .button_styles import MOVE_COLORS, paint_button, paint_mode_button
 from .execute_state import ExecuteStateMixin
 from .points_tab import PointsTab
 from .poses_box import PosesBox
+from .pause import PauseMixin
 from .run_engine import RunEngineMixin
 from .self_motion_tab import SelfMotionTab
+from .selection import SelectionMixin
 from .surface_tab import SurfaceTab
 from .text_tab import TextTab
 
@@ -87,6 +91,11 @@ def tool_axis_error(model, joints_deg, axis, down=(0.0, 0.0, -1.0)):
     return math.degrees(math.acos(float(np.clip(pose[:, axis] @ target_down, -1.0, 1.0))))
 
 
+def plane_pair(pair):
+    """Whether a collision pair is with a checked surface or the ground."""
+    return any(name == GROUND or name.startswith(SURFACE) for name in pair)
+
+
 class ModeButton(QPushButton):
     """Simulate (green) / Execute (red): checked by click (exclusive group)."""
     def __init__(self, label, kind):
@@ -104,7 +113,7 @@ JOG_HELP = ("\nSimulate: only the target moves. Execute: the robot moves straigh
             "(unsent target changes are dropped).")
 
 
-class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
+class UltraWindow(SelectionMixin, PauseMixin, RunEngineMixin, ExecuteStateMixin, QMainWindow):
     connect_requested = Signal(str, int, int)
     disconnect_requested = Signal()
     rate_requested = Signal(int)
@@ -128,7 +137,7 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
 
     def __init__(self, client, mock=False):
         super().__init__(); self.client = client; self.mock = mock
-        self.state = "Disconnected"; self.snapshot = None; self.have_state = False; self.move_pending = False
+        self.states_seen = 0; self.state = "Disconnected"; self.snapshot = None; self.have_state = False; self.move_pending = False
         self.start_pending = False; self.motor_pending = False; self.closing = False; self.editing_xyz = False; self.targets_initialized = False
         self._simulated_target = None  # The target while a simulation shows its pose (show_simulated_pose).
         self._collision_checker = None  # Built on first use (collision_checker()).
@@ -144,6 +153,8 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         self._display_shown_at = 0.0
         self._collision_check_error = ""
         self._collision_pairs = ()
+        self.surface_checks = {}  # Settings tab: "keep clear of this surface", by its name.
+        self._shown_planes = self._shown_down = None
         self.sequence = None  # Active point run: joints, names, index, repeat, phase.
         self.setWindowTitle("Ultra Control — DENSO RC7M VP-6242E" + (" [MOCK]" if mock else "")); self.resize(1450, 900)
         wheel_guard.install()  # The wheel scrolls tabs; a field changes only after a click.
@@ -195,7 +206,7 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
             self.splitter.setSizes(sizes)
         self._connection_box()
         # Each tab scrolls on its own; the tab titles (wrapping onto more rows) and the boxes above and below stay in view.
-        self.tabs = ScrollTabs(); side_layout.addWidget(self.tabs.titles); side_layout.addWidget(self.tabs, 1)
+        self.tabs = ScrollTabs(); self.tabs.titles.align_with(self.simulate_mode, self.execute_mode); side_layout.addWidget(self.tabs.titles); side_layout.addWidget(self.tabs, 1)
         self._tool_box(); self._motion_box(); self._joint_box(); self._points_box(); self._poses_box()
         self.self_motion = SelfMotionTab(self); self.tabs.addTab(self.self_motion, self.tr("Self-motion"))
         self._settings_tab()
@@ -205,6 +216,8 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         # Surfaces (user, 2026-12-30), before the Plotter: it can plot on one.
         self.surface_tab = SurfaceTab(self)
         self.tabs.addTab(self.surface_tab, self.tr("Surface"))
+        self._fill_cartesian_surfaces()
+        self._show_surface_checks()
         # Built last: it reports through the status bar while restoring the saved drawing.
         self.plotter = PlotterTab(self)
         self.plotter.link_high_path_accuracy(self.high_path_accuracy)  # Also in its Advanced settings.
@@ -215,7 +228,8 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
             button.setToolTip(button.toolTip() + JOG_HELP)
         self.plotter.sync_pen_row()
         self.surface_tab.changed.connect(self._surfaces_changed)
-        self.robot_view.set_surfaces(self.surface_tab.view_data())
+        self._connect_selection()
+        self._surfaces_changed()
         QTimer.singleShot(0, self._after_show)
 
     def _after_show(self):
@@ -347,16 +361,16 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
             "links 1–4. A tool that lies wholly in front of the flange face can never reach the wrist."))
         self.tool_wrist_check.setChecked(bool(getattr(config, "COLLISION_TOOL_WRIST_CHECK", False)))
         self.tool_wrist_check.toggled.connect(self._tool_wrist_check_changed)
-        self.ground_check = QCheckBox(self.tr("Check the ground (Z 0 mm)"))
-        self.ground_check.setToolTip(self.tr(
-            "The self-collision guard also keeps the tool and links 2–6 above the ground, Z 0 mm in robot "
-            "coordinates (1 mm below is allowed, for a pen on the paper). Turn it off to lower the pen onto "
-            "paper below 0 mm, or for Calibrate when the pen is shorter than its model."))
-        self.ground_check.setChecked(bool(getattr(config, "COLLISION_GROUND_CHECK", True)))
-        self.ground_check.toggled.connect(self._ground_check_changed)
         g = box(self.tr("Self-collision"))
         g.addWidget(self.self_collision_guard, 0, 0, 1, 4); g.addWidget(self.tool_wrist_check, 1, 0, 1, 4)
-        g.addWidget(self.ground_check, 2, 0, 1, 4)
+        note = QLabel(self.tr("Keep the tool and links 2–6 clear of:"))
+        note.setToolTip(self.tr(
+            "The self-collision guard keeps the tool and links 2–6 in front of each ticked surface (Surface tab), "
+            "whose plane has no edge; 1 mm behind it is allowed, for a pen on the paper. Untick a surface to "
+            "work behind or below it."))
+        g.addWidget(note, 2, 0, 1, 4)
+        self.surface_check_rows = QVBoxLayout(); self.surface_check_rows.setContentsMargins(16, 0, 0, 0)
+        g.addLayout(self.surface_check_rows, 3, 0, 1, 4)  # One per surface (_show_surface_checks).
         g = box(self.tr("3D view"))
         g.addWidget(self.full_detail_robot, 0, 0, 1, 4)
         v.addWidget(self.poses_box); grids += self._pose_grids
@@ -372,11 +386,55 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         if hasattr(self, "plotter"):
             self.plotter.invalidate_track()
 
-    def _ground_check_changed(self, checked):
+    # ----- Surfaces the guard keeps clear of (Settings tab; user, 2026-12-31: was "Check the ground") -----
+    def _show_surface_checks(self):
+        """One checkbox per surface; greyed while its points give no plane."""
+        rows = [(s.name, s.check, self.surface_tab.plane(s)[0] is not None) for s in self.surface_tab.surfaces]
+        if rows == [(name, box.isChecked(), box.isEnabled()) for name, box in self.surface_checks.items()]:
+            return
+        for box in self.surface_checks.values():
+            self.surface_check_rows.removeWidget(box)
+            box.hide()
+            box.deleteLater()
+        self.surface_checks = {}
+        for name, checked, usable in rows:
+            box = QCheckBox(self.tr("{0} (Z 0 mm)").format(name) if name == GROUND_NAME else name)
+            box.setChecked(checked)
+            box.setEnabled(usable)
+            box.setToolTip(self.tr("Keep the arm and the tool in front of {0}.").format(name) if usable else
+                           self.tr("{0} has no plane yet (Surface tab).").format(name))
+            box.toggled.connect(lambda on, name=name: self.check_surface(name, on))
+            self.surface_check_rows.addWidget(box)
+            self.surface_checks[name] = box
+
+    def check_surface(self, name, on):
+        """Whether the self-collision guard keeps clear of the surface `name`."""
+        self.surface_tab.surface(name).check = bool(on)
+        with QSignalBlocker(self.surface_checks[name]):
+            self.surface_checks[name].setChecked(bool(on))
+        self._planes_changed()
+
+    def checked_planes(self):
+        """The guard's planes: [(name, unit normal, normal · point in m)] of the ticked surfaces."""
+        from ..robot.collision import GROUND_PLANE
+        planes = []
+        for surface in self.surface_tab.surfaces:
+            plane = self.surface_tab.plane(surface)[0] if surface.check else None
+            if plane is not None:
+                planes.append(GROUND_PLANE if surface.fixed else
+                              (SURFACE + surface.name, tuple(round(float(v), 9) for v in plane.normal),
+                               round(float(plane.normal @ plane.centre) / 1000.0, 9)))
+        return planes
+
+    def _planes_changed(self):
+        planes = self.checked_planes()
+        if planes == self._shown_planes:
+            return
+        first, self._shown_planes = self._shown_planes is None, planes
         if self._collision_checker is not None:
-            self._collision_checker.ground_check = checked
+            self._collision_checker.planes = planes
         self._schedule_collision_preview()
-        if hasattr(self, "plotter"):
+        if hasattr(self, "plotter") and not first:
             self.plotter.invalidate_track()
 
     def tool_box_mm(self):
@@ -391,7 +449,8 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
     def tool_key(self):
         """Fingerprint of the tool's collision geometry, wrist and ground check (toolpath cache)."""
         return (self.tool_tab.key() + ("+wrist" if self.tool_wrist_check.isChecked() else "")
-                + ("+ground" if self.ground_check.isChecked() else ""))
+                + "".join("+ground" if name == GROUND else f"+{name}{normal}{offset}"
+                          for name, normal, offset in self.checked_planes()))
 
     def tool_offset_mm(self):
         return [spin.value() for spin in self.tool_offset]
@@ -464,8 +523,26 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         self.execute=QPushButton("Simulate")
         # Simulate / Execute / Stop: the same width whatever the text.
         self.execute.setFixedWidth(max(self.execute.fontMetrics().horizontalAdvance(text)
-                                       for text in ("Simulate", "Execute", "Stop")) + 36)
+                                       for text in ("Simulate", "Execute", "Continue", "Stop")) + 36)
+        g.setSpacing(1)
         g.addWidget(self.execute)
+        # The arrow beside it (user, 2026-12-31). While something runs: Pause, at once (pause.py). Paused, or
+        # after a plot stopped on an error: what the button does, Stop or Continue.
+        self.stop_choice = QToolButton(); self.stop_choice.setArrowType(Qt.DownArrow)
+        self.stop_choice.setPopupMode(QToolButton.InstantPopup)
+        self.stop_choice.setAccessibleName("Pause, Stop or Continue")
+        self.stop_choice.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Preferred)
+        menu = QMenu(self.stop_choice); group = QActionGroup(menu)
+        self.pause_action = menu.addAction(self.tr("Pause")); self.pause_action.triggered.connect(lambda *_: self.pause_run())
+        self.stop_action, self.continue_action = (group.addAction(menu.addAction(text)) for text in
+                                                  (self.tr("Stop"), self.tr("Continue")))
+        for action in (self.stop_action, self.continue_action):
+            action.setCheckable(True)
+        self.stop_action.setChecked(True)
+        for action in (self.stop_action, self.continue_action):
+            action.toggled.connect(lambda *_: self._update_controls())
+        self.stop_choice.setMenu(menu); self.stop_choice.hide()
+        g.addWidget(self.stop_choice)
         self._preview_move = None  # Simulate: the target preview playing the move.
         self._preview_timer = QTimer(self); self._preview_timer.setInterval(30)
         self._preview_timer.timeout.connect(self._preview_step)
@@ -608,7 +685,7 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
             try:
                 self._collision_checker = SelfCollisionChecker(self.robot_view.model)
                 self._collision_checker.tool_wrist_check = self.tool_wrist_check.isChecked()
-                self._collision_checker.ground_check = self.ground_check.isChecked()
+                self._collision_checker.planes = self.checked_planes()
                 self._collision_checker.set_tool_shapes(self.tool_tab.shapes_mm)
             except Exception as exc:
                 self._collision_setup_error = str(exc)
@@ -648,13 +725,13 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
             if self._collision_check_error:
                 text = f"Move blocked: collision check unavailable ({self._collision_check_error})"
             elif self._collision_pairs:
-                from ..robot.collision import GROUND, pairs_text
+                from ..robot.collision import pairs_text
                 pairs = pairs_text(self._collision_pairs)
-                ground = [pair for pair in self._collision_pairs if GROUND in pair]
+                ground = [pair for pair in self._collision_pairs if plane_pair(pair)]
                 kind = "collision" if len(ground) == len(self._collision_pairs) else "self-collision"
                 text = f"Move blocked: possible {kind} ({pairs})"
                 if ground:
-                    text += ". The ground is Z 0 mm (Settings tab: Check the ground)"
+                    text += ". Surfaces to keep clear of: Settings tab, Self-collision"
             else:
                 text = "Target envelopes clear; path checked before Move. Tool / surroundings excluded."
         else:
@@ -669,6 +746,26 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
     def _cartesian_controls(self, g):
         self.xyz=[]; self.xyz_sliders=[]; self.xyz_rows=[]
         g.addWidget(AxisHeader(self.tr("Cartesian")),7,0,1,6)
+        # Surface and Orientation first (user, 2026-12-31; Orientation "Tool Z down" and "Down is" before).
+        self.cartesian_surface = QComboBox(); self.cartesian_surface.setAccessibleName("Surface")
+        self.cartesian_surface.setToolTip(self.tr(
+            "The surface (Surface tab) that Orientation Perpendicular is about. X, Y and Z stay the robot's "
+            "coordinates."))
+        self.orientation = QComboBox(); self.orientation.setAccessibleName("Orientation")
+        self.orientation.addItem(self.tr("Free"), False)
+        self.orientation.addItem(self.tr("Perpendicular"), True)
+        # Settings before 2026-12-31: a tool axis (0: free), down or into the selected surface.
+        saved = getattr(config, "CARTESIAN_PERPENDICULAR", None)
+        self.orientation.setCurrentIndex(int(bool(getattr(config, "TOOL_DOWN_AXIS", 0)) if saved is None else bool(saved)))
+        self._wanted_surface = getattr(config, "CARTESIAN_SURFACE", None) or (
+            getattr(config, "SURFACE_SELECTED", None) if getattr(config, "ORIENTATION_REFERENCE", "") == "surface" else None)
+        self.orientation.setToolTip(self.tr(
+            "Perpendicular: the tool's axis (Tool tab, Orientation) points straight into the surface. X/Y/Z edits "
+            "solve all joints, and J1–J3 edits turn the wrist (J4–J6) to keep it. Editing J4–J6 sets it to Free."))
+        self.orientation.currentIndexChanged.connect(self.cartesian_changed)
+        self.cartesian_surface.currentIndexChanged.connect(self._cartesian_surface_changed)
+        g.addWidget(AxisHeader(self.tr("Surface"), self.cartesian_surface),8,0,1,6)
+        g.addWidget(AxisHeader(self.tr("Orientation"), self.orientation),9,0,1,6)
         for i,(axis,lo,hi) in enumerate((("X",-650,650),("Y",-650,650),("Z",-650,900))):
             # Wheel: Ctrl 1 mm, Shift 10 mm.
             row = AxisRow(axis, lo, hi, decimals=1, suffix=" mm", scale=1, small_step=1.0, big_step=10.0,
@@ -682,27 +779,7 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
             row.reset_requested.connect(lambda r=row: r.actual_value is not None and r.spin.setValue(r.actual_value))
             row.step_requested.connect(lambda step, r=row: self.jog_step(r, step))
             self.xyz_rows.append(row)
-            g.addWidget(row,i+9,0,1,6)
-        self.axis_down=QComboBox(); self.axis_down.addItems([self.tr(text) for text in ORIENTATIONS]); self.axis_down.currentIndexChanged.connect(self.cartesian_changed)
-        with QSignalBlocker(self.axis_down):
-            self.axis_down.setCurrentIndex(config.TOOL_DOWN_AXIS)
-        self.axis_down.setToolTip(
-            "Keeps the chosen tool axis pointing straight down: X/Y/Z edits solve all joints, and "
-            "J1–J3 edits turn the wrist (J4–J6) to keep it. Editing J4–J6 turns the restriction off.")
-        g.addWidget(AxisHeader(self.tr("Orientation"), self.axis_down),12,0,1,6)
-        # Down for the Orientation lock: straight down, or into the Surface tab's selected surface
-        # (perpendicular to it; user, 2026-12-30).
-        self.down_reference = QComboBox()
-        self.down_reference.addItem(self.tr("Straight down"), "down")
-        self.down_reference.addItem(self.tr("Into the selected surface"), "surface")
-        self.down_reference.setCurrentIndex(max(0, self.down_reference.findData(
-            getattr(config, "ORIENTATION_REFERENCE", "down"))))
-        self.down_reference.setAccessibleName("Orientation reference")
-        self.down_reference.setToolTip(self.tr(
-            "What 'down' means for the Orientation lock: straight down (−Z), or into the surface selected "
-            "on the Surface tab, so that the tool axis is perpendicular to it."))
-        self.down_reference.currentIndexChanged.connect(self.cartesian_changed)
-        g.addWidget(AxisHeader(self.tr("Down is"), self.down_reference),13,0,1,6)
+            g.addWidget(row,i+10,0,1,6)
 
     @Slot(bool)
     def move_result(self, accepted):
@@ -712,20 +789,70 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         refused move)."""
         super().move_result(accepted)
 
+    def _fill_cartesian_surfaces(self):
+        """The Surface list on Angles & target: every surface with a plane."""
+        combo = self.cartesian_surface
+        wanted = combo.currentData() if combo.count() else self.surface_tab.renamed.get(
+            self._wanted_surface, self._wanted_surface)
+        names = [s.name for s in self.surface_tab.surfaces if self.surface_tab.plane(s)[0] is not None]
+        if names == [combo.itemData(i) for i in range(combo.count())]:
+            return
+        with QSignalBlocker(combo):
+            combo.clear()
+            for name in names:
+                combo.addItem(name, name)
+            combo.setCurrentIndex(max(0, combo.findData(wanted)))
+        if wanted and wanted not in names and self.orientation.currentData():
+            self._set_free(self.tr("{0} is gone").format(wanted))
+
+    def _cartesian_surface_changed(self, *_):
+        if self.orientation.currentData():
+            self.cartesian_changed()
+
+    def _set_free(self, why):
+        with QSignalBlocker(self.orientation):
+            self.orientation.setCurrentIndex(0)
+        self._schedule_points_view()
+        self.message(f"{why}; Orientation set to Free")
+
+    def orientation_text(self):
+        """"Free" or "Perpendicular to Ground"."""
+        if not self.orientation.currentData():
+            return self.orientation.currentText()
+        return self.tr("Perpendicular to {0}").format(self.cartesian_surface.currentText() or GROUND_NAME)
+
     def down_vector(self):
-        """The Orientation lock's down: (0, 0, −1), or into the selected surface (Surface tab)."""
-        if getattr(self, "down_reference", None) is not None and self.down_reference.currentData() == "surface":
-            tab = getattr(self, "surface_tab", None)
-            plane = tab.plane()[0] if tab is not None else None
-            if plane is not None:
-                return tuple(float(v) for v in -plane.normal)
-        return (0.0, 0.0, -1.0)
+        """Where the tool's axis points when perpendicular: into the chosen surface."""
+        tab = getattr(self, "surface_tab", None)
+        surface = tab.surface(self.cartesian_surface.currentData()) if tab is not None else None
+        plane = tab.plane(surface)[0] if surface is not None else None
+        return (0.0, 0.0, -1.0) if plane is None else tuple(float(v) for v in -plane.normal)
+
+    def tool_axis(self):
+        """The tool's axis that points at the surface (0, 1, 2): its Orientation on the Tool tab, else the pen axis."""
+        axis = self.tool_tab.tool.down_axis
+        if axis is None:
+            plotter = getattr(self, "plotter", None)
+            axis = plotter.pen_axis.currentData() if plotter is not None else int(getattr(config, "PLOTTER_PEN_AXIS", 2))
+        return axis
 
     def _surfaces_changed(self):
+        self._check_picked()
         self.robot_view.set_surfaces(self.surface_tab.view_data())
-        if self.selected_down_axis() is not None and self.down_reference.currentData() == "surface":
+        self._show_surface_checks()
+        self._fill_cartesian_surfaces()
+        down = self.down_vector()
+        if self._shown_down not in (None, down) and self.selected_down_axis() is not None:
             self.cartesian_changed()
+        self._shown_down = down
+        self._planes_changed()
         self.plotter.surfaces_changed()
+        self.show_instances()
+
+    def points_changed(self):
+        """The Points tab's table was drawn again."""
+        if hasattr(self, "_undo_deleted"):  # Built.
+            self._check_picked()
 
     def show_pen_tip_target(self, xyz_mm, down, what, seeds=()):
         """The target with its pen tip at `xyz_mm`, the pen axis (Plotter tab) along `down` (None:
@@ -747,20 +874,30 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         self._show_joint_target([solution.joint_deg[f"joint{i}"] for i in range(1, 7)])
         self.message(f"Target pen tip on {what} (preview only)")
 
-    def jog_pen_tip(self, step_mm, what):
-        """Move the target's X / Y / Z by the vector `step_mm` in one step, as a jog step button:
-        Simulate moves only the target, Execute moves the robot from where it is."""
-        if self._sends_moves():
-            if not self._robot_can_take(what):
-                return
-            self._copy_joint_targets(self.snapshot.joints)
+    def shift_target(self, step_mm, down=None):
+        """Move the target's X / Y / Z by the vector `step_mm` in one step. `down` (tool axis,
+        vector): turn that axis along the vector too; None: as Orientation says."""
         self.editing_xyz = True
         try:
             for spin, step in zip(self.xyz, step_mm):
                 spin.setValue(spin.value() + float(step))
         finally:
             self.editing_xyz = False
-        self.cartesian_changed()
+        if down is None:
+            self.cartesian_changed()
+        else:
+            self._solve_cartesian(*down)
+            if self.selected_down_axis() is not None:
+                self.target_changed()  # Free when this turned the tool off its surface.
+
+    def jog_pen_tip(self, step_mm, what, down=None, ignore_ground=False):
+        """shift_target as a jog step button: Simulate moves only the target, Execute moves the
+        robot from where it is."""
+        if self._sends_moves():
+            if not self._robot_can_take(what):
+                return
+            self._copy_joint_targets(self.snapshot.joints)
+        self.shift_target(step_mm, down)
         if self._sends_moves():
             ik = getattr(self, "_last_xyz_ik", None)
             if ik is not None and not ik.converged:
@@ -768,10 +905,11 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
                 self.message(f"{what} not sent: no exact pose there ({ik.position_error * 1000:.1f} mm, "
                              f"{ik.orientation_error_deg:.1f}° off)", logging.WARNING)
                 return
-            self._send_target(what)
+            self._send_target(what, ignore_ground=ignore_ground)
 
     def selected_down_axis(self):
-        return (None, 2, 0, 1)[self.axis_down.currentIndex()]
+        """The tool axis held perpendicular to the surface, or None (Free)."""
+        return self.tool_axis() if self.orientation.currentData() else None
 
     def _view_settings(self):
         """The View panel over the 3D view: item styles and panel state from settings.json
@@ -844,8 +982,8 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         for index, row in enumerate(self.xyz_rows):
             row.set_actual(None if point is None else point[index])
         if hasattr(self, "plotter"):
-            tip = None if joints is None else self.robot_view.current_pose(
-                self.robot_view.tool_offset)[2, 3] * 1000.0
+            tip = None if joints is None else self.plotter.above_surface(
+                self.robot_view.current_pose(self.robot_view.tool_offset)[:3, 3] * 1000.0)
             self.plotter.pen_row.set_actual(tip)
 
     def _sync_slider(self, slider, value):
@@ -872,8 +1010,7 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
             error = tool_axis_error(self.robot_view.model, [s.value() for s in self.joint_spins], axis,
                                     self.down_vector())
             if error > RESTRICTION_TOLERANCE_DEG:
-                self.message(f"{self.axis_down.currentText()} does not hold for the copied pose "
-                             f"({error:.1f}° off); orientation set to Free")
+                self._set_free(f"{self.orientation_text()} does not hold for the copied pose ({error:.1f}° off)")
                 axis = None
         elif axis is not None and joint < 3:
             wrist, error = keep_axis_down(self.robot_view.model, [s.value() for s in self.joint_spins], axis,
@@ -884,14 +1021,13 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
                         spin.setValue(value)
                     self._sync_slider(slider, spin.value())
             else:
-                self.message(f"{self.axis_down.currentText()} cannot be kept within the wrist limits "
-                             f"({error:.1f}° off); orientation set to Free")
+                self._set_free(f"{self.orientation_text()} cannot be kept within the wrist limits ({error:.1f}° off)")
                 axis = None
         else:
             axis = None
         if axis is None:
-            with QSignalBlocker(self.axis_down):
-                self.axis_down.setCurrentIndex(0)
+            with QSignalBlocker(self.orientation):
+                self.orientation.setCurrentIndex(0)
         self.robot_view.set_target([s.value() for s in self.joint_spins])
         self._sync_xyz_from_target()
         self._schedule_collision_preview()
@@ -906,8 +1042,11 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
 
     def cartesian_changed(self):
         if self.editing_xyz:return
-        joints, solution=self.robot_view.solve_target_xyz_mm([x.value() for x in self.xyz], self.selected_down_axis(),
-                                                             self.down_vector())
+        self._solve_cartesian(self.selected_down_axis(), self.down_vector())
+
+    def _solve_cartesian(self, axis, down):
+        """The joint targets for X / Y / Z, the tool `axis` (None: free) along `down`."""
+        joints, solution=self.robot_view.solve_target_xyz_mm([x.value() for x in self.xyz], axis, down)
         self._last_xyz_ik = solution  # jog_step refuses an X/Y/Z step in Execute it could not solve.
         for spin,slider,value in zip(self.joint_spins,self.joint_sliders,joints):
             with QSignalBlocker(spin):spin.setValue(value)
@@ -947,11 +1086,30 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         self.start_pending=True;self._update_controls();self.robs_slave_requested.emit(enabled)
     def request_motor(self,on):
         self.motor_pending=True;self._update_controls();self.motor_requested.emit(on)
+    def _can_continue(self):
+        """The Plotter tab offers Stop / Continue: its plot was paused or stopped on an error, and nothing runs."""
+        plotter = getattr(self, "plotter", None)
+        return (plotter is not None and plotter.interrupted is not None and self.execute_mode.isChecked()
+                and self.tabs.currentWidget() is plotter and self.sequence is None and not self.move_pending)
+
     def move_or_stop(self):
         self._flush_collision_preview()
         plotter = getattr(self, "plotter", None)
+        if self._paused_here():
+            if self.continue_action.isChecked():
+                self.continue_paused()
+            else:
+                self.end_pause()
+            return
         if self.tabs.currentWidget() is self.self_motion:
             self.self_motion.start_or_stop()
+            self._update_controls()
+            return
+        if self._can_continue():
+            if self.continue_action.isChecked() and not plotter.continuing:
+                plotter.continue_plot()
+            else:
+                plotter.forget_interrupted()
             self._update_controls()
             return
         if plotter is not None and self.tabs.currentWidget() is plotter:
@@ -1057,16 +1215,16 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         self._flush_collision_preview()
         pairs = self._collision_pairs
         if ignore_ground:
-            from ..robot.collision import GROUND
-            pairs = [pair for pair in pairs if GROUND not in pair]
+            pairs = [pair for pair in pairs if not plane_pair(pair)]
         if self.self_collision_guard.isChecked() and (pairs or self._collision_check_error):
             self.message(f"{what} not sent: {self.collision_status.text()}")
             return
         self._request_move(tuple(s.value() for s in self.joint_spins), what, path, ignore_ground)
 
-    def _request_move(self, joints, what, path=None, ignore_ground=False):
-        """Send a move to the robot with the Motion box's Speed and Interpolation (or `path`)."""
+    def _request_move(self, joints, what, path=None, ignore_ground=False, speed=None):
+        """Send a move to the robot with the Motion box's Speed and Interpolation (or `speed`, `path`)."""
         path = path or self.path_type.currentData()
+        speed = self.speed.value() if speed is None else speed
         now = self.snapshot.joints if self.have_state and self.snapshot else None
         if path == "linear" and now is not None and len(now) > 4 and float(now[4]) * float(joints[4]) < 0:
             # The RC7 refuses a straight move that changes the wrist figure (J5's sign): error 607F
@@ -1075,11 +1233,12 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
                          f"{float(joints[4]):.1f}°; the controller stops with error 607F). Set Interpolation "
                          "to Joint on the Settings tab.")
             return
-        LOG.info("%s: target %s, %s, speed %g%%", what, [round(j, 2) for j in joints], path, self.speed.value())
+        LOG.info("%s: target %s, %s, speed %g%%", what, [round(j, 2) for j in joints], path, speed)
+        self._last_move = (tuple(joints), speed, path, ignore_ground)  # For Pause.
         self.move_pending = True
         self._update_controls()
         request = self.ground_free_move_requested if ignore_ground else self.move_requested
-        request.emit(joints, self.speed.value(), path)
+        request.emit(joints, speed, path)
 
     def execute_target(self):
         if self.simulating():  # The targets show the simulation's pose (review 2026-12-14).
@@ -1087,9 +1246,9 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
             return
         if self.execute.isEnabled():
             self._request_move(tuple(s.value() for s in self.joint_spins), "Move requested")
-    def stop(self):
-        self.stop_sequence("stopped by user")
-        LOG.info("Stop requested by user")
+    def stop(self, reason="stopped by user"):
+        self.stop_sequence(reason, warning=reason != "paused")
+        LOG.info("Pause requested by user" if reason == "paused" else "Stop requested by user")
         self.halt_requested.emit()
     def copy_actual_targets(self):
         if self.snapshot:
@@ -1104,7 +1263,7 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         self._update_controls()
     @Slot(object)
     def show_state(self,state):
-        self.snapshot=state;self.have_state=True
+        self.snapshot=state;self.have_state=True;self.states_seen+=1
         self._last_actual = [float(v) for v in state.joints[:6]]  # Kept after a disconnect (saved on exit).
         if hasattr(self, "plotter"):
             self.plotter.record_actual(state.joints)
@@ -1265,6 +1424,40 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
                                self.collision_status.text() if collision_blocked else
                                "Move the robot to the target (turns motors ON if needed)" if enabled else
                                "Requires fresh feedback and ready controller state")
+        if not self.move_pending and not moving:
+            self._last_move = None  # The single move has ended.
+        if plotter is not None:
+            self._drop_stale_pause()
+        paused, offered = self._paused_here(), self._can_continue()
+        if not offered and self.paused is None and (plotter is None or plotter.interrupted is None) \
+                and not self.stop_action.isChecked():
+            self.stop_action.setChecked(True)  # Stop is the default the next time.
+        pausable = not paused and not offered and self._pausable() is not None
+        self.pause_action.setVisible(pausable)
+        for action in (self.stop_action, self.continue_action):
+            action.setVisible(paused or offered)
+        self.stop_choice.setVisible(paused or pausable or (offered and not plotter.continuing))
+        self.stop_choice.setToolTip(self.tr(
+            "Pause: the arm stops where it is and Continue goes on from there.") if pausable else self.tr(
+            "Choose what the button does, Stop or Continue, then press it."))
+        if paused:
+            going_on = self.continue_action.isChecked()
+            self.execute.setText(self.tr("Continue") if going_on else self.tr("Stop"))
+            self.execute.setEnabled(True)
+            self.execute.setToolTip(self.tr("Go on from where it was paused.") if going_on else
+                                    self.tr("End it. To go on instead, choose Continue with the arrow."))
+        elif offered:
+            by_user = bool(plotter.interrupted.get("paused"))
+            going_on = self.continue_action.isChecked() and not plotter.continuing
+            self.execute.setText(self.tr("Continue") if going_on else self.tr("Stop"))
+            self.execute.setEnabled(True)
+            self.execute.setToolTip(self.tr(
+                "Plot on from where the pen stopped: it lifts, crosses at a safe height and comes down there.")
+                if going_on and by_user else self.tr(
+                "Clear the error on the pendant first. Then: connect again if needed, start RobSlave, turn the motors "
+                "on, and plot on from where the pen stopped. THE ROBOT MOVES as soon as it is ready.") if going_on else
+                self.tr("Getting the robot ready to continue; press to stop.") if plotter.continuing else
+                self.tr("End this plot. To go on from where it stopped, choose Continue with the arrow."))
         self.points_tab.update_buttons(self._can_run, running, moving, connected, self.sequence)
         plotting_now = hasattr(self, "plotter") and self.plotter.plotting
         for button in getattr(self, "pose_buttons", ()):
@@ -1287,7 +1480,7 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         if hasattr(self, "plotter"):
             buttons.append(self.plotter.start_button)
             buttons += self.plotter.pen_row.step_buttons
-            buttons += [self.plotter.axis_button, self.plotter.calibrate_button]
+            buttons.append(self.plotter.calibrate_button)
         buttons += self.self_motion.move_buttons()
         if hasattr(self, "test_tab"):
             buttons += self.test_tab.move_buttons()
@@ -1305,6 +1498,7 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
     def closeEvent(self,event):
         self.plotter.stop_simulation()
         self.self_motion.shutdown()  # Its planning process.
+        self.surface_tab.shutdown()
         if self.thread.isRunning() or self.plotter.worker is not None:
             if not self.closing:
                 self.closing=True
@@ -1320,7 +1514,8 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
         self.tool_tab.flush()  # The tool's own settings go to its tool.json.
         config.save_settings(
             remove=("TOOL_OFFSET_MM", "TOOL_BOX_MM",  # Now in the tool's tool.json.
-                    "CARTESIAN_TARGET_AT_TOOL"),  # Follows the Tool tab (2026-12-16).
+                    "CARTESIAN_TARGET_AT_TOOL",  # Follows the Tool tab (2026-12-16).
+                    "TOOL_DOWN_AXIS", "ORIENTATION_REFERENCE"),  # Now CARTESIAN_SURFACE and _PERPENDICULAR.
             TOOL_PATH=self.tool_tab.path_setting(),  # "" for no tool.
             CONTROLLER_IP=self.ip.text().strip(),
             CONTROLLER_PORT=self.port.value(),
@@ -1334,10 +1529,10 @@ class UltraWindow(RunEngineMixin, ExecuteStateMixin, QMainWindow):
             VIEW_XRAY=self.robot_view.xray,
             VIEW_FULL_DETAIL_ROBOT=self.full_detail_robot.isChecked(),
             COLLISION_TOOL_WRIST_CHECK=self.tool_wrist_check.isChecked(),
-            COLLISION_GROUND_CHECK=self.ground_check.isChecked(),
+            COLLISION_GROUND_CHECK=self.surface_tab.surface(GROUND_NAME).check,  # For the scripts; also in SURFACES.
             SELF_COLLISION_GUARD_ENABLED=self.self_collision_guard.isChecked(),
-            TOOL_DOWN_AXIS=self.axis_down.currentIndex(),
-            ORIENTATION_REFERENCE=self.down_reference.currentData(),
+            CARTESIAN_SURFACE=self.cartesian_surface.currentData(),
+            CARTESIAN_PERPENDICULAR=self.orientation.currentData(),
             PATH_TYPE=self.path_type.currentData(),
             MAIN_SPLITTER_SIZES=[int(v) for v in self.splitter.sizes()],
             # Last known robot pose, shown at the next start until feedback arrives (preview only).

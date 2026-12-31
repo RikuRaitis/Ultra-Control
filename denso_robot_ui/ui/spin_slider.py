@@ -1,53 +1,52 @@
 """Sliders for number fields (Plotter tab, user, 2026-12-18): each field gets a slider on its
 left and stays editable on its right. A field's special values (N/A, Same as draw speed, Auto)
-are zones of their own at the slider's left end, before its lowest number."""
+have places of their own at the slider's left end, before its lowest number: the first at the very
+edge, each marked with a vertical line behind the bar and the handle (user, 2026-12-31; tinted zones
+before)."""
 from __future__ import annotations
 
-from PySide6.QtCore import QEvent, QObject, QSignalBlocker, QTimer, Qt
-from PySide6.QtGui import QColor, QPainter
+from PySide6.QtCore import QEvent, QObject, QPointF, QSignalBlocker, QTimer, Qt
+from PySide6.QtGui import QPainter, QPen
 from PySide6.QtWidgets import (QAbstractSpinBox, QBoxLayout, QGridLayout, QHBoxLayout, QSlider, QStyle,
                                QStyleOptionSlider, QWidget)
 
 from .setting_help import NotApplicableSpin
 
 MAX_POSITIONS = 2000   # Slider positions for a field's numbers, at most (the step grows to fit).
-ZONE_SHARE = 0.08      # Each special value's zone: this share of the numbers' positions.
+ZONE_SHARE = 0.08      # From one special value to the next: this share of the numbers' positions.
 
 
 class ZoneSlider(QSlider):
-    """A horizontal slider with its special-value zones tinted at the left end."""
+    """A horizontal slider with a line at each special value at its left end."""
 
     def __init__(self):
         super().__init__(Qt.Horizontal)
-        self.zones = []  # (first position, last position)
+        self.marks = []  # Positions of the special values.
         self.setFocusPolicy(Qt.StrongFocus)
         self.setMinimumWidth(60)
 
-    def paintEvent(self, event):
-        super().paintEvent(event)
-        if not self.zones:
-            return
+    def x_of(self, position):
+        """The handle's centre (pixels) at a slider position."""
         option = QStyleOptionSlider()
         self.initStyleOption(option)
         style = self.style()
         groove = style.subControlRect(QStyle.CC_Slider, option, QStyle.SC_SliderGroove, self)
         handle = style.subControlRect(QStyle.CC_Slider, option, QStyle.SC_SliderHandle, self)
-        span = max(groove.width() - handle.width(), 1)
+        return groove.x() + handle.width() / 2 + QStyle.sliderPositionFromValue(
+            self.minimum(), self.maximum(), position, max(groove.width() - handle.width(), 1))
 
-        def x(position):
-            return groove.x() + handle.width() / 2 + QStyle.sliderPositionFromValue(
-                self.minimum(), self.maximum(), position, span)
-
-        step = span / max(self.maximum() - self.minimum(), 1)
-        painter = QPainter(self)
-        for number, (first, last) in enumerate(self.zones):
-            colour = QColor(255, 200, 70, 70 if number % 2 == 0 else 120)
-            left, right = x(first) - step / 2, x(last) + step / 2
-            painter.fillRect(int(left), groove.y() - 3, max(int(right - left), 2), groove.height() + 6, colour)
-        edge = x(self.zones[-1][1]) + step / 2
-        painter.setPen(QColor(255, 200, 70))
-        painter.drawLine(int(edge), groove.y() - 5, int(edge), groove.bottom() + 5)
-        painter.end()
+    def paintEvent(self, event):
+        if self.marks:  # First, so the bar and the handle are drawn over them.
+            painter = QPainter(self)
+            colour = self.palette().color(self.palette().ColorRole.WindowText)
+            colour.setAlpha(150 if self.isEnabled() else 70)
+            painter.setPen(QPen(colour, 1.5))
+            middle = self.height() / 2
+            for position in self.marks:
+                x = self.x_of(position)
+                painter.drawLine(QPointF(x, middle - 9), QPointF(x, middle + 9))
+            painter.end()
+        super().paintEvent(event)
 
 
 class SpinSlider(QWidget):
@@ -107,7 +106,7 @@ class SpinSlider(QWidget):
         na = self._not_applicable()
         for number, (special, _) in enumerate(specials):
             if (special is None and na) or (special is not None and not na and abs(value - special) < 1e-9):
-                return number * zone + zone // 2
+                return number * zone
         return len(specials) * zone + int(round((value - low) / step))
 
     def refresh(self):
@@ -121,7 +120,7 @@ class SpinSlider(QWidget):
                 count = int(round((high - low) / step)) + 1
                 self.slider.setRange(0, len(specials) * zone + count - 1)
                 self.slider.setPageStep(max(1, int(round(spin.singleStep() / step))))
-                self.slider.zones = [(n * zone, (n + 1) * zone - 1) for n in range(len(specials))]
+                self.slider.marks = [n * zone for n in range(len(specials))]
             self.slider.setValue(self._position(spin.value(), specials, low, step, zone))
         self.slider.setEnabled(spin.isEnabled())
         self.slider.setToolTip(spin.toolTip())
@@ -133,13 +132,14 @@ class SpinSlider(QWidget):
         if self._not_applicable():
             self.refresh()
             return
-        if position < len(specials) * zone:
-            value = specials[position // zone][0]
+        nearest = int(position / zone + 0.5) if zone else 0  # Between two places: the nearer one.
+        if specials and nearest < len(specials):
+            value = specials[nearest][0]
             if value is None:  # N/A is shown, not chosen.
                 self.refresh()
                 return
         else:
-            value = min(low + (position - len(specials) * zone) * step, high)
+            value = min(low + max(position - len(specials) * zone, 0) * step, high)
         self.spin.setValue(value)
         self.refresh()
 

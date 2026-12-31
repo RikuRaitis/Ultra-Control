@@ -228,7 +228,8 @@ SPLINE_GROWTH = 3.0        # Neighbouring gaps differ at most this much (no over
 # the next curve. Measured on the Suunto logo at 300% against the SVG, each Move S as the preview
 # draws it (stand_in_curve): 514 pass points, max 0.048 mm, 99% 0.041 mm (2026-12-07; the earlier
 # one-sided check over one spline per stretch let the preview curve leave the drawing by 0.42 mm).
-_TRUTH_STEP_MM = 0.02  # Spacing of the drawing's and the curve's points compared in the check.
+_TRUTH_STEP_MM = 0.02  # Spacing of the drawing's points for the check...
+_CHECK_STEP_MM = 0.1   # ...and of those compared: 0.1 mm chords leave a curve of radius 1 mm by 0.001 mm.
 
 
 def curve_bounds(count):
@@ -257,14 +258,32 @@ def stand_in_curve(points):
     return CubicSpline(u, unique, axis=0, bc_type="periodic" if closed else "not-a-knot"), u, kept
 
 
+def _furthest_apart(points, gap, line, line_gap, count):
+    """(count,) the largest distance (mm) from `points` to the polyline of the same gap in `line`;
+    `gap` and `line_gap` give each row's gap (0..count-1), in order."""
+    from scipy.spatial import cKDTree
+    # The gap number as a fourth coordinate, far apart: one search for all gaps, each in its own.
+    far = 10.0 * (np.ptp(np.vstack([points, line]), axis=0).max() + 1.0)
+    nearest = cKDTree(np.column_stack([line, line_gap * far])).query(np.column_stack([points, gap * far]))[1]
+    best = np.linalg.norm(points - line[nearest], axis=1)
+    for step in (-1, 1):  # The segments on both sides of the nearest point.
+        other = np.clip(nearest + step, 0, len(line) - 1)
+        start, along = line[nearest], line[other] - line[nearest]
+        square = (along ** 2).sum(axis=1)
+        beside = (line_gap[other] == line_gap[nearest]) & (square > 0)
+        part = np.clip(((points - start) * along).sum(axis=1) / np.where(square > 0, square, 1.0), 0.0, 1.0)
+        apart = np.linalg.norm(points - start - part[:, None] * along, axis=1)
+        best = np.where(beside, np.minimum(best, apart), best)
+    return np.maximum.reduceat(best, np.searchsorted(gap, np.arange(count)))
+
+
 def _gap_errors(points, truth, ends):
     """Two-sided distance (mm) between the stand-in curve and the drawing on every gap of
     `points`: the curve between two points against the drawing between the same two points
     (`truth[ends[k]:ends[k + 1] + 1]`), both ways, so the curve may neither leave the
     drawing nor cut a piece of it off. Each Move S piece (curve_bounds) is its own curve.
-    Nearest-point queries (cKDTree) give the same two-sided Hausdorff distance as scipy's
-    directed_hausdorff, about 35% faster (it seeds a random generator on every call)."""
-    from scipy.spatial import cKDTree
+    Both are sampled every _CHECK_STEP_MM and measured to the straight line between samples, all
+    gaps at once (2026-12-31: a drawing of 17 000 curves took minutes gap by gap at 0.02 mm)."""
     errors = np.zeros(len(points) - 1)
     bounds = curve_bounds(len(points))
     for first, last in zip(bounds, bounds[1:]):
@@ -273,12 +292,23 @@ def _gap_errors(points, truth, ends):
             errors[first:last] = np.inf  # Repeated points: no curve; the caller stops refining.
             continue
         spline, u, _ = fitted
-        for k in range(last - first):
-            count = max(8, math.ceil((u[k + 1] - u[k]) / _TRUTH_STEP_MM))
-            curve = spline(np.linspace(u[k], u[k + 1], count + 1))
-            drawing = truth[ends[first + k]:ends[first + k + 1] + 1]
-            errors[first + k] = max(cKDTree(drawing).query(curve)[0].max(), cKDTree(curve).query(drawing)[0].max())
+        gaps = last - first
+        counts = np.maximum(8, np.ceil(np.diff(u) / _CHECK_STEP_MM)).astype(int)
+        gap, part = _samples(counts)
+        curve = spline(u[gap] + (u[gap + 1] - u[gap]) * part)
+        low, high = ends[first:last], ends[first + 1:last + 1]
+        drawn_gap, part = _samples(np.minimum(counts, np.maximum(high - low, 1)))
+        drawing = truth[np.round(low[drawn_gap] + (high - low)[drawn_gap] * part).astype(int)]
+        errors[first:last] = np.maximum(_furthest_apart(curve, gap, drawing, drawn_gap, gaps),
+                                        _furthest_apart(drawing, drawn_gap, curve, gap, gaps))
     return errors
+
+
+def _samples(counts):
+    """(gap, part): for every gap k its samples 0..counts[k], `part` from 0 to 1 along it."""
+    gap = np.repeat(np.arange(len(counts)), counts + 1)
+    start = np.concatenate([[0], np.cumsum(counts + 1)[:-1]])
+    return gap, (np.arange(len(gap)) - start[gap]) / counts[gap]
 
 
 def _grade(keep, distance):
@@ -342,9 +372,9 @@ def curve_points(pieces, max_step=None, turn_deg=None, min_step=None, tolerance=
     turn = np.zeros(len(lengths))
     turn[moving[1:]] = _angle_deg((directions[:-1] * directions[1:]).sum(1))
     keep, travelled, turned = [0], 0.0, 0.0
-    for i in range(1, len(dense)):
-        travelled += lengths[i - 1]
-        turned += turn[i - 1]
+    for i, (length, turning) in enumerate(zip(lengths.tolist(), turn.tolist()), 1):  # Plain floats: 3x faster.
+        travelled += length
+        turned += turning
         if (i in boundaries and travelled > 1e-9) or i == len(dense) - 1 or travelled >= max_step                 or (turned >= turn_deg and travelled >= min_step):
             keep.append(i)
             travelled = turned = 0.0

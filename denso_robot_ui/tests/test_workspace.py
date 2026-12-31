@@ -7,6 +7,7 @@ import math
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 from PySide6.QtCore import QEvent, Qt
@@ -54,6 +55,26 @@ class WorkspaceModelTests(unittest.TestCase):
         points = np.vstack(arcs)
         centre = points.mean(axis=0)
         np.testing.assert_allclose(np.linalg.norm(points - centre, axis=1), 7.5, atol=0.01)  # r 5 mm × 1.5.
+
+    def test_many_curves_measure_the_drawing_once(self):
+        """2026-12-31: the centre was worked out from all points again for every piece placed, so
+        a drawing of 17 000 curves froze the app for minutes."""
+        curves = " ".join(f"C {i} 5 {i + 1} -5 {i + 1} 0" for i in range(300))
+        data = (f'<svg xmlns="http://www.w3.org/2000/svg" width="300mm" height="20mm" viewBox="0 -10 300 20">'
+                f'<path d="M 0 0 {curves}"/></svg>').encode()
+        obj = _object(data, "curves.svg", x=5.0)
+        self.assertEqual(len(obj.drawing.paths[0]), 300)
+        real, sizes = np.vstack, []
+        with patch("denso_robot_ui.plotter.drawing.np.vstack", side_effect=lambda a: sizes.append(len(a)) or real(a)):
+            combine([obj])
+        self.assertLessEqual(len(sizes), 1)
+
+    def test_cubic_length_matches_svgelements(self):
+        import svgelements as se
+        from denso_robot_ui.plotter.drawing import MM_PER_PX, _length_mm
+        for points in ((0, 0, 10, 40, 60, -40, 80, 5), (0, 0, 1, 0, 2, 0, 3, 0), (0, 0, 90, 80, -60, 80, 30, 0)):
+            curve = se.CubicBezier(*[complex(*points[i:i + 2]) for i in range(0, 8, 2)])
+            self.assertAlmostEqual(_length_mm(curve, se), curve.length(error=1e-6) * MM_PER_PX, delta=0.02)
 
     def test_groups_and_plot_order(self):
         """Objects are drawn one after another in list order, also where their lines lie mixed."""
@@ -131,7 +152,7 @@ class WorkspaceTabTests(unittest.TestCase):
         self.window.show()
         QTest.qWait(50)
         gl_view.opts.update(elevation=90, azimuth=0, distance=0.8)
-        z = self.plotter.place_spins["z"].value() / 1000.0
+        z = self.plotter.frame().z / 1000.0
         gl_view.opts["center"].setX(obj.x / 1000.0); gl_view.opts["center"].setY(obj.y / 1000.0)
         gl_view.opts["center"].setZ(z)
         return gl_view.width() / 2, gl_view.height() / 2
@@ -157,7 +178,7 @@ class WorkspaceTabTests(unittest.TestCase):
         plotter = self.plotter
         first, second = self.add_two()
         cx, cy = self.look_down_at(first)
-        plotter.handle_view_click(FakeMouse(cx, cy))
+        self.window.handle_view_click(FakeMouse(cx, cy))
         self.assertIs(plotter.selected, first)
         before = (second.x, second.y)
         self.assertTrue(plotter.handle_view_mouse("press", FakeMouse(cx, cy)))
@@ -165,7 +186,7 @@ class WorkspaceTabTests(unittest.TestCase):
         plotter.handle_view_mouse("release", FakeMouse(cx + 40, cy))
         self.assertGreater(math.hypot(first.x - 300, first.y), 5)  # Moved,
         self.assertEqual((second.x, second.y), before)  # the other one not.
-        plotter.handle_view_click(FakeMouse(5, 5))  # Empty space: nothing selected.
+        self.window.handle_view_click(FakeMouse(5, 5))  # Empty space: nothing selected.
         self.assertIsNone(plotter.selected)
         self.assertFalse(plotter.scale.isEnabled())
         plotter.select_object(first)
@@ -187,7 +208,7 @@ class WorkspaceTabTests(unittest.TestCase):
         plotter.start_simulation()
         self.assertIsNotNone(plotter.sim)
         self.assertFalse(plotter.remove_object(first))
-        self.assertFalse(plotter.handle_view_key(QKeyEvent(QEvent.KeyPress, Qt.Key_Delete, Qt.NoModifier)))
+        self.window.handle_view_key(QKeyEvent(QEvent.KeyPress, Qt.Key_Delete, Qt.NoModifier))
         self.assertEqual(plotter.objects, [first, second])
         plotter.stop_simulation()
 
@@ -233,11 +254,11 @@ class WorkspaceTabTests(unittest.TestCase):
         path = Path(self.directory.name) / "plot.workspace.json"
         self.assertTrue(plotter.save_workspace(str(path)))
         plotter.remove_object(first)
-        plotter.place_spins["z"].setValue(12.0)
+        plotter.plot_at_height(12.0)
         self.assertTrue(plotter.open_workspace(str(path)))
         self.assertEqual([o.name for o in plotter.objects], ["square.svg", "shapes.svg"])
         self.assertEqual(plotter.objects[1].rotation, 30.0)
-        self.assertEqual(plotter.place_spins["z"].value(), 50.0)  # The paper height from the file.
+        self.assertEqual(plotter.frame().z, 50.0)  # The surface from the file.
         self.assertFalse(plotter.undo_remove())  # Opening a workspace clears the undo list.
 
     def test_older_settings_become_one_object(self):

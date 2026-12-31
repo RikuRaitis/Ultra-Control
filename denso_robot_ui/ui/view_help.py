@@ -20,7 +20,7 @@ HELP = (
         ("Ctrl + wheel", "Wider or narrower lens"),
         ("Arrow keys", "Orbit (click the view first)"),
         ("3D button again", "Reset the camera"),
-        ("X-ray button (box with a line)", "Drawings and toolpaths show through the robot (on) or hide behind it (off); also in 2D"),
+        ("X-ray button (box with a line)", "Drawings, toolpaths, surfaces and points show through the robot (on) or hide behind it (off); also in 2D"),
     )),
     ("2D view", (
         ("Left-drag or middle-drag", "Pan"),
@@ -31,11 +31,12 @@ HELP = (
     )),
     ("Workspace objects (3D and 2D, not while simulating or plotting)", (
         ("Click an object", "Select it (empty space: none)"),
+        ("Click a point, the paper or a surface", "Select it; its tab shows it too"),
         ("Shift + left-drag on an object", "Move it"),
         ("Shift + right-drag on an object", "Rotate it"),
         ("Shift + wheel", "Scale the object under the cursor (else the selected one)"),
-        ("Del", "Delete the selected object (click the view first)"),
-        ("Ctrl + Z", "Bring back the last deleted object"),
+        ("Del", "Delete what is selected (click the view first)"),
+        ("Ctrl + Z", "Bring back what was deleted last"),
         ("Esc", "Clear the selection"),
     )),
     ("Paper sheet (3D and 2D, not while simulating)", (
@@ -46,6 +47,7 @@ HELP = (
         ("Click an item", "Show or hide it"),
         ("Right-click an item", "Change its style"),
         ("Click an eye", "Show or hide the group"),
+        ("Click a surface's name", "Show or hide that surface (right-click: style of all)"),
         ("Drag the list's title", "Move the list to another corner"),
     )),
 )

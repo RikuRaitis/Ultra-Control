@@ -266,6 +266,8 @@ class PlotterTabTests(unittest.TestCase):
             "PLOTTER_ACCELERATION_MM_S2": 2500.0,
             "PLOTTER_PLACEMENT": {"x": 300, "y": 0, "z": 50},
             "PLOTTER_PAPER": None,
+            "PLOTTER_SURFACE": None,  # So a surface "Paper" is made at the placement's height.
+            "SURFACES": [],
             "HIGH_PATH_ACCURACY": False,
             # Not from the user's settings.json either (2026-12-17: Pen-up and Safe height 10 mm and
             # Lift pen to change arm configuration on there failed two reach tests run alone).
@@ -298,6 +300,12 @@ class PlotterTabTests(unittest.TestCase):
             self.app.processEvents()
             time.sleep(0.01)
         self.assertTrue(condition(), "Timed out waiting for Qt condition")
+
+    def assert_same_pose(self, joints, wanted):
+        """The same tool pose: the run may use the wrist's other posture (nearest_wrist)."""
+        model = self.window.robot_view.model
+        one, two = (model.tcp_pose({f"joint{i}": float(v) for i, v in enumerate(q[:6], 1)}) for q in (joints, wanted))
+        np.testing.assert_allclose(one, two, atol=1e-3)
 
     def test_paper_sheet_is_shown_where_it_lies_and_saved(self):
         """2026-12-16: a paper size in the 3D view, a visual aid only."""
@@ -740,8 +748,9 @@ class PlotterTabTests(unittest.TestCase):
             spin.setValue(value)
         plotter.pen_axis.setCurrentIndex(plotter.pen_axis.findData(2))
         plotter.load_file(str(Path(__file__).parents[2] / "testdata" / "involute-gear-20-teeth.dxf"))
-        for name, value in (("x", 300.0), ("y", 0.0), ("z", 0.0), ("rz", 90.0)):
+        for name, value in (("x", 300.0), ("y", 0.0), ("rz", 90.0)):
             plotter.place_spins[name].setValue(value)
+        plotter.plot_at_height(0.0)
         plotter.scale.setValue(150.0)
         plotter.rotate_along.setChecked(True)
         plotter.generate_track()
@@ -775,13 +784,13 @@ class PlotterTabTests(unittest.TestCase):
     def test_paper_below_the_ground_is_refused_at_once(self):
         plotter, window = self.plotter, self.window
         window.self_collision_guard.setChecked(True)
-        window.ground_check.setChecked(True)
+        window.check_surface("Ground", True)
         plotter.load_file(str(self.svg))
-        plotter.place_spins["z"].setValue(-3.0)
+        plotter.plot_at_height(-3.0)
         plotter.generate_track()
         self.wait_for(lambda: plotter.worker is None, timeout=10)
         self.assertIsNone(plotter.solution)
-        self.assertIn("below the ground", plotter.track_status.text())
+        self.assertIn("3.0 mm behind ground", plotter.track_status.text())
         self.assertFalse(plotter.can_simulate())
 
     def test_calibrate_sets_the_pen_length_and_settings(self):
@@ -791,14 +800,14 @@ class PlotterTabTests(unittest.TestCase):
         for spin, value in zip(window.tool_offset, (50.0, 0.0, 10.0)):  # Pen along tool X.
             spin.setValue(value)
         window._copy_joint_targets(pen_down)
-        paper = plotter.pen_target_z() - 12.0  # The pen touches 12 mm lower than the model says.
-        plotter.place_spins["z"].setValue(paper)
+        paper = plotter.frame().z + plotter.pen_target_z() - 12.0  # The pen touches 12 mm lower than the model says.
+        plotter.plot_at_height(paper)
         plotter.calibrate_pen()
         self.assertEqual(plotter.pen_axis.currentData(), 0)
         self.assertAlmostEqual(window.tool_offset[0].value(), 62.0, delta=0.2)
-        self.assertAlmostEqual(plotter.pen_target_z(), plotter.place_spins["z"].value(), delta=0.06)
+        self.assertAlmostEqual(plotter.pen_target_z(), 0.0, delta=0.06)  # On the surface.
         self.assertAlmostEqual(plotter.pen_row.spin.value(), plotter.pen_target_z(), places=1)
-        self.assertAlmostEqual(plotter.place_spins["z"].value(), round(paper, 1), places=6)  # Unchanged.
+        self.assertAlmostEqual(plotter.frame().z, paper, places=3)  # Unchanged.
         plotter.load_file(str(self.svg))
         plotter.travel_lift.setValue(7)
         saved = plotter.settings()
@@ -829,7 +838,7 @@ class PlotterTabTests(unittest.TestCase):
             spin.setValue(value)
         pen_down = [1.66, 64.83, 109.09, 13.55, -84.01, -1.43]  # Tool X points straight down.
         self.window._copy_joint_targets(pen_down)
-        plotter.place_spins["z"].setValue(plotter.pen_target_z())  # The pen touches where the model says.
+        plotter.plot_at_height(plotter.frame().z + plotter.pen_target_z())  # The pen touches where the model says.
         plotter.pen_axis.setCurrentIndex(plotter.pen_axis.findData(1))  # Wrong: Tool Y.
         plotter.calibrate_pen()
         self.assertEqual(plotter.pen_axis.currentData(), 0)
@@ -840,7 +849,7 @@ class PlotterTabTests(unittest.TestCase):
         plotter.generate_track()
         self.wait_for(lambda: plotter.worker is None)
         self.assertTrue(plotter.solution.reachable, plotter.track_status.text())
-        paper_z = plotter.place_spins["z"].value()
+        paper_z = plotter.frame().z
         for joints in plotter.solution.joints:
             flange = view.model.tcp_pose(dict(zip(names, joints)))[2, 3] * 1000
             self.assertGreater(flange, paper_z + 45)  # The 50 mm pen stays upright.
@@ -1063,7 +1072,7 @@ class PlotterTabTests(unittest.TestCase):
         self.assertGreater(len(plotter.actual_trail), 5)
         self.assertTrue(self.window.robot_view.plotter_items["actual_trail"].visible())
         drawn = np.array(plotter.actual_trail)
-        self.assertLess(np.abs(drawn[:, 2] - plotter.place_spins["z"].value()).min(), 0.5)
+        self.assertLess(np.abs(drawn[:, 2] - plotter.frame().z).min(), 0.5)
         view.set_view_mode("3d")
 
     def test_progress_after_the_toolpath_was_dropped_is_ignored(self):
@@ -1130,14 +1139,14 @@ class PlotterTabTests(unittest.TestCase):
         del window._start_preview
         self.assertEqual((calls[0]["speed"], calls[0]["joint_speed"]), (10.0, 30.0))
         start = plotter.robot_moves(plotter.solution)[0].joints
-        np.testing.assert_allclose(window._simulated_target, start, atol=0.01)  # The target is set...
+        self.assert_same_pose(window._simulated_target, start)  # The target is set...
         # ...and the target robot travels there (up, across, down), as the arm would; no jump:
         self.assertIsNotNone(window._preview_move)  # the first frame is the previous pose.
         np.testing.assert_allclose([s.value() for s in window.joint_spins], previous, atol=0.01)
         names = [f"joint{i}" for i in range(1, 7)]
         np.testing.assert_allclose(window._preview_move["planned"][0][0][0], previous, atol=0.01)
         self.wait_for(lambda: window._preview_move is None, timeout=30)
-        np.testing.assert_allclose([window.robot_view.target[n] for n in names], start, atol=0.01)
+        self.assert_same_pose([window.robot_view.target[n] for n in names], start)
         self.assertEqual(sent, [])
         self.assertIsNone(window.sequence)
 
@@ -1246,7 +1255,7 @@ class PlotterTabTests(unittest.TestCase):
         self.assertEqual(client.passes.count(True), sum(m.blend for m in moves))
         self.assertGreater(len(queued), 5)
         self.assertLessEqual(len(queued), sum(m.blend or m.ahead for m in moves))
-        np.testing.assert_allclose(window.snapshot.joints, plotter.solution.joints[-1], atol=0.1)
+        self.assert_same_pose(window.snapshot.joints, plotter.solution.joints[-1])
         # Stop during a continuous run also drops the queued move.
         plotter.draw_speed.setValue(40)  # 5%.
         plotter.travel_speed.setValue(40)
@@ -1491,35 +1500,35 @@ class PlotterTabTests(unittest.TestCase):
         field.setText(path)
         self.assertEqual(field.text(), path)  # The full path, whatever is shown.
 
-    def test_turn_tool_to_its_axis(self):
-        """Calibration: Turn tool to its axis sets the Orientation lock to the tool's axis (Simulate:
-        the target turns)."""
-        from types import SimpleNamespace
+    def test_calibrate_and_pen_steps_need_the_pen_perpendicular(self):
+        """The steps move along the surface's normal; Execute refuses to turn the tool near the paper."""
         from denso_robot_ui.ui.button_styles import MOVE_COLORS, button_color
         window, plotter = self.window, self.plotter
-        # One row, Calibrate on the right (user, 2026-12-18), coloured by mode as the move buttons.
-        self.assertIs(plotter.axis_button.parentWidget(), plotter.calibrate_button.parentWidget())
-        row = plotter.axis_button.parentWidget().layout()
-        self.assertLess(row.indexOf(plotter.axis_button), row.indexOf(plotter.calibrate_button))
-        self.assertIn("pen tip", plotter.calibrate_button.toolTip())
-        self.assertIn("Orientation", plotter.axis_button.toolTip())
         window.execute_mode.click(); window._update_controls_now()
-        for button in (plotter.axis_button, plotter.calibrate_button):
-            self.assertEqual(button_color(button), MOVE_COLORS["execute"])
+        self.assertEqual(button_color(plotter.calibrate_button), MOVE_COLORS["execute"])
+        sent = []
+        with patch.object(window, "_sends_moves", return_value=True), \
+                patch.object(window, "_robot_can_take", return_value=True), \
+                patch.object(window, "jog_pen_tip", side_effect=lambda *a, **k: sent.append(a)):
+            window._copy_joint_targets([0, 30, 90, 0, 40, 0])
+            plotter.pen_step(-1.0)
+        self.assertEqual(sent, [])
+        self.assertIn("off perpendicular", window.recent_messages[-1])
         window.simulate_mode.click(); window._update_controls_now()
-        for button in (plotter.axis_button, plotter.calibrate_button):
-            self.assertEqual(button_color(button), MOVE_COLORS["simulate"])
-        window.axis_down.setCurrentIndex(0)
-        with patch.object(window.tool_tab, "tool", SimpleNamespace(down_axis=2)):
-            self.plotter.axis_button.click()
-        self.assertEqual(window.selected_down_axis(), 2)  # Tool Z down.
-        with patch.object(window.tool_tab, "tool", SimpleNamespace(down_axis=None)):
-            self.plotter.axis_button.click()
-        self.assertIn("Orientation is Free", window.recent_messages[-1])
+        self.assertEqual(button_color(plotter.calibrate_button), MOVE_COLORS["simulate"])
+        before = window.tool_offset_mm()
+        plotter.calibrate_pen()
+        self.assertEqual(window.tool_offset_mm(), before)  # Tilted: refused.
+        window._copy_joint_targets([1.66, 64.83, 109.09, 13.55, -84.01, -1.43])
+        height, tip = plotter.pen_target_z(), window.robot_view.target_tcp_mm()
+        plotter.pen_row.step_buttons[0].click()  # +10 in Simulate: the target.
+        self.assertLess(plotter.off_perpendicular_deg(), 0.1)
+        self.assertAlmostEqual(plotter.pen_target_z(), height + 10.0, delta=0.1)
+        np.testing.assert_allclose(window.robot_view.target_tcp_mm()[:2], tip[:2], atol=0.1)
 
     def test_number_fields_have_sliders(self):
         """Plotter tab (user, 2026-12-18): a slider left of every number field, the field editable on
-        its right; special values in zones at the slider's left end; Pen Z without a slider."""
+        its right; special values marked at the slider's left end, the first at the edge; Pen Z without a slider."""
         from PySide6.QtWidgets import QAbstractSpinBox
         from denso_robot_ui.ui.spin_slider import SpinSlider
         window, plotter = self.window, self.plotter
@@ -1531,15 +1540,12 @@ class PlotterTabTests(unittest.TestCase):
                 self.assertIs(spin.parentWidget(), holders[spin])  # The field on the slider's right.
                 self.assertFalse(spin.isReadOnly())
         self.assertNotIn(plotter.pen_row.spin, holders)
-        self.assertIn(plotter.z_row.spin, holders)  # Paper height: the same columns as the other rows.
-        self.assertFalse(plotter.z_row.slider.isVisibleTo(plotter))
-        self.assertEqual(plotter.z_row.spin.width(), plotter.draw_speed.width())
         self.assertLess(plotter.corner_pass.width(), plotter.draw_speed.width())  # Round corners: its own width,
         self.assertNotIn(plotter.corner_pass, holders)  # and no slider.
         steps = plotter.pen_row.layout()  # The jog steps stay together: the free width is before the Z.
         self.assertIsNotNone(steps.itemAt(steps.indexOf(plotter.pen_row.spin) - 1).spacerItem())
-        for button in plotter.pen_row.step_buttons:  # On a line of their own under the Z (a narrower tab).
-            self.assertIs(button.parentWidget(), plotter.pen_steps)
+        for button in (*plotter.pen_row.step_buttons, plotter.calibrate_button):  # All on one line.
+            self.assertIs(button.parentWidget(), plotter.pen_row)
         self.assertEqual(plotter.corner_stops.text(), "Stop corners sharper")
         grid = plotter.file_label.parentWidget().layout()  # The object's details under its file's path.
         self.assertEqual(grid.getItemPosition(grid.indexOf(plotter.file_label))[1], 1)
@@ -1547,54 +1553,49 @@ class PlotterTabTests(unittest.TestCase):
         self.assertIs(grid.itemAtPosition(0, 0).widget(), plotter.object_list)  # Workspace: the list first,
         self.assertEqual(grid.itemAtPosition(3, 0).widget().text(), "File")  # the file under its buttons.
         self.assertFalse(plotter.pen_row.slider.isVisibleTo(plotter))
-        row = plotter.axis_button.parentWidget().layout()
-        self.assertIsNotNone(row.itemAt(0).spacerItem())  # The buttons at the right edge.
         travel = holders[plotter.travel_speed]
         travel.slider.setValue(0)  # Its zone: Same as draw speed.
         self.assertTrue(plotter.travel_at_draw_speed())
-        self.assertEqual(len(travel.slider.zones), 1)
+        self.assertEqual(travel.slider.marks, [0])
         travel.slider.setValue(travel.slider.maximum())
         self.assertEqual(plotter.travel_speed.value(), plotter.travel_speed.maximum())
         accel = holders[plotter.plot_acceleration]
-        self.assertEqual(len(accel.slider.zones), 2)
-        accel.slider.setValue(accel.slider.zones[0][0])
+        self.assertEqual(len(accel.slider.marks), 2)
+        accel.slider.setValue(accel.slider.marks[0])
         self.assertTrue(plotter.acceleration_at_draw_speed())
-        accel.slider.setValue(accel.slider.zones[1][0])
+        accel.slider.setValue(accel.slider.marks[1])
         self.assertEqual(plotter.plot_acceleration.value(), 0.0)  # Auto.
-        accel.slider.setValue(accel.slider.zones[1][1] + 1)
+        accel.slider.setValue(2 * accel.slider.marks[1] + 1)
         self.assertGreater(plotter.plot_acceleration.value(), 0.0)
         plotter.draw_speed.setValue(plotter.draw_speed.minimum())  # Typed in the field: the slider follows.
         self.assertEqual(holders[plotter.draw_speed].slider.value(), 0)
         tolerance = holders[plotter.tolerance]
         plotter.tolerance.set_not_applicable(True); plotter.tolerance.setEnabled(False); tolerance.refresh()
-        self.assertLessEqual(tolerance.slider.value(), tolerance.slider.zones[0][1])
+        self.assertEqual(tolerance.slider.value(), 0)
         self.assertFalse(tolerance.slider.isEnabled())
         plotter.tolerance.set_not_applicable(False); plotter.tolerance.setEnabled(True); tolerance.refresh()
         self.assertTrue(tolerance.slider.isEnabled())
         plotter._usable_state()
 
     def test_tab_layout(self):
-        """One page (user, 2026-12-18; sub-tabs before): Workspace (Drawing until 2026-12-29), Calibration, Toolpath, Paper sheet,
-        Paper height and pen, Limits; every setting one per row, its card on hover."""
+        """One page: Workspace, Plot to, Toolpath, Start from, Limits (user, 2026-12-31); every setting one per row,
+        its card on hover."""
         plotter = self.plotter
-        layout_box, speeds, advanced, pen_box, cal_box = plotter.setup_boxes
+        layout_box, speeds, advanced, plot_to = plotter.setup_boxes[:4]
         self.assertFalse(hasattr(plotter, "sub_tabs"))
         boxes = plotter.page_boxes
         order = [plotter.layout().itemAt(i).widget() for i in range(len(boxes))]
-        self.assertEqual(order, [boxes[k] for k in ("workspace", "calibration", "toolpath", "paper", "pen", "limits")])
-        self.assertEqual([box.title() for box in order],
-                         ["Workspace", "Calibration", "Toolpath", "Paper sheet", "Paper height and pen", "Limits"])
+        self.assertEqual(order, [boxes[k] for k in ("workspace", "plot_to", "toolpath", "start_from", "limits")])
+        self.assertEqual([box.title() for box in order], ["Workspace", "Plot to", "Toolpath", "Start from", "Limits"])
         for widget in (plotter.place_spins["x"], plotter.place_spins["rz"], plotter.scale, plotter.file_edit):
             self.assertTrue(boxes["workspace"].isAncestorOf(widget))
         self.assertTrue(boxes["workspace"].isAncestorOf(plotter.object_list))
-        # Calibration: Pen Z (its Z and jog steps), Calibrate, Turn tool to its axis; no Pen axis.
-        for widget in (plotter.pen_row, plotter.calibrate_button, plotter.axis_button, *plotter.pen_row.step_buttons):
-            self.assertTrue(cal_box.isAncestorOf(widget))
+        for widget in (plotter.paper_on, plotter.paper_size, *plotter.paper_spins.values(), plotter.pen_row,
+                       plotter.calibrate_button, *plotter.pen_row.step_buttons):
+            self.assertTrue(plot_to.isAncestorOf(widget))
         self.assertFalse(plotter.pen_row.slider.isVisibleTo(plotter) or plotter.pen_axis.isVisibleTo(plotter))
-        self.assertFalse(pen_box.isAncestorOf(plotter.pen_row))
-        for widget in (plotter.z_row, plotter.place_spins["rx"], plotter.travel_lift, plotter.start_lift):
-            self.assertTrue(pen_box.isAncestorOf(widget), widget.accessibleName())
-        self.assertTrue(boxes["paper"].isAncestorOf(plotter.paper_size))
+        for widget in (plotter.travel_lift, plotter.start_lift):
+            self.assertTrue(boxes["limits"].isAncestorOf(widget), widget.accessibleName())
         self.assertTrue(boxes["toolpath"].isAncestorOf(speeds) and speeds.isAncestorOf(plotter.draw_speed))
         # Generate toolpath and Go to start: under the scrolling page, always in view.
         holder = self.window.tabs.scroll_area(self.window.tabs.indexOf(plotter))
@@ -1627,8 +1628,6 @@ class PlotterTabTests(unittest.TestCase):
         # can't get narrower than the widest sub-tab needs (user, 2026-12-17).
         self.assertEqual(plotter.findChildren(QScrollArea), [])
         self.assertGreaterEqual(holder.minimumSizeHint().width(), plotter.minimumSizeHint().width())
-        plotter.place_spins["z"].setValue(109.2)
-        self.assertAlmostEqual(plotter.place_spins["z"].value(), 109.2)
 
     def test_plot_draws_curves_as_free_curves(self):
         window, plotter = self.window, self.plotter
@@ -1776,7 +1775,7 @@ class PlotterTabTests(unittest.TestCase):
         plotter.handle_view_mouse("move", FakeMouse(b.x(), b.y()))
         plotter.handle_view_mouse("release", FakeMouse(b.x(), b.y()))
         self.assertGreater(abs(plotter.place_spins["rz"].value()), 1)
-        self.assertAlmostEqual(plotter.place_spins["rx"].value(), 0, places=3)
+        self.assertAlmostEqual(plotter.frame().rx, 0, places=3)
         self.assertTrue(plotter.handle_view_mouse("wheel", FakeMouse(cx, cy, wheel=240)))
         self.assertAlmostEqual(plotter.scale.value(), 100 * 1.05 ** 2, places=1)
 

@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 from PySide6.QtCore import QThread, QTimer, Qt, Signal, QSignalBlocker
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QGridLayout, QGroupBox,
-                               QHBoxLayout, QLabel, QLineEdit, QPushButton, QTabWidget, QVBoxLayout, QWidget)
+                               QHBoxLayout, QLabel, QLineEdit, QPushButton, QSpinBox, QTabWidget, QVBoxLayout, QWidget)
 
 from ..robot.denso_client import CORNER_PASS_MM_PER_N, MAX_PASS_N
 from .form_grid import align_columns
@@ -26,13 +26,14 @@ from .workspace_box import WorkspaceMixin
 from ..plotter.pen_estimate import estimate_pen_track
 from ..plotter.workspace import WorkObject, object_at
 from ..plotter.start_path import NoSafeStart
+from ..plotter.surface import GROUND_NAME, MAX_TILT_DEG, next_name, surface_at
 from ..robot.collision import GROUND_TOLERANCE_M
 from ..robot.tool import folder_from_setting
 from ..plotter.timing import (accel_mm_s2, move_turns, path_acceleration, plot_timeline, run_acceleration_mm_s2,
                               speed_mm_s)
 from ..plotter.track import (place_paths, MAX_BLEND_CORNER_DEG, SIMPLIFY_MM, Placement, build_track, outline,
                              place, robot_moves, nearest_wrist, shift_wrist, display_path, smooth_points, MIN_MOVE_DEG)
-from ..plotter.reach import (Cancelled, ReachPlanner, cut_path, joined, left_out, solve_reachable, turns)
+from ..plotter.reach import (Cancelled, QuickCollisions, ReachPlanner, cut_path, joined, left_out, solve_reachable, turns)
 from ..plotter.solve import (TrackSolution, along_line_track, solve_track_best, pen_turn_indices,
                              check_track_collisions)
 
@@ -43,7 +44,7 @@ PAPER_SIZES = (("None", None), ("A5", (148.0, 210.0)), ("A4", (210.0, 297.0)), (
                ("A2", (420.0, 594.0)), ("A1", (594.0, 841.0)), ("Letter", (215.9, 279.4)),
                ("Legal", (215.9, 355.6)))
 PEN_AXIS_MATCH_DEG = 30.0  # Calibrate picks the tool axis within this of straight into the paper.
-PAPER_HEIGHT_MM = 0.0      # Default paper height (the pen tip's Z on the paper), given by hand.
+PERPENDICULAR_DEG = 1.0    # Pen Z steps (Execute) and Calibrate need the pen this near perpendicular.
 PEN_CHANGE_PASS_N = 1  # Blend pen down and up: numeric pass @1 (0.35 mm, the smallest the RC7 takes).
 SIM_FRAME_MS = 30
 WHEEL_SCALE_STEP = 1.05  # Per wheel notch with Shift.
@@ -60,6 +61,10 @@ SEARCH_STAGES = {"screen": "quick check of the move targets", "solve": "full sol
 
 def _search_name(angle, wrist):
     return f"{angle:.0f}° J5{'+' if wrist > 0 else '−'}"
+
+
+COLLISION_LOOK = 10  # Generate's quick look for collisions tries every 10th waypoint...
+COLLISION_TRIES = 5   # ...and in each batch this many of those found, with the guard itself.
 
 
 class TrackWorker(QThread):
@@ -89,6 +94,7 @@ class TrackWorker(QThread):
         self.show_search = show_search
         self._solved = []
         self._last_frame = 0.0
+        self._quick = None  # QuickCollisions of the checker, once needed (_collides).
 
     def _pause(self, seconds):
         end = time.monotonic() + seconds
@@ -112,20 +118,37 @@ class TrackWorker(QThread):
         self.watched.emit(info)
         self._pause(SEARCH_RESULT_S if event == "result" else SEARCH_START_S if event == "start" else 0.1)
 
-    def _solve(self, track, turn_track):
+    def _collides(self, joints):
+        """True when one of these poses certainly collides: every COLLISION_LOOK-th is tried with the
+        planner's quick test, and what that finds with the guard itself."""
+        poses = joints[::COLLISION_LOOK]
+        poses = poses[np.isfinite(poses).all(axis=1)]
+        if self._quick is None:
+            self._quick = QuickCollisions(self.collision_checker)
+        for start in range(0, len(poses), 512):
+            if self.isInterruptionRequested():
+                return False
+            part = poses[start:start + 512]
+            for pose in part[self._quick(part)][:COLLISION_TRIES]:
+                if self.collision_checker.collisions(pose):
+                    return True
+        return False
+
+    def _solve(self, track, turn_track, report=True):
         def check_collisions(solution, first_only=False):
             self.checking.emit()
             return check_track_collisions(self.collision_checker, turn_track if solution.lines_only else track,
                                           solution, cancelled=self.isInterruptionRequested,
                                           progress=self.progress.emit, first_only=first_only)
         check = check_collisions if self.collision_checker is not None else None
+        extra = {"report": report, "collides": self._collides if hasattr(self.collision_checker, "_geometry") else None}
         if self.along and turn_track is not None:
             return solve_track_best(self.model, turn_track, *self.common, cancelled=self.isInterruptionRequested,
                                     progress=self.progress.emit, check=check, trying=self.trying.emit,
-                                    watch=self._watch if self.show_search else None, along=turn_track.pen_angle)
+                                    watch=self._watch if self.show_search else None, along=turn_track.pen_angle, **extra)
         return solve_track_best(self.model, track, *self.common, cancelled=self.isInterruptionRequested,
                                 progress=self.progress.emit, check=check, trying=self.trying.emit,
-                                watch=self._watch if self.show_search else None)
+                                watch=self._watch if self.show_search else None, **extra)
 
     def run(self):
         try:
@@ -139,8 +162,8 @@ class TrackWorker(QThread):
             LOG.exception("Track generation failed")
             self.failed.emit(str(exc))
 
-    def _whole(self):
-        solution = self._solve(self.track, self.turn_track)
+    def _whole(self, report=True):
+        solution = self._solve(self.track, self.turn_track, report)
         if solution is not None:
             solution.track, solution.turn_track = self.track, self.turn_track
         return solution
@@ -150,15 +173,13 @@ class TrackWorker(QThread):
         while up / while drawing), and only the parts within reach (Skip unreachable lines).
         None when cancelled."""
         tracks = self.rebuild
+        whole = self._whole(report=False)  # Seconds, also when it fails: before the planner maps the drawing.
+        if whole is None or whole.reachable:
+            return whole
         self.planning.emit()
         planner = ReachPlanner(self.model, tracks.source, tracks.normal, *tracks.lifts, *self.common,
                                checker=self.collision_checker, cancelled=self.isInterruptionRequested,
                                progress=self.progress.emit)
-        whole = None
-        if self.along or not self.skip or planner.single_angle_may_do():
-            whole = self._whole()
-            if whole is None or whole.reachable:
-                return whole
 
         def check(track, solution):
             self.checking.emit()
@@ -170,7 +191,7 @@ class TrackWorker(QThread):
             check=check if self.collision_checker is not None else None, round_started=self.planning.emit,
             change_config=self.change_config)
         if solution is None and not self.skip:
-            return whole  # Not the whole drawing even so: what is wrong at one pen angle.
+            return self._whole()  # Not the whole drawing even so: what is wrong at one pen angle.
         if solution is None:  # Nothing within reach.
             count = len(self.track.points)
             solution = TrackSolution(np.full((count, 6), np.nan), np.zeros(count, bool), np.ones(count, bool),
@@ -252,6 +273,9 @@ class PlotterTab(WorkspaceMixin, ToolpathStoreMixin, PlotRunMixin, QWidget):
         self._deleted = []  # (index, object) of deleted objects, the last one first back on Ctrl+Z.
         self._showing_object = False  # The fields are being set from an object, not edited.
         self._run_moves = []
+        self._run, self._run_index = {}, 0  # The last run sent (plot_run.py) and its move under way.
+        self.interrupted = None  # A plot that stopped on an error and can go on (Continue).
+        self.continuing = None  # When Continue was pressed, while the robot gets ready.
         self.track = None
         self.solution = None
         self.worker = None
@@ -270,8 +294,6 @@ class PlotterTab(WorkspaceMixin, ToolpathStoreMixin, PlotRunMixin, QWidget):
         self._search_shown = False
         self._build()
         self.view.view.shift_handler = self.handle_view_mouse
-        self.view.view.click_handler = self.handle_view_click
-        self.view.view.key_handler = self.handle_view_key
         self._restored = False
         self._solution_key = None
         self._turn_track = None  # Rotate pen along line: the lines-only track of the solve.
@@ -315,7 +337,7 @@ class PlotterTab(WorkspaceMixin, ToolpathStoreMixin, PlotRunMixin, QWidget):
             "The drawings and texts to plot, each placed with its own X, Y, Rotation and Scale (the selected "
             "object's). In the 3D view: click an object to select it, Shift + drag moves it, Shift + right-drag "
             "rotates it, Shift + wheel scales it, Del deletes it, Ctrl+Z brings it back."))
-        self._build_workspace(g)  # Rows 0–2: the object list and its buttons.
+        self._build_workspace(g)  # Rows 0–1: the object list and its buttons.
         # The selected object's file: its path (Enter loads a typed or pasted path in its place); its
         # size on the next row.
         self.file_edit = PathEdit()  # The whole file name, the folders shortened (user, 2026-12-18).
@@ -331,25 +353,15 @@ class PlotterTab(WorkspaceMixin, ToolpathStoreMixin, PlotRunMixin, QWidget):
         saved = getattr(config, "PLOTTER_PLACEMENT", {}) or {}
         default = Placement()
         self.place_spins = {}
-        for key in ("x", "y", "z", "rx", "ry", "rz"):
-            value = float(saved.get(key, PAPER_HEIGHT_MM if key == "z" else getattr(default, key)))
-            if key == "z":
-                # Paper height: the pen tip's Z on the paper.
-                name = self.tr("Paper height")
-                self.z_row = AxisRow(name, -900, 900, decimals=1, suffix=" mm", scale=10, small_step=0.1,
-                                     big_step=5.0, name_width=self.fontMetrics().horizontalAdvance(name) + 8,
-                                     linked=True)
-                spin = self.z_row.spin
-                spin.setValue(value); self.z_row.sync_slider(); spin.setAccessibleName("Drawing Z")
-                spin.setToolTip(self.tr("Paper height: the pen tip's Z on the paper, given by hand. Calibrate "
-                                        "sets the pen length so that the pen tip is here when it touches the paper."))
-                self.z_row.actual.hide(); self.z_row.reset.hide()  # Given by hand, not from the robot.
-            elif key in ("x", "y"):
-                spin = self._spin(-900, 900, value, " mm", name=f"Drawing {key.upper()}")
-            else:
-                spin = self._spin(-180, 180, value, " °", step=5, name=f"Drawing rotation {key[1].upper()}")
+        for key in ("x", "y", "rz"):
+            value = float(saved.get(key, getattr(default, key)))
+            if key == "rz":
+                spin = self._spin(-180, 180, value, " °", step=5, name="Drawing rotation Z")
                 spin.setWrapping(True)
+            else:
+                spin = self._spin(-900, 900, value, " mm", name=f"Drawing {key.upper()}")
             self.place_spins[key] = spin
+        self.surface_lift_mm = 0.0  # Draw this far above the surface (tools/robot_plot_check.py --lift).
 
         self.scale = self._spin(1, 2000, float(saved.get("scale", 1.0)) * 100, " %", step=5,
                                 name="Drawing scale")
@@ -374,21 +386,12 @@ class PlotterTab(WorkspaceMixin, ToolpathStoreMixin, PlotRunMixin, QWidget):
             layout_form.add(label, widget, key)
         self.forms = [layout_form]
 
-        # Pen Z: the pen tip's Z target, as the Cartesian Z row on the Angles & target tab (with
-        # the jog steps); used to lower the pen onto the paper before Calibrate.
-        name = self.tr("Pen Z")
-        self.pen_row = AxisRow(name, -650, 900, decimals=1, suffix=" mm", scale=1, small_step=1.0,
-                               big_step=10.0, name_width=self.z_row.name_label.width(), linked=True,
-                               steps=JOG_STEPS)
+        # Pen Z: the pen tip's height above the surface, along its normal, with jog steps; to lower the
+        # pen onto the paper for Calibrate.
+        self.pen_row = AxisRow(self.tr("Pen Z"), -900, 900, decimals=1, suffix=" mm", scale=1, small_step=1.0,
+                               big_step=10.0, linked=True, steps=JOG_STEPS)
         self.pen_row.spin.setAccessibleName("Pen Z target")
-        self.pen_row.spin.setToolTip(self.tr("The pen tip's Z target (the Cartesian Z of the pen tip). "
-                                             "Lower the pen onto the paper with it, then Calibrate."))
         self.calibrate_button = QPushButton(self.tr("Calibrate"))
-        self.calibrate_button.setToolTip(self.tr(
-            "Lower the pen onto the paper (Pen Z or its jog steps), then press: the tool offset along the pen "
-            "axis (Tool tab) is set so that the pen tip is at the paper height (Execute: the robot's pen tip; "
-            "Simulate: the target's), and the pen axis to the tool axis that points into the paper."))
-        self.axis_button = QPushButton(self.tr("Turn tool to its axis"))
         self._syncing_pen = False
 
         self.travel_lift = self._spin(0, 100, float(getattr(config, "PLOTTER_TRAVEL_LIFT_MM", 5.0)), " mm",
@@ -679,23 +682,21 @@ class PlotterTab(WorkspaceMixin, ToolpathStoreMixin, PlotRunMixin, QWidget):
         form.add(None, self.show_search, "show_search")
         self.forms.append(form)
         t.addWidget(self.advanced, 1, 0, 1, 2)
-        paper_box = self._build_paper()
-        pen_box = self._build_paper_pen()
-        cal_box = self._build_calibration()
+        plot_to_box = self._build_plot_to()
         # Sub-tabs (2026-12-16; were boxes one under the other; three since 2026-12-17, the
         # Settings page's settings moved to where they are used). The window's tab scrolls them
         # (ScrollTabs: up and down only, its minimum width from the widest page).
         # One page (user, 2026-12-18; Layout, Paper and Toolpath sub-tabs 2026-12-16 to 2026-12-18):
-        # Drawing, Calibration, Toolpath, Paper sheet, Paper height and pen. The window's tab
-        # scrolls it (ScrollTabs: up and down only, its minimum width from the page).
+        # Workspace, Plot to (Paper sheet, Paper height and pen, and Calibration until 2026-12-31),
+        # Toolpath, Limits. The window's tab scrolls it (ScrollTabs: up and down only, its minimum width from the page).
         toolpath_box = QGroupBox(self.tr("Toolpath")); QVBoxLayout(toolpath_box).addWidget(run_box)
         toolpath_box.layout().setContentsMargins(0, 0, 0, 0)
-        limits_box = self._build_limits()
-        for box in (file_box, cal_box, toolpath_box, paper_box, pen_box, limits_box):
+        limits_box, start_box = self._build_limits(), self._build_start_from()
+        for box in (file_box, plot_to_box, toolpath_box, start_box, limits_box):
             layout.addWidget(box)
         layout.addStretch()
-        self.page_boxes = {"workspace": file_box, "calibration": cal_box, "toolpath": toolpath_box,
-                           "paper": paper_box, "pen": pen_box, "limits": limits_box}
+        self.page_boxes = {"workspace": file_box, "plot_to": plot_to_box, "toolpath": toolpath_box,
+                           "start_from": start_box, "limits": limits_box}
         self.continuous.toggled.connect(lambda *_: self._update_buttons())
         for widget in (self.draw_speed, self.travel_speed, self.plot_acceleration):
             widget.valueChanged.connect(lambda *_: self.show_moves() if self.solution is not None else None)
@@ -714,10 +715,9 @@ class PlotterTab(WorkspaceMixin, ToolpathStoreMixin, PlotRunMixin, QWidget):
         for signal in (self.corner_pass.valueChanged, self.corner_pass_scope.currentIndexChanged):
             signal.connect(lambda *_: self.show_moves() if self.solution is not None else None)
         self.corner_pass_scope.currentIndexChanged.connect(lambda *_: self._update_buttons())
-        self.setup_boxes = (file_box, plot_box, self.advanced, pen_box, cal_box)  # Locked while plotting.
+        self.setup_boxes = (file_box, plot_box, self.advanced, plot_to_box, start_box, self.travel_lift, self.start_lift)  # Locked while plotting.
         # A slider left of every number field, the field editable on its right (user, 2026-12-18; the
-        # AxisRows Pen Z and Drawing Z keep their own rows).
-        self.z_row.slider.hide()  # Paper height: the same slider and field columns as the other rows.
+        # AxisRow Pen Z keeps its own row).
         self.spin_sliders = add_sliders(self, skip=(self.pen_row.spin, self.corner_pass))
         # Round corners with: no slider, the field as wide as its value (user, 2026-12-18).
         self.corner_pass.setFixedWidth(self.corner_pass.sizeHint().width())
@@ -725,13 +725,10 @@ class PlotterTab(WorkspaceMixin, ToolpathStoreMixin, PlotRunMixin, QWidget):
         align_columns([form.grid for form in self.forms], label_columns=(SettingsForm.LABEL, SettingsForm.TAG),
                       field_columns=(SettingsForm.FIELD,), kinds=(QLabel, QCheckBox))
         self.pen_row.spin.valueChanged.connect(self._pen_z_changed)
-        self.pen_row.step_requested.connect(lambda step: self.window.jog_step(
-            self.window.xyz_rows[2], step, ignore_ground=True))  # To reach the paper for Calibrate.
-        self.pen_row.reset_requested.connect(self.window.xyz_rows[2].reset_requested.emit)
+        self.pen_row.step_requested.connect(self.pen_step)
 
         self.file_edit.returnPressed.connect(self._file_typed)
         self.calibrate_button.clicked.connect(self.calibrate_pen)
-        self.axis_button.clicked.connect(self.turn_to_tool_axis)
         for spin in (*self.place_spins.values(), self.scale):
             spin.valueChanged.connect(self._placement_changed)
         for widget in (self.start_lift, self.travel_lift, self.tolerance):
@@ -863,17 +860,19 @@ class PlotterTab(WorkspaceMixin, ToolpathStoreMixin, PlotRunMixin, QWidget):
 
     # ----- Drawing and placement -----
     def placement(self):
-        values = {key: spin.value() for key, spin in self.place_spins.items()}
-        return Placement(scale=self.scale.value() / 100.0, **values)
+        """The fields' placement on the surface plotted on (its height and tilt)."""
+        frame = self.frame()
+        return Placement(x=self.place_spins["x"].value(), y=self.place_spins["y"].value(), z=frame.z, rx=frame.rx,
+                         ry=frame.ry, rz=self.place_spins["rz"].value(), scale=self.scale.value() / 100.0)
 
     def set_placement(self, placement):
-        spins = list(self.place_spins.values()) + [self.scale]
-        blockers = [QSignalBlocker(spin) for spin in spins]
+        """The fields, and the surface at the placement's height and tilt."""
+        blockers = [QSignalBlocker(spin) for spin in (*self.place_spins.values(), self.scale)]
         for key, spin in self.place_spins.items():
             spin.setValue(getattr(placement, key))
         self.scale.setValue(placement.scale * 100.0)
         del blockers
-        self.z_row.sync_slider()
+        self.plot_at_height(placement.z, placement.rx, placement.ry)
         self._placement_changed()
 
     def load_file(self, path=None, quiet=False):
@@ -968,8 +967,7 @@ class PlotterTab(WorkspaceMixin, ToolpathStoreMixin, PlotRunMixin, QWidget):
         return True
 
     def _placement_changed(self, *_):
-        """A placement field changed: X, Y, Rotation and Scale go to the selected object; Paper
-        height and Tilt are the whole workspace's."""
+        """A placement field changed: X, Y, Rotation and Scale go to the selected object."""
         if self._showing_object:
             return
         obj = self.selected
@@ -985,23 +983,28 @@ class PlotterTab(WorkspaceMixin, ToolpathStoreMixin, PlotRunMixin, QWidget):
         names = (f"joint{i}" for i in range(1, 7))
         return self.view.model.tcp_pose(dict(zip(names, joints)), self.view.tool_offset)
 
+    def above_surface(self, xyz_mm):
+        """How far a point (mm) is in front of the surface plotted on, along its normal."""
+        frame = self.frame()
+        return float(frame.normal() @ (np.asarray(xyz_mm, float) - [frame.x, frame.y, frame.z]))
+
     def pen_target_z(self):
-        """The pen tip's Z target (mm): the target joints with the tool offset."""
-        return float(self.view.model.tcp_pose(self.view.target, self.view.tool_offset)[2, 3] * 1000.0)
+        """Pen Z of the target: the pen tip's height above the surface (mm)."""
+        return self.above_surface(self.view.model.tcp_pose(self.view.target, self.view.tool_offset)[:3, 3] * 1000.0)
 
     def sync_pen_row(self):
-        """Show the pen tip's Z target in the Pen Z row (after any target change)."""
+        """Show the target's height above the surface in the Pen Z row (after any target change)."""
         self._syncing_pen = True
         try:
             self.pen_row.spin.setValue(self.pen_target_z())
         finally:
             self._syncing_pen = False
 
-    def _build_paper(self):
-        """The Paper sheet box: a paper size shown where the real sheet lies, at the paper height
-        and tilted like the drawing; a visual aid only (2026-12-16), nothing else uses it.
-        Shift + drag on the paper (outside the drawing) moves it in the 3D view."""
-        box = QGroupBox(self.tr("Paper sheet")); grid = QGridLayout(box)
+    def _build_plot_to(self):
+        """Plot to (user, 2026-12-31; Paper sheet, Paper height and pen, and Calibration before): the
+        surface (Surface tab), the paper sheet shown on it (a visual aid only), and the pen: Pen Z with
+        its jog steps, and Calibrate."""
+        box = QGroupBox(self.tr("Plot to")); grid = QGridLayout(box)
         box.setToolTip(self.tr("In the 3D view: Shift + drag on the paper, outside the drawing, moves the paper; "
                                "Shift + right-drag rotates it."))
         saved = getattr(config, "PLOTTER_PAPER", None) or {}
@@ -1010,67 +1013,80 @@ class PlotterTab(WorkspaceMixin, ToolpathStoreMixin, PlotRunMixin, QWidget):
             self.paper_size.addItem(self.tr(name) if size is None else
                                     f"{name} ({size[0]:g} × {size[1]:g} mm)", name)
         self.paper_size.setCurrentIndex(max(0, self.paper_size.findData(saved.get("size", "None"))))
-        self.paper_size.setToolTip(self.tr(
-            "A paper sheet in the 3D view (View panel: Paper sheet), to see that the drawing fits on the real "
-            "paper. A visual aid only: the toolpath and the plot do not use it."))
-        here = self.placement()
         self.paper_spins = {
-            "x": self._spin(-900, 900, float(saved.get("x", here.x)), " mm", name="Paper X"),
-            "y": self._spin(-900, 900, float(saved.get("y", here.y)), " mm", name="Paper Y"),
+            "x": self._spin(-900, 900, float(saved.get("x", self.place_spins["x"].value())), " mm", name="Paper X"),
+            "y": self._spin(-900, 900, float(saved.get("y", self.place_spins["y"].value())), " mm", name="Paper Y"),
             "rz": self._spin(-180, 180, float(saved.get("rz", 0.0)), " °", step=90, name="Paper rotation")}
         self.paper_spins["rz"].setWrapping(True)
-        self.paper_spins["x"].setToolTip(self.tr("The paper's centre in robot coordinates."))
-        self.paper_spins["y"].setToolTip(self.paper_spins["x"].toolTip())
-        self.paper_spins["rz"].setToolTip(self.tr(
-            "The paper's rotation about Z: 0° has the short side along robot X, 90° the long side."))
+        self.paper_on = QComboBox()
+        self.paper_on.setAccessibleName("Surface to plot on")
+        tab = self.window.surface_tab
+        self._saved_surface = getattr(config, "PLOTTER_SURFACE", None)
+        self._saved_surface = tab.renamed.get(self._saved_surface, self._saved_surface) or GROUND_NAME
+        self._fill_paper_on()
+        self.paper_on.currentIndexChanged.connect(self._paper_on_changed)
+        self.surface_info = QLabel()
+        self.surface_info.setWordWrap(True)
+        self.surface_info.setVisible(False)
         form = SettingsForm(grid, tags=False)
-        for label, widget, key in ((self.tr("Paper"), self.paper_size, "paper"),
+        form.add(self.tr("Surface"), self.paper_on, "paper_on")
+        grid.addWidget(self.surface_info, form.row, 0, 1, 3)
+        form.row += 1
+        self.paper_label = QLabel(self.tr("Paper"))  # Marked while the paper is selected in the 3D view.
+        for label, widget, key in ((self.paper_label, self.paper_size, "paper"),
                                    (self.tr("Paper X"), self.paper_spins["x"], "paper_x"),
                                    (self.tr("Paper Y"), self.paper_spins["y"], "paper_y"),
                                    (self.tr("Paper rotation"), self.paper_spins["rz"], "paper_rotation")):
             form.add(label, widget, key)
+        # Pen Z on one line: the height, the jog steps, Calibrate.
+        pen = self.pen_row
+        for widget in (pen.slider, pen.reset, pen.actual):
+            widget.hide()
+        row = pen.layout()
+        row.insertStretch(row.indexOf(pen.spin), 1)
+        row.addWidget(self.calibrate_button)
+        form.add(self._take_name(pen), pen, "pen_z")
+        self.calibrate_button.setToolTip(help_html("calibrate"))
+        self.pen_axis.setParent(self); self.pen_axis.hide()  # Kept: the toolpath uses its value.
         self.forms.append(form)
         self.paper_size.currentIndexChanged.connect(lambda *_: self._show_paper())
-        for spin in (*self.paper_spins.values(), *(self.place_spins[k] for k in ("z", "rx", "ry"))):
+        for spin in self.paper_spins.values():
             spin.valueChanged.connect(lambda *_: self._show_paper())
-        for spin in (self.paper_spins["x"], self.paper_spins["y"]):  # Tilt turns the workspace about the paper.
+        for spin in (self.paper_spins["x"], self.paper_spins["y"]):  # A tilted workspace turns about the paper.
             spin.valueChanged.connect(lambda *_: self._paper_moved())
+        # Settings before 2026-12-31: a paper height and tilt of its own instead of a surface.
+        old = getattr(config, "PLOTTER_PLACEMENT", {}) or {}
+        if not getattr(config, "PLOTTER_SURFACE", None):
+            self.plot_at_height(*(float(old.get(key, 0.0)) for key in ("z", "rx", "ry")))
         self._show_paper()
         return box
 
-    def _build_paper_pen(self):
-        """The paper's height and tilt and the pen's heights over it (2026-12-17; Pen axis, Pen Z
-        and Calibrate moved to Calibration 2026-12-18)."""
-        box = QGroupBox(self.tr("Paper height and pen")); grid = QGridLayout(box)
+    def _build_limits(self):
+        """Limits (user, 2026-12-18), at the bottom of the page: the pen's heights over the paper and
+        limits on the fields."""
+        box = QGroupBox(self.tr("Limits")); grid = QGridLayout(box)
         form = SettingsForm(grid, tags=False)
-        # Paper height, given by hand (Touch off set it from the pen until 2026-12-11). The
-        # rows' own names go to the label column, so they line up with the other labels.
-        # Paper on: the level paper or a surface (Surface tab, user 2026-12-30).
-        self.paper_on = QComboBox()
-        self.paper_on.setAccessibleName("Paper on")
-        self._saved_surface = getattr(config, "PLOTTER_SURFACE", None)
-        self._fill_paper_on()
-        self.paper_on.currentIndexChanged.connect(self._paper_on_changed)
-        form.add(self.tr("Paper on"), self.paper_on, "paper_on")
-        self.surface_info = QLabel()
-        self.surface_info.setWordWrap(True)
-        self.surface_info.setVisible(False)
-        grid.addWidget(self.surface_info, form.row, 0, 1, 3)
-        form.row += 1
-        form.add(self._take_name(self.z_row), self.z_row, "paper_height")
-        form.add(self.tr("Tilt X"), self.place_spins["rx"], "tilt_x")
-        form.add(self.tr("Tilt Y"), self.place_spins["ry"], "tilt_y")
-        form.section(self.tr("Pen moves"))
         form.add(self.tr("Pen-up height"), self.travel_lift, "pen_up_height")
         form.add(self.tr("Safe height"), self.start_lift, "safe_height")
+        form.add(None, self.speed_limit, "speed_limit")
         self.forms.append(form)
         return box
 
-    def _build_limits(self):
-        """Limits (user, 2026-12-18), at the bottom of the page: limits on the fields."""
-        box = QGroupBox(self.tr("Limits")); grid = QGridLayout(box)
+    def _build_start_from(self):
+        """Start from (user, 2026-12-31): the robot move the plot starts from, 0 for the whole plot."""
+        box = QGroupBox(self.tr("Start from")); grid = QGridLayout(box)
+        self._start_moves, self._drawn_from = None, 0
+        self.start_move = QSpinBox()
+        self.start_move.setRange(0, 0)
+        self.start_move.setAccessibleName("Start from move")
+        self.start_move.setKeyboardTracking(False)
+        self.start_move.setEnabled(False)
+        self.start_info = QLabel(self.tr("Generate a toolpath first.")); self.start_info.setWordWrap(True)
         form = SettingsForm(grid, tags=False)
-        form.add(None, self.speed_limit, "speed_limit")
+        form.add(self.tr("Start from move"), self.start_move, "start_move")
+        grid.addWidget(self.start_info, form.row, 0, 1, 3)
+        form.row += 1
+        self.start_move.valueChanged.connect(self.show_start_move)
         self.forms.append(form)
         return box
 
@@ -1083,58 +1099,6 @@ class PlotterTab(WorkspaceMixin, ToolpathStoreMixin, PlotRunMixin, QWidget):
         if self.solution is not None:
             self.show_moves()
 
-    def _build_calibration(self):
-        """Calibration (user, 2026-12-18): Pen Z with its jog steps (they move the target or the
-        robot straight away, not checked against the paper), Calibrate and Turn tool to its
-        axis. Pen axis is no longer shown: the tool's Orientation (Tool tab) or Calibrate sets it."""
-        box = QGroupBox(self.tr("Calibration")); grid = QGridLayout(box)
-        form = SettingsForm(grid, tags=False)
-        self.pen_row.slider.hide(); self.pen_row.reset.hide()  # Only the Z and the jog steps: narrower.
-        row = self.pen_row.layout()  # The free width before the Z, so the jog steps stay together.
-        row.insertStretch(row.indexOf(self.pen_row.spin), 1)
-        form.add(self._take_name(self.pen_row), self.pen_row, "pen_z")
-        # The jog steps on a line of their own under the Z, together at the right edge (user, 2026-12-18:
-        # a narrower tab).
-        steps = QWidget(); step_row = QHBoxLayout(steps); step_row.setContentsMargins(0, 0, 0, 0)
-        step_row.setSpacing(row.spacing()); step_row.addStretch()
-        for button in self.pen_row.step_buttons:
-            row.removeWidget(button); step_row.addWidget(button)
-        step_row.addSpacing(row.contentsMargins().right())
-        form.add(None, steps, "pen_z")
-        self.pen_steps = steps
-        # One row at the right edge (user, 2026-12-18): Turn tool to its axis, then Calibrate; each its own card.
-        buttons = QWidget(); row = QHBoxLayout(buttons); row.setContentsMargins(0, 0, 0, 0)
-        row.addStretch(); row.addWidget(self.axis_button); row.addWidget(self.calibrate_button)
-        form.add(None, buttons, "calibrate")
-        form.tags[buttons].widgets = [self.calibrate_button]
-        for key, button in (("calibrate", self.calibrate_button), ("turn_to_axis", self.axis_button)):
-            button.setToolTip(help_html(key))
-        self.pen_axis.setParent(self); self.pen_axis.hide()  # Kept: the toolpath uses its value.
-        self.forms.append(form)
-        return box
-
-    def turn_to_tool_axis(self):
-        """Turn the tool so that its axis set on the Tool tab (Orientation) points straight down,
-        the pen tip staying where it is: the window's Orientation lock to that axis. Simulate:
-        the target turns. Execute: the robot turns from where it is."""
-        window = self.window
-        axis = window.tool_tab.tool.down_axis
-        if axis is None:
-            window.message("Turn tool to its axis: the tool's Orientation is Free (Tool tab)", logging.WARNING)
-            return
-        sends = window._sends_moves()
-        if sends:
-            if not window._robot_can_take("Turn tool to its axis"):
-                return
-            window._copy_joint_targets(window.snapshot.joints)
-        index = {2: 1, 0: 2, 1: 3}[axis]  # Orientation lock: Tool Z, X or Y down.
-        if window.axis_down.currentIndex() != index:
-            window.axis_down.setCurrentIndex(index)  # Solves the target (cartesian_changed).
-        else:
-            window.cartesian_changed()
-        if sends:
-            window._send_target("Turn tool to its axis")
-
     @staticmethod
     def _take_name(row):
         """An AxisRow's name label, taken out of the row for a form's label column."""
@@ -1145,8 +1109,7 @@ class PlotterTab(WorkspaceMixin, ToolpathStoreMixin, PlotRunMixin, QWidget):
         return label
 
     def paper_placement(self):
-        """Where the paper sheet lies: its centre and rotation, at the paper height and tilted
-        like the drawing (scale 1)."""
+        """Where the paper sheet lies: its centre and rotation on the surface (scale 1)."""
         drawing = self.frame()
         return Placement(x=self.paper_spins["x"].value(), y=self.paper_spins["y"].value(), z=drawing.z,
                          rx=drawing.rx, ry=drawing.ry, rz=self.paper_spins["rz"].value())
@@ -1165,36 +1128,86 @@ class PlotterTab(WorkspaceMixin, ToolpathStoreMixin, PlotRunMixin, QWidget):
 
     def _paper_moved(self):
         """The paper sheet moved: a tilted workspace turns about its centre, so it moves too."""
-        tilted = self.place_spins["rx"].value() or self.place_spins["ry"].value() or self.on_surface()
-        if self.drawing is not None and tilted:
+        frame = self.frame()
+        if self.drawing is not None and (abs(frame.rx) > 1e-9 or abs(frame.ry) > 1e-9):
             self._workspace_changed()
+        self._plot_frame = frame
 
-    # ----- Paper on a surface (Surface tab, user 2026-12-30) -----
+    def on_paper(self, ev):
+        """Whether the mouse is on the paper sheet as shown in the view."""
+        size = dict(PAPER_SIZES).get(self.paper_size.currentData())
+        if size is None or not self.view.style("paper")["visible"]:
+            return False
+        paper = self.paper_placement()
+        hit = self._plane_hit(ev, paper)
+        return hit is not None and self._inside(hit, size, paper)
+
+    def remove_paper(self):
+        """Del with the paper selected: no paper; Ctrl+Z in the 3D view brings it back."""
+        size = self.paper_size.currentData()
+
+        def bring_back():
+            if self.paper_size.currentData() != "None":
+                return False
+            self.paper_size.setCurrentIndex(self.paper_size.findData(size))
+            self.window.message(f"Paper sheet {size} is back")
+            return True
+        self.paper_size.setCurrentIndex(self.paper_size.findData("None"))
+        self.window.deleted(bring_back)
+        self.window.message(f"Paper sheet {size} deleted; Ctrl+Z in the 3D view brings it back")
+
+    def mark_paper(self, on):
+        """Show in this tab that the paper is selected in the 3D view."""
+        self.paper_label.setStyleSheet("color: #ffb000; font-weight: 600;" if on else "")
+
+    # ----- The surface plotted on (Surface tab, user 2026-12-30; always one since 2026-12-31) -----
     def _fill_paper_on(self):
-        tab = getattr(self.window, "surface_tab", None)
-        names = [s.name for s in tab.surfaces] if tab is not None else []
+        """The surfaces with a plane, and the one chosen also when it has none: never another instead."""
+        tab = self.window.surface_tab
         wanted = self.paper_on.currentData() if self.paper_on.count() else self._saved_surface
+        entries = [(s.name, s.name) for s in tab.surfaces if s.name == wanted or tab.plane(s)[0] is not None]
+        if wanted not in [name for name, _ in entries]:
+            entries.append((wanted, self.tr("{0} (missing)").format(wanted)))
+        if entries == [(self.paper_on.itemData(i), self.paper_on.itemText(i)) for i in range(self.paper_on.count())]:
+            return
         with QSignalBlocker(self.paper_on):
             self.paper_on.clear()
-            self.paper_on.addItem(self.tr("Paper height and Tilt"), None)
-            for name in names:
-                self.paper_on.addItem(self.tr("Surface: {0}").format(name), name)
-            if wanted and wanted not in names:  # Kept until it is chosen again or the surface comes back.
-                self.paper_on.addItem(self.tr("Surface: {0} (missing)").format(wanted), wanted)
-            self.paper_on.setCurrentIndex(max(0, self.paper_on.findData(wanted)))
+            for name, text in entries:
+                self.paper_on.addItem(text, name)
+            self.paper_on.setCurrentIndex(self.paper_on.findData(wanted))
 
     def on_surface(self):
-        """The name of the surface the Plotter draws on, or None (the level paper)."""
-        return self.paper_on.currentData() if hasattr(self, "paper_on") else None
+        """The name of the surface the Plotter draws on."""
+        return self.paper_on.currentData()
+
+    def plot_on(self, name):
+        """Plot on the surface `name` (Surface tab)."""
+        self._fill_paper_on()
+        index = self.paper_on.findData(name)
+        if index < 0:
+            raise ValueError(f"no surface {name} to plot on")
+        self.paper_on.setCurrentIndex(index)
+
+    def plot_at_height(self, z, rx=0.0, ry=0.0):
+        """Plot on the level (or tilted) plane at height `z` (mm) under the paper's centre: the Ground
+        or another surface that lies there, else a new surface "Paper"."""
+        tab, x, y = self.window.surface_tab, self.paper_spins["x"].value(), self.paper_spins["y"].value()
+        for surface in tab.surfaces:
+            plane = tab.plane(surface)[0]
+            if plane is not None and plane.tilt_deg <= MAX_TILT_DEG:
+                frame = plane.frame(x, y)
+                if max(abs(frame.z - z), abs(frame.rx - rx), abs(frame.ry - ry)) < 0.005:
+                    return self.plot_on(surface.name)
+        surface = surface_at(next_name({s.name for s in tab.surfaces}, "Paper ") if tab.surface("Paper") else "Paper",
+                             z, rx, ry, x, y)
+        tab.add(surface)
+        self.window.message(f"Surface {surface.name} added at height {z:g} mm (Surface tab)")
+        self.plot_on(surface.name)
 
     def surface_plane(self):
-        """(Plane, None) of the surface drawn on, or (None, why not); (None, None) on the level paper."""
-        from ..plotter.surface import MAX_TILT_DEG
-        name = self.on_surface()
-        if not name:
-            return None, None
-        tab = getattr(self.window, "surface_tab", None)
-        surface = tab.surface(name) if tab is not None else None
+        """(Plane, None) of the surface drawn on, or (None, why not)."""
+        name, tab = self.on_surface(), self.window.surface_tab
+        surface = tab.surface(name)
         if surface is None:
             return None, self.tr("surface {0} is missing").format(name)
         plane, why = tab.plane(surface)
@@ -1205,39 +1218,45 @@ class PlotterTab(WorkspaceMixin, ToolpathStoreMixin, PlotRunMixin, QWidget):
         return plane, None
 
     def surfaces_changed(self):
-        """The Surface tab changed: the names in Paper on, and the plane if one is drawn on."""
+        """The Surface tab changed: the names in Surface, and the plane if it moved."""
         self._fill_paper_on()
         self._show_paper_on()
-        if self.on_surface():
-            self._workspace_changed()
-            self._show_paper()
+        if self.frame() != getattr(self, "_plot_frame", None):
+            self._plane_changed()
+        self.window.tool_tab.show_reach_layer()  # Its own reach line may be new.
 
     def _paper_on_changed(self, *_):
         self._show_paper_on()
+        self._plane_changed()
+        if hasattr(self.window, "plotter"):
+            self.window.tool_tab.show_reach_layer()
+
+    def _plane_changed(self):
+        self._plot_frame = self.frame()
+        if not hasattr(self, "setup_boxes"):
+            return  # Still being built.
         self._workspace_changed()
         self._show_paper()
-        self.window.tool_tab.show_reach()
+        self.sync_pen_row()
 
     def _show_paper_on(self):
+        """The line under Surface: what stops plotting on it, or its height and tilt; nothing for the Ground."""
         name = self.on_surface()
-        for widget in (self.z_row, self.place_spins["rx"], self.place_spins["ry"]):
-            widget.setEnabled(not name)
-        if not name:
-            self.surface_info.setVisible(False)
-            return
         plane, why = self.surface_plane()
+        text = ""
         if plane is None:
             text = self.tr("⚠ Can't plot on it: {0}.").format(why)
-        else:
+        elif name != GROUND_NAME:
             frame = self.frame()
-            text = self.tr("On {0}: height {1:.1f} mm at the paper sheet's centre, tilt X {2:.1f}° Y {3:.1f}° "
-                           "({4:.1f}° from level), flatness {5:.2f} mm. The pen stays perpendicular to it.").format(
-                name, frame.z, frame.rx, frame.ry, plane.tilt_deg, plane.flatness_mm)
+            text = self.tr("Height {0:.1f} mm at the paper's centre, tilt X {1:.1f}° Y {2:.1f}°, flatness "
+                           "{3:.2f} mm.").format(frame.z, frame.rx, frame.ry, plane.flatness_mm)
         self.surface_info.setText(text)
-        self.surface_info.setVisible(True)
+        self.surface_info.setVisible(bool(text))
 
     def _show_paper(self):
         self.view.set_plotter_layer("paper", self.paper_outline())
+        if hasattr(self.window, "_undo_deleted"):
+            self.window._check_picked()
 
     def link_high_path_accuracy(self, box):
         """Make this tab's High path accuracy the same setting as the window's `box` (Settings
@@ -1250,20 +1269,46 @@ class PlotterTab(WorkspaceMixin, ToolpathStoreMixin, PlotRunMixin, QWidget):
         box.toggled.connect(mirror.setChecked)
 
     def _pen_z_changed(self, value):
-        """Pen Z edited: move the Cartesian Z target by the difference (whichever the Cartesian
-        point is). The IK may turn the wrist a little (free orientation), so up to three passes."""
+        """Pen Z edited: the target's pen tip goes to that height above the surface, the pen
+        perpendicular to it. Nothing moves until Execute."""
         if self._syncing_pen:
             return
-        cartesian_z = self.window.xyz[2]
-        for _ in range(3):
-            error = value - self.pen_target_z()
-            if abs(error) < 0.05:
-                break
-            before = cartesian_z.value()
-            cartesian_z.setValue(before + error)
-            if cartesian_z.value() == before:
-                break  # At the row's limit or below its 0.1 mm step.
+        normal = self.frame().normal()
+        self.window.shift_target(normal * (value - self.pen_target_z()), (self.window.tool_axis(), tuple(-normal)))
         self.sync_pen_row()
+
+    def off_perpendicular_deg(self):
+        """The angle between the pen and the surface's normal (Execute: the robot's; Simulate: the target's)."""
+        pointing = self._tool_pose()[:3, self.window.tool_axis()]
+        return math.degrees(math.acos(max(-1.0, min(1.0, float(pointing @ -self.frame().normal())))))
+
+    def pen_step(self, step):
+        """A Pen Z jog step: the pen tip moves along the surface's normal, the pen perpendicular to it,
+        not checked against the ground or the surfaces, so the pen can reach the paper for Calibrate.
+        Simulate turns the target perpendicular first; Execute refuses when the robot's tool is not, as
+        the turn would swing it near the paper."""
+        window = self.window
+        plane, why = self.surface_plane()
+        if plane is None:
+            window.message(f"Pen Z: {why}", logging.WARNING)
+            return
+        if window._sends_moves():
+            if not window._robot_can_take("Pen Z"):
+                return
+            if self._refuse_tilted("Pen Z"):
+                return
+        normal = self.frame().normal()
+        window.jog_pen_tip(normal * step, f"Pen Z {step:+g} mm", (window.tool_axis(), tuple(-normal)), ignore_ground=True)
+
+    def _refuse_tilted(self, what):
+        """True, after saying so, when the pen is not perpendicular to the surface."""
+        error = self.off_perpendicular_deg()
+        if error <= PERPENDICULAR_DEG:
+            return False
+        self.window.message(f"{what}: the pen is {error:.1f}° off perpendicular to {self.on_surface()}. On Angles & "
+                            f"target choose Surface {self.on_surface()} and Orientation Perpendicular"
+                            + (", then Execute" if self.window._sends_moves() else ""), logging.WARNING)
+        return True
 
     def apply_tool_orientation(self):
         """The tool's Orientation (Tool tab, tool.json) is the pen axis, and locks it; Free
@@ -1275,8 +1320,7 @@ class PlotterTab(WorkspaceMixin, ToolpathStoreMixin, PlotRunMixin, QWidget):
 
     def calibrate_pen(self):
         """The pen touches the paper: set the tool offset along the pen axis so that the pen tip
-        is at the paper height, and the pen axis to the tool axis that points into the paper. The
-        tool's part marked Moved by Calibrate (Tool tab) moves with the TCP."""
+        is on the surface, and the pen axis to the tool axis that points into it. The tool's part marked Moved by Calibrate (Tool tab) moves with the TCP."""
         blocked = self.window.tool_tab.calibrate_blocked()
         if blocked:
             self.window.message("Calibrate: " + blocked, logging.WARNING)
@@ -1284,6 +1328,10 @@ class PlotterTab(WorkspaceMixin, ToolpathStoreMixin, PlotRunMixin, QWidget):
         # As the other move buttons (coloured by mode): Execute reads the robot, Simulate the target.
         if self.window._sends_moves() and not self.window.snapshot:
             self.window.message("Calibrate: no position from the robot yet (Execute)", logging.WARNING)
+            return
+        plane, why = self.surface_plane()
+        if plane is None:
+            self.window.message(f"Calibrate: {why}", logging.WARNING)
             return
         source = "robot's" if self.window._sends_moves() else "target"
         pose = self._tool_pose()
@@ -1302,13 +1350,19 @@ class PlotterTab(WorkspaceMixin, ToolpathStoreMixin, PlotRunMixin, QWidget):
             self.window.message(f"Calibrate: tool {'XYZ'[axis]} points into the paper, but the tool's orientation is "
                                 f"Tool {'XYZ'[locked]} down (Tool tab)", logging.WARNING)
             return
+        off = math.degrees(math.acos(min(1.0, float(into_paper[axis]))))
+        if off > PERPENDICULAR_DEG:
+            self.window.message(f"Calibrate: the pen is {off:.1f}° off perpendicular to {self.on_surface()}. On Angles & "
+                                f"target choose Surface {self.on_surface()} and Orientation Perpendicular"
+                                + (", then Execute" if self.window._sends_moves() else ""), logging.WARNING)
+            return
         paper = np.array([placement.x, placement.y, placement.z]) / 1000.0
         above = float(normal @ (pose[:3, 3] - paper))  # Pen tip above the paper (m).
         spin = self.window.tool_offset[axis]
         old = spin.value()
         spin.setValue(old + above / into_paper[axis] * 1000.0)  # Along the pen axis, into the paper.
         text = (f"Pen calibrated from the {source} pen tip: tool {'XYZ'[axis]} {old:.1f} → {spin.value():.1f} mm "
-                f"(pen tip was {above * 1000:+.1f} mm from the paper height {placement.z:.1f} mm)")
+                f"(pen tip was {above * 1000:+.1f} mm from {self.on_surface()})")
         moved = self.window.tool_tab.calibration_moved(axis, spin.value() - old)
         if moved:
             text += f"; {moved} moved {spin.value() - old:+.1f} mm"
@@ -1389,6 +1443,7 @@ class PlotterTab(WorkspaceMixin, ToolpathStoreMixin, PlotRunMixin, QWidget):
         if self.worker is not None:
             self.worker.requestInterruption()
         had_track = self.track is not None
+        self.interrupted = self.continuing = None  # Another toolpath: nothing to continue.
         self.track = self.solution = None
         self._skipped_strokes = []
         self.view.clear_plotter_layers("track_up", "track_down", "track_bad", "sim_trail", "sim_pen",
@@ -1398,6 +1453,8 @@ class PlotterTab(WorkspaceMixin, ToolpathStoreMixin, PlotRunMixin, QWidget):
         self._search_results = []
         self.search_label.setText("")
         self.timeline = None
+        self._drawn_from = 0
+        self.set_start_moves(None)
         self.estimate_label.setText("")
         if had_track or reason:
             self.track_status.setText(reason or "Settings changed; generate the toolpath again.")
@@ -1487,12 +1544,14 @@ class PlotterTab(WorkspaceMixin, ToolpathStoreMixin, PlotRunMixin, QWidget):
             self.track = None
             self._update_buttons()
             return
-        lowest = float(self.track.points[:, 2].min())
-        if guard and self.window.ground_check.isChecked() and lowest < -1000.0 * GROUND_TOLERANCE_M:
-            # Every pen angle would fail the ground check: say so instead of trying them all.
+        for name, normal, offset in self.window.checked_planes() if guard else ():
+            lowest = float((self.track.points @ np.array(normal)).min()) - 1000.0 * offset
+            if lowest >= -1000.0 * GROUND_TOLERANCE_M:
+                continue
+            # Every pen angle would fail the check of this surface: say so instead of trying them all.
             self.track = None
-            text = (f"Toolpath not generated: the pen would go to Z {lowest:.1f} mm, below the ground (0 mm). Raise "
-                    "Paper height, or turn off Check the ground")
+            text = (f"Toolpath not generated: the pen would go {-lowest:.1f} mm behind {name}. Plot on another surface, "
+                    "or untick it on the Settings tab, Self-collision")
             self.track_status.setText(text)
             self.window.message(text, logging.WARNING)
             self._update_buttons()
@@ -1741,6 +1800,7 @@ class PlotterTab(WorkspaceMixin, ToolpathStoreMixin, PlotRunMixin, QWidget):
             self.view.clear_plotter_layers("track_moves", "pen_down", "pen_up", "stops", "joins", "waypoints",
                                            "acceleration", "pen_turns", "pen_estimate")
             self.timeline = None
+            self.set_start_moves(None)
             self.estimate_label.setText("")
             return
         moves = self.robot_moves(solution)
@@ -1790,6 +1850,7 @@ class PlotterTab(WorkspaceMixin, ToolpathStoreMixin, PlotRunMixin, QWidget):
         self.estimate_label.setText(
             f"Estimated plot time {self.timeline.total_s:.1f} s{defining} at these Plot settings; "
             f"{len(self.timeline.stops)} full stops, {len(on_paper)} of them with the pen on the paper.")
+        self.set_start_moves(moves)
 
     def start_simulation(self):
         if self.solution is None or not self.solution.reachable:
@@ -1799,7 +1860,9 @@ class PlotterTab(WorkspaceMixin, ToolpathStoreMixin, PlotRunMixin, QWidget):
             self.window.message("Simulation unavailable while a point run is active")
             return
         self.show_moves()
-        self.sim = {"t": 0.0, "last": time.monotonic(), "timeline": self.timeline}
+        begin = self._start_time_s()
+        self._drawn_from = self._start_waypoint()
+        self.sim = {"t": begin, "begin": begin, "last": time.monotonic(), "timeline": self.timeline}
         self.view.set_plotter_layer("sim_trail", None)
         self.sim_timer.start()
         self._update_buttons()
@@ -1836,7 +1899,7 @@ class PlotterTab(WorkspaceMixin, ToolpathStoreMixin, PlotRunMixin, QWidget):
                                    (timeline.total_s - elapsed) / max(self.sim_rate, 1e-9))
         if sim["t"] >= timeline.total_s:
             # The target stays at the plot's end, as the arm does, then returns to the start (2026-12-14).
-            self.stop_simulation(f"Simulation complete in {timeline.total_s:.1f} s (estimated plot time).",
+            self.stop_simulation(f"Simulation complete in {timeline.total_s - sim['begin']:.1f} s (estimated plot time).",
                                  keep=True)
             self._simulate_return()
 

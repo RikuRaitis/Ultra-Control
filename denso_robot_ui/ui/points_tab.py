@@ -4,7 +4,8 @@ engine (run_engine.py); this widget solves the points and draws them."""
 from __future__ import annotations
 import logging
 import numpy as np
-from PySide6.QtCore import QCoreApplication, QTimer
+from PySide6.QtCore import QCoreApplication, Qt, QTimer
+from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (QAbstractItemView, QDoubleSpinBox, QGridLayout, QGroupBox, QHeaderView,
                                QLabel, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 from .. import config
@@ -95,7 +96,9 @@ class PointsTab(QWidget):
         self.table.itemChanged.connect(self.schedule_view)  # Renamed point.
         self.table.model().rowsRemoved.connect(self.schedule_view)
         window.path_type.currentIndexChanged.connect(self.schedule_view)
-        window.axis_down.currentIndexChanged.connect(self.schedule_view)
+        window.orientation.currentIndexChanged.connect(self.schedule_view)
+        window.cartesian_surface.currentIndexChanged.connect(self.schedule_view)
+        QShortcut(QKeySequence.Delete, self.table, self.delete_selected, context=Qt.WidgetShortcut)
 
     def append_point(self, name, xyz, row=None):
         table = self.table
@@ -162,17 +165,29 @@ class PointsTab(QWidget):
     def delete_selected(self):
         row = self.selected_row()
         if row is not None:
-            name = self.points()[row][0]
+            name, xyz = self.points()[row]
             self.table.removeRow(row)
-            self.window.message(f"Point {name} deleted")
+            self.window.deleted(lambda: self.put_back(name, xyz, row))
+            self.window.message(f"Point {name} deleted; Ctrl+Z in the 3D view brings it back")
+
+    def put_back(self, name, xyz, row):
+        """Undo of a deleted point (Ctrl+Z in the 3D view)."""
+        row = self.append_point(name, xyz, min(row, self.table.rowCount()))
+        self.table.selectRow(row)
+        self.window.message(f"Point {name} is back")
+        return True
 
     def move_selected(self, step):
         row = self.selected_row()
         if row is None or not 0 <= row + step < self.table.rowCount():
             return
         name, xyz = self.points()[row]
+        picked = self.window.picked == ("point", row)
         self.table.removeRow(row)
-        self.table.selectRow(self.append_point(name, xyz, row + step))
+        row = self.append_point(name, xyz, row + step)
+        self.table.selectRow(row)
+        if picked:
+            self.window.pick(("point", row))
 
     def _solve_point(self, name, xyz, start):
         """(joint values, joint dict) for one tool-head point; ValueError if unreachable."""
@@ -182,7 +197,7 @@ class PointsTab(QWidget):
             down_axis=window.selected_down_axis(), tool_offset=window.robot_view.tool_offset,
             down_vector=window.down_vector())
         if not solution.converged:
-            raise ValueError(f"point {name} is not reachable with '{window.axis_down.currentText()}' "
+            raise ValueError(f"point {name} is not reachable with '{window.orientation_text()}' "
                              f"({solution.position_error * 1000:.1f} mm, "
                              f"{solution.orientation_error_deg:.1f}° off)")
         values = [solution.joint_deg[f"joint{i}"] for i in range(1, 7)]
@@ -235,6 +250,7 @@ class PointsTab(QWidget):
                     LOG.warning("Point path not drawn: %s", exc)
         view.set_points([xyz for _, xyz in points], [name for name, _ in points],
                         [values is not None for values in solved], segments)
+        window.points_changed()
 
     def preview_selected(self):
         window = self.window

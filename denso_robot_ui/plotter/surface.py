@@ -22,6 +22,9 @@ from .track import Placement
 FLAT_WARNING_MM = 0.5  # A point further than this from the fitted plane: the surface is not flat.
 MIN_SPREAD_MM = 5.0  # The points must spread at least this far across, both ways, to give a plane.
 MAX_TILT_DEG = 80.0  # The Plotter plots on surfaces up to this tilt from level.
+GROUND_NAME = "Ground"  # Always there: level at Z 0 mm of the robot base, no points, not deleted.
+DISC_RADIUS_MM = 500.0  # The round area drawn around each surface (its plane has no edge).
+DISC_CORNERS = 72
 
 
 class SurfaceError(ValueError):
@@ -40,9 +43,52 @@ class Surface:
     name: str
     points: list = field(default_factory=list)  # SurfacePoint
     flip: bool = False
+    fixed: bool = False  # The Ground.
+    check: bool = False  # The self-collision guard keeps the arm and tool in front of it (Settings tab).
+    visible: bool = True  # In the 3D view (View panel).
+    reach: dict | None = None  # Reach line: {"tool", "generated", "line": [[x, y, z] mm]}.
 
     def xyz(self):
         return np.array([p.xyz for p in self.points], float).reshape(-1, 3)
+
+    def plane(self):
+        """The plane through the points; SurfaceError when they don't give one."""
+        if self.fixed:
+            return Plane(np.zeros(3), np.array([0.0, 0.0, 1.0]), 0.0, np.zeros(0))
+        return fit_plane(self.xyz(), self.flip)
+
+
+def ground_surface(check=True):
+    return Surface(GROUND_NAME, fixed=True, check=check)
+
+
+def surface_at(name, z, rx=0.0, ry=0.0, x=300.0, y=0.0, half=100.0):
+    """A surface at height `z` (mm) and tilt (degrees) through robot X, Y: four points around them."""
+    rotation = Placement(rx=rx, ry=ry).rotation()
+    corners = [(-half, -half), (half, -half), (half, half), (-half, half)]
+    return Surface(name, [SurfacePoint(f"P{'ABCD'[i]}", [round(float(v), 4) for v in
+                                                         np.array([x, y, z]) + rotation @ [u, v, 0.0]])
+                          for i, (u, v) in enumerate(corners)])
+
+
+def with_ground(surfaces, check=True):
+    """`surfaces` with the Ground (first when it was not among them). A taught surface of that name
+    gives way to it when it lies at Z 0, else it gets another name."""
+    if any(s.fixed for s in surfaces):
+        return surfaces
+    ground, kept = ground_surface(check), []
+    for surface in surfaces:
+        if surface.name == GROUND_NAME:
+            try:
+                plane = surface.plane()
+                same = plane.tilt_deg < 0.1 and abs(plane.centre[2]) < 0.5 and plane.normal[2] > 0
+            except SurfaceError:
+                same = False
+            if same:
+                continue
+            surface.name = next_name({s.name for s in surfaces}, GROUND_NAME + " ")
+        kept.append(surface)
+    return [ground, *kept]
 
 
 @dataclass
@@ -90,6 +136,11 @@ class Plane:
         rx, ry = self.angles()
         rotation = Placement(rx=rx, ry=ry).rotation()
         return self.centre + np.asarray(uv, float).reshape(-1, 2) @ rotation[:, :2].T
+
+    def disc(self, radius=DISC_RADIUS_MM):
+        """A closed circle (mm) on the plane round its centre, (DISC_CORNERS + 1, 3)."""
+        angle = np.linspace(0.0, 2.0 * math.pi, DISC_CORNERS + 1)
+        return self.from_local(radius * np.column_stack([np.cos(angle), np.sin(angle)]))
 
     def outline(self, points_mm):
         """The closed outline (mm) of the points on the plane: their convex hull, (M + 1, 3)."""
@@ -166,10 +217,24 @@ def next_name(used, prefix=""):
 
 # ----- Settings (settings.json SURFACES) -----
 def surface_to_dict(surface):
-    return {"name": surface.name, "flip": bool(surface.flip),
+    extra = {"check": bool(surface.check)}
+    if surface.fixed:
+        extra["fixed"] = True
+    if not surface.visible:
+        extra["visible"] = False
+    if surface.reach is not None:
+        extra["reach"] = surface.reach
+    return {"name": surface.name, "flip": bool(surface.flip), **extra,
             "points": [{"name": p.name, "x": float(p.xyz[0]), "y": float(p.xyz[1]), "z": float(p.xyz[2]),
                         **({"joints": [float(j) for j in p.joints]} if p.joints is not None else {})}
                        for p in surface.points]}
+
+
+def same_place(one, two):
+    """The same surface: name, points and side (not what is shown or checked)."""
+    keys = ("name", "flip", "points", "fixed")
+    a, b = surface_to_dict(one), surface_to_dict(two)
+    return all(a.get(k) == b.get(k) for k in keys)
 
 
 def surface_from_dict(saved):
@@ -180,7 +245,15 @@ def surface_from_dict(saved):
             joints = p.get("joints")
             joints = [float(j) for j in joints] if isinstance(joints, list) and len(joints) == 6 else None
             points.append(SurfacePoint(str(p["name"]), [float(p[k]) for k in ("x", "y", "z")], joints))
-        return Surface(str(saved["name"]), points, bool(saved.get("flip", False)))
+        if saved.get("fixed") is True:
+            points = []
+        reach = saved.get("reach")
+        if not (isinstance(reach, dict) and isinstance(reach.get("line"), list) and len(reach["line"]) > 2
+                and np.array(reach["line"], float).shape[1:] == (3,)):
+            reach = None
+        return Surface(GROUND_NAME if saved.get("fixed") is True else str(saved["name"]), points,
+                       bool(saved.get("flip", False)) and saved.get("fixed") is not True, saved.get("fixed") is True,
+                       bool(saved.get("check", False)), saved.get("visible", True) is not False, reach)
     except (KeyError, TypeError, AttributeError) as exc:
         raise ValueError(f"bad surface: {exc}") from exc
 

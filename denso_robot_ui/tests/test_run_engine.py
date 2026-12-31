@@ -40,6 +40,28 @@ class SplineRequestTests(unittest.TestCase):
         self.prepare()  # Nothing twice.
         self.assertEqual(len(self.requested()), SPLINE_SLOTS + 1)
 
+    def test_a_curve_joined_to_the_next_one_keeps_its_number_until_both_have_ended(self):
+        """Curve 1 defined again while curve 2, joined to it, ran: 0x685B (robot, 2026-12-31)."""
+        paths = ["joint", "linear", "spline", "spline"] + ["linear", "spline"] * SPLINE_SLOTS
+        self.seq.update(paths=paths, joints=[[0.0] * 6] * len(paths),
+                        vias=[[(float(i),) * 6] * 3 if p == "spline" else None for i, p in enumerate(paths)])
+        self.prepare()
+        self.seq["index"] = self.seq["sent"] = 3  # The second of the joined curves runs.
+        self.prepare()
+        self.assertEqual(len(self.requested()), SPLINE_SLOTS)
+        self.seq["index"] = 4  # Both have ended: both numbers are free.
+        self.prepare()
+        self.assertEqual(len(self.requested()), SPLINE_SLOTS + 2)
+
+    def test_a_long_chain_of_joined_curves_still_frees_numbers(self):
+        paths = ["joint"] + ["spline"] * (3 * SPLINE_SLOTS)
+        self.seq.update(paths=paths, joints=[[0.0] * 6] * len(paths),
+                        vias=[[(float(i),) * 6] * 3 if p == "spline" else None for i, p in enumerate(paths)])
+        for index in range(len(paths)):
+            self.seq["index"] = self.seq["sent"] = index
+            self.prepare()
+            self.assertGreaterEqual(self.seq["prepared"], min(index + 5, len(paths) - 1))  # Always ahead.
+
     def test_a_curve_whose_move_was_already_sent_is_not_requested(self):
         self.seq["sent"] = 4  # Moves up to 4 went out; their curves were defined with them.
         self.prepare()

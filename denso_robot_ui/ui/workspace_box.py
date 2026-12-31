@@ -2,13 +2,12 @@
 each with its own X, Y, Rotation and Scale, plotted together with the same settings
 (plotter/workspace.py merges them into one drawing).
 
-The X, Y, Rotation and Scale fields edit the selected object; Paper height and Tilt are the whole
-workspace's. In the 3D / 2D view: a click selects the object under the cursor (empty space: none),
+The X, Y, Rotation and Scale fields edit the selected object. In the 3D / 2D view: a click selects the object under the cursor (empty space: none),
 Shift + drag moves or turns the object under the cursor, Shift + wheel scales it; Del deletes the
 selected object, Ctrl+Z brings back the last deleted one, Esc clears the selection.
 
-The paper plane: the workspace's coordinates are the robot's X and Y on the paper; Tilt turns the
-plane about the paper sheet's centre (Paper X / Y) at Paper height.
+The plane: the surface plotted on (Plot to, Surface). The workspace's coordinates are the robot's X
+and Y, tilted onto the surface about the paper sheet's centre (Paper X / Y).
 """
 from __future__ import annotations
 
@@ -20,17 +19,26 @@ from pathlib import Path
 import numpy as np
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QKeySequence, QShortcut
-from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QListWidget, QPushButton
+from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QListWidget
 
-from ..plotter.drawing import DrawingError, parse_drawing
+from ..plotter.drawing import DrawingError, Piece, parse_drawing
 from ..plotter.track import Placement, place, place_paths
-from ..plotter.surface import next_name, surface_from_dict, surface_to_dict
+from ..plotter.surface import next_name, same_place, surface_from_dict, surface_to_dict
 from ..plotter.workspace import (FILE_FILTER, FILE_SUFFIX, WorkObject, beside, combine, object_at,
                                  workspace_from_dict, workspace_to_dict)
 from ..robot.tool import folder_from_setting, path_setting
+from .icons import icon_button
 
 LOG = logging.getLogger("denso_robot_ui.ui.plotter_tab")
-LIST_ROWS = 4  # Object list height, rows.
+MAX_LIST_ROWS = 10  # The object list grows with its objects up to this many rows, then scrolls.
+DISPLAY_STRIDE = 5  # Curve samples are 0.02 mm apart; every 5th (0.1 mm) is plenty on screen.
+
+
+def _display_paths(paths):
+    """The drawing's paths with only the points worth showing: thinned before they are placed."""
+    def thin(points):
+        return np.vstack([points[:-1:DISPLAY_STRIDE], points[-1:]]) if len(points) > DISPLAY_STRIDE + 1 else points
+    return [[Piece(piece.kind, thin(piece.points)) for piece in path] for path in paths]
 
 
 class WorkspaceMixin:
@@ -38,43 +46,37 @@ class WorkspaceMixin:
 
     # ----- Widgets -----
     def _build_workspace(self, grid):
-        """The object list and its buttons in the Workspace box, rows 0–2 of `grid`."""
+        """The object list and its buttons in the Workspace box, rows 0–1 of `grid`."""
         self.object_list = QListWidget()
         self.object_list.setAccessibleName("Workspace objects")
         self.object_list.setToolTip(self.tr(
             "The workspace's objects, plotted in this order with the same settings. Select one to place it with "
             "X, Y, Rotation and Scale, or click it in the 3D view. Del deletes the selected object; Ctrl+Z "
             "brings it back."))
-        self.object_list.setMaximumHeight(self.object_list.sizeHintForRow(0) * LIST_ROWS + 30
-                                          if self.object_list.sizeHintForRow(0) > 0 else 110)
-        self.load_button = QPushButton(self.tr("Add drawing…"))
-        self.load_button.setToolTip(self.tr("Add an SVG or DXF drawing to the workspace. Texts come from the "
-                                            "Text plotting tab (Add to workspace)."))
-        self.remove_button = QPushButton(self.tr("Delete"))
-        self.remove_button.setToolTip(self.tr("Delete the selected object (Del). Ctrl+Z brings it back."))
-        self.up_button = QPushButton(self.tr("Up"))
-        self.up_button.setToolTip(self.tr("Plot the selected object earlier."))
-        self.down_button = QPushButton(self.tr("Down"))
-        self.down_button.setToolTip(self.tr("Plot the selected object later."))
-        self.edit_text_button = QPushButton(self.tr("Edit text"))
-        self.edit_text_button.setToolTip(self.tr("Open the selected text in the Text plotting tab to change it."))
-        self.open_button = QPushButton(self.tr("Open workspace…"))
-        self.open_button.setToolTip(self.tr("Open a saved workspace (its objects, their placements, paper height "
-                                            "and tilt), replacing this one. Plot settings are not in it."))
-        self.save_button = QPushButton(self.tr("Save workspace…"))
-        self.save_button.setToolTip(self.tr("Save the objects, their placements, paper height and tilt to a file "
-                                            "(*.workspace.json). Plot settings are not saved in it."))
-        rows = (QHBoxLayout(), QHBoxLayout())
+        # One row of icons (user, 2026-12-31; two rows of texts before): the texts are in the tooltips.
+        self.load_button = icon_button("add", self.tr("Add drawing…"), self.tr(
+            "An SVG or DXF drawing. Texts come from the Text plotting tab (Add to workspace)."))
+        self.remove_button = icon_button("delete", self.tr("Delete"), self.tr(
+            "The selected object (Del). Ctrl+Z brings it back."))
+        self.up_button = icon_button("up", self.tr("Up"), self.tr("Plot the selected object earlier."))
+        self.down_button = icon_button("down", self.tr("Down"), self.tr("Plot the selected object later."))
+        self.edit_text_button = icon_button("edit_text", self.tr("Edit text"), self.tr(
+            "Open the selected text in the Text plotting tab to change it."))
+        self.open_button = icon_button("open", self.tr("Open workspace…"), self.tr(
+            "A saved workspace (its objects, their placements and its surface), replacing this one. Plot settings "
+            "are not in it."))
+        self.save_button = icon_button("save", self.tr("Save workspace…"), self.tr(
+            "The objects, their placements and the surface, to a file (*.workspace.json). Plot settings are not "
+            "saved in it."))
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
         for button in (self.load_button, self.remove_button, self.up_button, self.down_button, self.edit_text_button):
-            rows[0].addWidget(button)
+            row.addWidget(button)
+        row.addStretch()
         for button in (self.open_button, self.save_button):
-            rows[1].addWidget(button)
-        for row in rows:
-            row.setContentsMargins(0, 0, 0, 0)
-            row.addStretch()
+            row.addWidget(button)
         grid.addWidget(self.object_list, 0, 0, 1, 3)
-        grid.addLayout(rows[0], 1, 0, 1, 3)
-        grid.addLayout(rows[1], 2, 0, 1, 3)
+        grid.addLayout(row, 1, 0, 1, 3)
         self.load_button.clicked.connect(lambda: self.add_file())
         self.remove_button.clicked.connect(lambda: self.remove_object())
         self.up_button.clicked.connect(lambda: self.move_object(-1))
@@ -83,7 +85,7 @@ class WorkspaceMixin:
         self.open_button.clicked.connect(lambda: self.open_workspace())
         self.save_button.clicked.connect(lambda: self.save_workspace())
         self.object_list.currentRowChanged.connect(self._list_selected)
-        for keys, action in ((QKeySequence.Delete, lambda: self.remove_object()), (QKeySequence.Undo, self.undo_remove)):
+        for keys, action in ((QKeySequence.Delete, lambda: self.remove_object()), (QKeySequence.Undo, lambda: self.window.undo_delete())):
             QShortcut(keys, self.object_list, action, context=Qt.WidgetShortcut)
 
     def _show_objects(self):
@@ -98,6 +100,9 @@ class WorkspaceMixin:
             self.object_list.setCurrentRow(self.objects.index(self.selected) if self.selected in self.objects else -1)
         finally:
             self._listing = False
+        row = self.object_list.sizeHintForRow(0) if self.objects else self.object_list.fontMetrics().height() + 6
+        self.object_list.setFixedHeight(row * min(max(len(self.objects), 1), MAX_LIST_ROWS)
+                                        + 2 * self.object_list.frameWidth() + 2)
         index = self.objects.index(self.selected) if self.selected in self.objects else None
         self.remove_button.setEnabled(index is not None)
         self.up_button.setEnabled(bool(index))
@@ -133,6 +138,8 @@ class WorkspaceMixin:
     def select_object(self, obj):
         """Select `obj` (None: none): its placement goes to X, Y, Rotation and Scale."""
         self.selected = obj if obj in self.objects else None
+        if self.selected is not None and hasattr(self.window, "_undo_deleted"):
+            self.window.object_selected()
         if self.selected is not None:
             self._showing_object = True
             try:
@@ -229,16 +236,19 @@ class WorkspaceMixin:
         index = self.objects.index(obj)
         self.objects.remove(obj)
         self._deleted.append((index, obj))
+        self.window.deleted(lambda: self.undo_remove(obj))
         self._workspace_changed()
         self.select_object(self.objects[min(index, len(self.objects) - 1)] if self.objects else None)
         self.window.message(f"{obj.name} deleted from the workspace; Ctrl+Z brings it back")
         return True
 
-    def undo_remove(self):
-        """Bring back the last deleted object, where it was."""
-        if not self._deleted or self._locked():
+    def undo_remove(self, obj=None):
+        """Bring back `obj` (the last deleted object), where it was; False when it can't be."""
+        entry = next((e for e in reversed(self._deleted) if obj is None or e[1] is obj), None)
+        if entry is None or self._locked():
             return False
-        index, obj = self._deleted.pop()
+        self._deleted.remove(entry)
+        index, obj = entry
         self.objects.insert(min(index, len(self.objects)), obj)
         self._workspace_changed()
         self.select_object(obj)
@@ -266,15 +276,16 @@ class WorkspaceMixin:
 
     # ----- The merged drawing and the view -----
     def frame(self):
-        """The paper plane as a Placement: at Paper height through the paper sheet's centre, tilted by
-        Tilt X / Y (scale 1, no turn). Workspace coordinates (mm) map onto it with place(..., center, frame),
+        """The surface plotted on as a Placement: through its point under the paper sheet's centre, tilted
+        as it is (scale 1, no turn). Workspace coordinates (mm) map onto it with place(..., center, frame),
         center = (frame.x, frame.y): untilted, they are the robot's X and Y."""
         x, y = self.paper_spins["x"].value(), self.paper_spins["y"].value()
-        plane = self.surface_plane()[0] if hasattr(self, "surface_plane") else None
-        if plane is not None:  # On a surface (Surface tab): its plane under the paper sheet's centre.
-            return plane.frame(x, y)
-        return Placement(x=x, y=y, z=self.place_spins["z"].value(), rx=self.place_spins["rx"].value(),
-                         ry=self.place_spins["ry"].value())
+        plane = self.surface_plane()[0]
+        if plane is None:
+            return Placement(x=x, y=y, z=0.0)  # Only to show the drawing: Generate refuses.
+        frame = plane.frame(x, y)
+        frame.z += self.surface_lift_mm / float(plane.normal[2])  # surface_lift_mm along the normal.
+        return frame
 
     @staticmethod
     def frame_center(frame):
@@ -294,18 +305,22 @@ class WorkspaceMixin:
 
     def _show_workspace(self):
         if self.drawing is None:
-            self.view.clear_plotter_layers("drawing", "outline", "outlines")
+            self.view.clear_plotter_layers("drawing", "outline", "outlines", "selected")
             self.file_label.setText(self.tr("No drawing loaded"))
             self._show_objects()
             return
         frame = self.frame()
         center = self.frame_center(frame)
-        runs = [run for path in place_paths(self.drawing.paths, center, frame) for run in path]
-        self.view.set_plotter_layer("drawing", runs)
+        shown = (self.drawing, frame)  # Selecting an object changes only the outlines.
+        if getattr(self, "_shown_drawing", None) != shown or not self.view.has_plotter_layer("drawing"):
+            runs = [run for path in place_paths(_display_paths(self.drawing.paths), center, frame) for run in path]
+            self.view.set_plotter_layer("drawing", runs)
+            self._shown_drawing = shown
         others = [place([obj.outline()], center, frame)[0] for obj in self.objects if obj is not self.selected]
         self.view.set_plotter_layer("outlines", others or None)
-        self.view.set_plotter_layer("outline", None if self.selected is None else
-                                    place([self.selected.outline()], center, frame)[0])
+        ring = None if self.selected is None else place([self.selected.outline()], center, frame)[0]
+        self.view.set_plotter_layer("outline", ring)
+        self.view.set_plotter_layer("selected", ring)
         obj = self.selected
         if obj is None:
             text = self.tr("{n} objects; none selected").format(n=len(self.objects))
@@ -327,21 +342,9 @@ class WorkspaceMixin:
         hit = self._plane_hit(ev, frame)
         return None if hit is None else object_at(self.objects, self.to_workspace(hit, frame))
 
-    def handle_view_click(self, ev):
-        """A click (no drag) in the 3D / 2D view: select the object under it; empty space: none."""
-        if self._locked() or not self.objects:
-            return
-        self.select_object(self._object_under(ev))
-
     def handle_view_key(self, ev):
-        """Del, Ctrl+Z and Esc in the 3D / 2D view; True when used."""
-        if self._locked():
-            return False
-        if ev.key() == Qt.Key_Delete and self.selected is not None:
-            return self.remove_object()
-        if ev.matches(QKeySequence.Undo) and self._deleted:
-            return self.undo_remove()
-        if ev.key() == Qt.Key_Escape and self.selected is not None:
+        """Esc in the 3D / 2D view with an object selected; True when used. Del and Ctrl+Z: selection.py."""
+        if ev.key() == Qt.Key_Escape and self.selected is not None and not self._locked():
             self.select_object(None)
             return True
         return False
@@ -394,21 +397,19 @@ class WorkspaceMixin:
     def workspace_setting(self):
         saved = workspace_to_dict(self.objects, self.selected, self._paper_plane(), self.MAX_STORED_BYTES,
                                   path_setting)
-        # On a surface (Plotter: Paper on): its name and a copy of its points, so a workspace file
-        # opened elsewhere still knows the surface.
-        name = self.on_surface() if hasattr(self, "on_surface") else None
-        tab = getattr(self.window, "surface_tab", None)
-        surface = tab.surface(name) if name and tab is not None else None
+        # The surface with a copy of its points, so a file opened elsewhere still knows it.
+        surface = self.window.surface_tab.surface(self.on_surface())
         if surface is not None:
             saved["surface"] = surface_to_dict(surface)
         return saved
 
     def _paper_plane(self):
-        return {key: self.place_spins[key].value() for key in ("z", "rx", "ry")}
+        """The height and tilt, as in files from before every plot had a surface (2026-12-31)."""
+        frame = self.frame()
+        return {key: getattr(frame, key) for key in ("z", "rx", "ry")}
 
     def restore_workspace(self, saved, paper=False):
-        """Objects from workspace_to_dict (settings or a file); `paper`: also its paper height and
-        tilt. False when it held no object."""
+        """Objects from workspace_to_dict (settings or a file); `paper`: also its surface. False when it held no object."""
         try:
             objects, selected, plane, problems = workspace_from_dict(saved, folder_from_setting)
         except DrawingError as exc:
@@ -417,26 +418,17 @@ class WorkspaceMixin:
         for problem in problems:
             self.window.message(f"Workspace object left out: {problem}", logging.WARNING)
         if paper:
-            self._restore_surface(saved.get("surface"))
-        if paper and plane:
-            self._showing_object = True  # Set the plane once, below.
-            try:
-                for key, value in plane.items():
-                    self.place_spins[key].setValue(value)
-            finally:
-                self._showing_object = False
-            self.z_row.sync_slider()
+            self._restore_surface(saved.get("surface"), plane)
         self._set_objects(objects, selected)
         return bool(objects)
 
-    def _restore_surface(self, saved):
-        """A workspace file's surface: drawn on again. A surface with its name and the same points is
-        used; otherwise it is added to the Surface tab (renamed if the name is taken)."""
-        tab = getattr(self.window, "surface_tab", None)
-        if tab is None or not hasattr(self, "paper_on"):
-            return
+    def _restore_surface(self, saved, plane):
+        """Plot on a workspace file's surface. The Surface tab's own is used when it is the same plane;
+        otherwise the file's is added there (renamed if the name is taken). Files from before 2026-12-31
+        may have only a paper height and tilt (`plane`)."""
+        tab = self.window.surface_tab
         if not isinstance(saved, dict):
-            self.paper_on.setCurrentIndex(0)
+            self.plot_at_height(*(float((plane or {}).get(key, 0.0)) for key in ("z", "rx", "ry")))
             return
         try:
             surface = surface_from_dict(saved)
@@ -444,14 +436,14 @@ class WorkspaceMixin:
             self.window.message(f"Workspace surface left out: {exc}", logging.WARNING)
             return
         same = tab.surface(surface.name)
-        if same is None or surface_to_dict(same) != surface_to_dict(surface):
+        if same is None or not same_place(same, surface):
             if same is not None:
                 surface.name = next_name({s.name for s in tab.surfaces}, surface.name + " ")
-            tab.surfaces.append(surface)
-            tab._fill_list(tab.selected().name if tab.selected() else surface.name)
+            surface.fixed = False
+            tab.add(surface)
             self.window.message(f"Surface {surface.name} added from the workspace file (Surface tab)")
         self.surfaces_changed()
-        self.paper_on.setCurrentIndex(max(0, self.paper_on.findData(surface.name)))
+        self.plot_on(surface.name)
 
     def save_workspace(self, path=None):
         if path is None:

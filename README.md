@@ -136,7 +136,8 @@ preferences and are not restored.
   measure 5 × 5 cm. Perspective changes the apparent size of nearer/farther objects.
 - **View panel** (semi-transparent box over the 3D / 2D view; all of it is saved in
   `VIEW_ITEMS` and `VIEW_PANEL`). It lists every view item in collapsible groups:
-  Actual robot, Target preview, Scene, Points, Drawing, Toolpath and Run. Each item shows
+  Actual robot, Target preview, Scene, Points, Surfaces (one row per surface),
+  Drawing, Toolpath and Run. Each item shows
   its colour, marker or icon (bright and light boxes for types drawn in alternating
   shades); an X marks a hidden item.
   - Left click shows or hides an item. On a robot body it switches between 0% and the
@@ -172,16 +173,15 @@ preferences and are not restored.
   value in small steps (0.1° / 1 mm), with Shift in big steps (5° / 10 mm), on the
   slider and in the target box. Only the sliders stretch with the panel width.
   The rows are a reusable component (`ui/axis_row.py`).
-- Cartesian target preview with inverse kinematics. *Target* under Cartesian (Angles &
-  target tab): **TCP** or **Flange**; X/Y/Z are always robot
-  coordinates. *Orientation* (Tool Z / X / Y down) keep that tool axis pointing
-  straight down: X/Y/Z edits solve all joints, and J1–J3 edits turn the wrist (J4–J6)
+- Cartesian target preview with inverse kinematics (Angles & target tab): *Surface*, then
+  *Orientation*, then X/Y/Z, always in robot coordinates. *Orientation*: **Free**, or
+  **Perpendicular**, which keeps the tool perpendicular to the chosen surface: X/Y/Z edits solve all joints, and J1–J3 edits turn the wrist (J4–J6)
   to keep it. Editing J4–J6 turns the restriction off, as does a J1–J3 edit the
   wrist cannot follow within its limits (shown in the status bar).
 - **Jogging** (Execute): the +10 / +1 / −1 / −10 jog step buttons on the joint and X/Y/Z
   rows move the robot straight away, by the step from its actual pose. They are the only
-  controls that move the robot immediately: edited targets (joints, X/Y/Z, the plotter's
-  Paper height) are sent only with the Motion box's Execute button.
+  controls that move the robot immediately: edited targets (joints, X/Y/Z, Pen Z)
+  are sent only with the Motion box's Execute button.
 - **Simulate / Execute / Stop** button (Motion box, fixed width): in Simulate it plays
   the move to the target on the target preview, from the robot's pose, at the speed
   setting (an estimated 180°/s joint speed at 100%); in Execute it moves the robot;
@@ -230,17 +230,17 @@ preferences and are not restored.
     height and tilt; not the plot settings). The workspace is also kept in `settings.json`
     (`PLOTTER_WORKSPACE`; files over 5 MB by path only), so it comes back at startup.
   - **Placement**: the selected object's centre X/Y, its *Rotation* on the paper and *Scale*.
-    In the 3D or 2D view: **click** an object to select it (empty space: none), **Shift +
-    drag** moves the object under the cursor, **Shift + right-drag** rotates it, **Shift +
-    wheel** scales it, **Del** deletes the selected object, **Ctrl+Z** brings it back and
-    **Esc** clears the selection. Paper height and Tilt are the whole workspace's (Tilt
-    turns it about the paper sheet's centre). Lower the pen onto the paper and press *Touch off*: it
-    sets the paper height from the TCP (live robot when connected, otherwise the
-    target) and the pen axis to the tool axis that points into the paper. The pen tip is
-    the TCP from Tool. *Paper height* is the paper height as a slider row (the
-    same component as the Angles & target rows): its actual value is the pen tip's
-    height and ↺ sets it to that height.
-  - **Limits** (at the bottom): *Limit speed and acceleration to 20%*, on by default:
+    In the 3D or 2D view: **click** selects an object, a point, the paper or a surface (empty
+    space: none; its own tab shows it too), **Shift + drag** moves the object under the
+    cursor, **Shift + right-drag** rotates it, **Shift + wheel** scales it, **Del** deletes
+    what is selected, **Ctrl+Z** brings it back and **Esc** clears the selection.
+  - **Plot to**: the *Surface* plotted on (Surface tab; **Ground**, Z 0, is always there), the
+    paper sheet on it (size, X, Y, rotation; a visual aid) and **Pen Z**, the pen tip's height
+    above the surface. The Pen Z steps move along the surface's normal with the pen
+    perpendicular to it; in Execute they and *Calibrate* are refused while the pen is more than
+    1° off (Angles & target: Orientation Perpendicular, then Execute). Lower the pen onto the
+    paper and press *Calibrate*: it sets the pen length so the pen tip is on the surface.
+  - **Limits** (at the bottom): *Pen-up height*, *Safe height* and *Limit speed and acceleration to 20%*, on by default:
     Draw speed, Travel speed and Acceleration and their sliders end at 20% of the robot's
     maximum. Off allows 100%.
   - **2D view:** the **3D / 2D** switch in the view's top-left corner sets the camera.
@@ -258,7 +258,21 @@ preferences and are not restored.
     points), in the view and in the simulation. The feedback comes
     from polling (about 20 per second), so at high speed the track shows how far the
     pen falls behind or cuts corners compared with the plan.
-  - **Pen**: *Pen-up height* and *Safe height* set the pen-up heights.
+  - **Start from**: *Start from move* starts the plot at a later robot move (0, the default: the
+    whole plot). The text under it names the line and the time left, and a yellow dot shows the
+    place in the 3D view. Use it to go on with a plot after the app was closed. Generating a new
+    toolpath sets it back to 0.
+  - **Pause**: while something runs, the small arrow beside the button at the bottom offers
+    *Pause*. The arm stops where it is and the button changes to *Continue*; its arrow offers
+    *Stop*. The pen stays on the paper if it was drawing: jog Pen Z up if the ink bleeds, and
+    Continue comes back to the same place. For plots, moves, point runs, Self-motion and
+    simulations.
+  - **After an error**: when a plot stops on an error, a small arrow appears beside the button
+    at the bottom: *Stop* (the default) ends the plot; *Continue* goes on. Clear the error on
+    the pendant first. Continue connects again if needed, starts RobSlave and turns the motors
+    on, and **the robot moves as soon as it is ready**: the pen lifts, crosses at a safe height
+    and comes down where it stopped. Up to about 2 mm of a line or arc are drawn twice. Not
+    offered after your own Stop, or once the app, toolpath or tool has changed.
   - **Plot**: *Draw speed* is the top speed with the pen on the paper (lines, arcs and
     the pen-down move); curves and corners may be slower. *Travel speed* is for pen-up
     moves between lines and to the start and end; *Travel at draw speed* (on by default)
@@ -292,7 +306,7 @@ preferences and are not restored.
   - The **?** button in the 3D view (beside 3D / 2D) lists its mouse and key controls.
   - The divider between the 3D view and the right-hand panel can be dragged; its position
     is saved as `MAIN_SPLITTER_SIZES`.
-  - **Advanced settings** (folded away): paper Z, pen axis, tilt X/Y of the drawing plane,
+  - **Advanced settings** (folded away): pen axis,
     *Move types*, *Blend moves* (on by default; off only for troubleshooting), *Stop at
     sharp corners* (off by default, `PLOTTER_STOP_AT_CORNERS`) and *Return to start after
     plot* (on by default, `PLOTTER_RETURN_TO_START`): after the final lift the arm makes a
@@ -350,7 +364,7 @@ preferences and are not restored.
     redefined. With the self-collision guard
     on, the track is checked once at Generate. Stop, a rejected move or lost feedback ends
     the run; setup is locked while plotting. Test a new drawing at low speed with the pen
-    lifted first (raise the paper Z).
+    lifted first (plot on a surface above the paper).
   - **How the speeds reach the controller:** the external speed (`ExtSpeed`) is set once
     per run to the faster of the two speeds and cannot change during motion. When the
     drawing and travel speeds differ, every line and arc move is written into RobSlave's
@@ -438,10 +452,12 @@ preferences and are not restored.
   shows the best-fit plane's tilt, normal and flatness (a warning when a point is more
   than 0.5 mm off the plane), **Flip normal** turns the side the pen comes from, and
   **Jog along the normal** moves the pen tip straight towards or away from the surface.
-  The 3D view shows each surface (View panel: Surfaces). On the Plotter tab, **Paper on**
-  chooses the surface instead of Paper height and Tilt: the pen stays perpendicular to it
-  (surfaces up to 80° from level). On **Angles & target**, **Down is: Into the selected
-  surface** makes the Orientation lock perpendicular to the surface. Saved in settings
+  The 3D view shows each surface with a disc of 50 cm radius round it; the plane itself has no
+  edge. **Ground** (Z 0) is always there. **Generate reach line** works out where the loaded
+  tool reaches the surface, in the background. The Plotter plots on the surface chosen in
+  *Plot to*, the pen perpendicular to it (surfaces up to 80° from level). The Settings tab has
+  a checkbox per surface: ticked, the self-collision guard keeps the arm and tool on its
+  normal's side (Ground on by default, taught surfaces off). Saved in settings
   (`SURFACES`) and with a workspace file. Flat surfaces only; not yet plotted on the robot.
 - **Test** tab (experimental): tries DENSO free-curve motion (`Move S`) on the RC7 and
   compares it with the Plotter's chain of linear moves (`@P` pass motion) on a small

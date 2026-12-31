@@ -38,30 +38,22 @@ PLOTTER_HELP = {
     "paper_x": ("", "The paper's centre along robot X.", "", "", "", ""),
     "paper_y": ("", "The paper's centre along robot Y.", "", "", "", ""),
     "paper_rotation": ("", "The paper's rotation about Z: 0° has the short side along robot X.", "", "", "", ""),
-    "paper_height": ("", "The pen tip's Z on the paper, given by hand.",
-                     "Every pen-down point is at this height. Calibrate sets the pen length to match it.", "", "", ""),
-    "tilt_x": ("", "Tilt of the paper (and the drawing) about X, for paper that isn't flat on the table.", "",
-               "0°", "", ""),
-    "tilt_y": ("", "Tilt of the paper (and the drawing) about Y.", "", "0°", "", ""),
-    "paper_on": ("", "What the pen draws on: the level paper at Paper height (tilted by Tilt X / Y), or a "
-                 "flat surface taught on the Surface tab.",
-                 "On a surface the pen stays perpendicular to it; the workspace's X and Y are the robot's X and Y "
-                 "tilted onto the surface, through the paper sheet's centre.", "Paper height and Tilt",
-                 "A surface with at least 3 points, tilted at most 80°. Paper height and Tilt are the surface's "
-                 "then.", "Not yet plotted on the robot."),
+    "paper_on": ("", "The surface the pen draws on, from the Surface tab. Ground is level at Z 0 mm.",
+                 "The pen stays perpendicular to it; the workspace's X and Y are the robot's X and Y tilted onto the "
+                 "surface, through the paper's centre.", "Ground",
+                 "A surface with at least 3 points, tilted at most 80°. For paper at another height or tilt, teach "
+                 "a surface on the Surface tab.", "Surfaces other than level ones are not yet plotted on the robot."),
     "pen_axis": ("", "The tool axis that points into the paper. The pen tip is the TCP set on the Tool tab.", "", "",
                  "Set and locked by the tool's Orientation (Tool tab); with Free it is chosen here.", ""),
-    "pen_z": ("", "The pen tip's Z target. Lower the pen onto the paper with it, then press Calibrate.", "", "",
+    "pen_z": ("", "The pen tip's height above the surface, along its normal: 0 touches it. Lower the pen onto the "
+              "paper with it, then press Calibrate.", "The pen is kept perpendicular to the surface.", "",
               "The jog steps move the target, or the robot in Execute, straight away and never check the "
-              "paper or the ground, so the pen can always reach the paper. The robot's self-collision guard "
-              "still checks them.", ""),
-    "turn_to_axis": ("", "Turns the tool so that its axis set on the Tool tab (Orientation) points straight "
-                     "down, the pen tip staying where it is.", "Simulate: the target turns. Execute: the robot "
-                     "turns from where it is.", "", "A tool Orientation other than Free (Tool tab).", ""),
-    "calibrate": ("Accuracy ↑", "Sets the tool's length along the pen so that the pen tip is at Paper height "
+              "ground or the surfaces, so the pen can always reach the paper. The robot's self-collision guard "
+              "still checks the arm. In Execute the pen must already be perpendicular (Angles & target: Orientation).", ""),
+    "calibrate": ("Accuracy ↑", "Sets the tool's length along the pen so that the pen tip is on the surface "
                   "where it touches the paper.", "Every plot's pen height follows it. Execute: from the "
                   "robot's pen tip; Simulate: from the target's.", "",
-                  "Lower the pen onto the paper first (Pen Z).",
+                  "Lower the pen onto the paper first (Pen Z), perpendicular to the surface.",
                   "Calibrate after every pen or holder change: a remount moved the pen tip 7.6 mm (2026-12-17)."),
     "pen_up_height": ("Speed ↓", "Height of the pen above the paper on travel moves between lines.",
                       "Lower is quicker; too low may drag the pen on uneven paper.", "5 mm", "", ""),
@@ -90,6 +82,9 @@ PLOTTER_HELP = {
                           "No ink dots with it off or on; no visible difference on paper (2026-12-17, C1/C2)."),
     "return_to_start": ("", "After the last line the arm moves back to the start position at the safe height.",
                         "Adds the move back (not in the estimated plot time).", "On", "", ""),
+    "start_move": ("", "The robot move the plot starts from; the lines before it are not drawn.",
+                   "The pen goes there at the safe height and comes down. Its place is yellow in the 3D view. Simulate and "
+                   "Go to start use it too. Generating again sets it back to 0.", "0 (the whole plot)", "", ""),
     # Accuracy
     "tolerance": ("Speed ↑ Accuracy ↓", "How far the robot's lines and arcs may deviate from the "
                   "drawing.", "Larger gives fewer, longer moves and a steadier pen; 0 keeps every point.", "0.2 mm",

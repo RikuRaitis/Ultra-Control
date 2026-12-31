@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections import namedtuple
 import copy
 
-from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import (QColorDialog, QComboBox, QDoubleSpinBox, QFrame, QGridLayout, QHBoxLayout, QLabel,
                                QMenu, QPushButton, QScrollArea, QSlider, QToolButton, QVBoxLayout, QWidget,
@@ -95,8 +95,9 @@ GROUPS = (
     )),
     ("surfaces", "Surfaces", (
         _line("surfaces", "Surfaces", "#3fd0c0", 0.8, 2.0,
-              "Surfaces from the Surface tab: the outline of each plane through its points, a faint fill, the "
-              "points and a 20 mm arrow along the normal. The selected surface is brighter."),
+              "Surfaces from the Surface tab: the outline of each one's points, a circle of 50 cm radius round it (the "
+              "collision guard takes the plane without an edge), a faint fill, the points and a 20 mm arrow along "
+              "the normal. The selected surface is brighter."),
     )),
     ("drawing", "Drawing", (
         _line("paper", "Paper sheet", "#ffffff", 0.6, 1.5, "The paper size chosen in the Plotter tab "
@@ -104,7 +105,8 @@ GROUPS = (
         _line("reach", "Reach limit", "#ff8c40", 0.7, 1.5, "Where the loaded tool's pen tip reaches the paper "
                                                             "(Tool tab: Reach limit; the tool folder's reach.svg). A guide "
                                                             "only: Generate checks every drawing."),
-        _line("outline", "Paper outline", "#8cff73", 0.35, 1.0, "The selected workspace object's bounding rectangle (the others' are thin grey)."),
+        _line("outline", "Paper outline", "#8cff73", 0.35, 1.0, "The selected workspace object's bounding rectangle (the others' are thin grey). "
+              "The yellow frame of the selection always shows."),
         _line("drawing_line", "Line", "#66ff4d", 0.95, 2.0, "Straight lines in the SVG / DXF.", "dual"),
         _line("drawing_arc", "Arc", "#1ad9c4", 0.95, 2.0, "Circular arcs in the SVG / DXF.", "dual"),
         _line("drawing_curve", "Curve", "#7a9cff", 0.95, 2.0, "Other curves in the SVG / DXF (Béziers, ellipses, "
@@ -148,6 +150,7 @@ GROUPS = (
 ITEMS = {item.key: item for _, _, items in GROUPS for item in items}
 GROUP_KEYS = tuple(key for key, _, _ in GROUPS)
 GROUP_OF = {item.key: group for group, _, items in GROUPS for item in items}
+INSTANCE_GROUPS = ("surfaces",)  # Groups listing single things, one row each, instead of kinds of lines.
 GROUP_ITEMS = {group: tuple(item.key for item in items) for group, _, items in GROUPS}
 
 
@@ -460,6 +463,38 @@ class ItemRow(QWidget):
             super().mousePressEvent(event)
 
 
+class InstanceRow(QWidget):
+    """One surface under its group: click shows or hides just that one; right click opens the style all share."""
+
+    def __init__(self, panel, group, entry):
+        super().__init__()
+        self.panel, self.group, self.entry = panel, group, entry
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(14, 0, 0, 0); layout.setSpacing(4)
+        self.eye = QLabel(); self.label = QLabel(entry["label"])
+        self.eye.setPixmap(eye_icon(entry["visible"]).pixmap(14, 14))
+        style = "" if entry["visible"] else "color: rgb(140, 145, 150);"
+        if entry.get("selected"):
+            style = "color: #ffe533; font-weight: 600;"
+        self.label.setStyleSheet(style)
+        layout.addWidget(self.eye); layout.addWidget(self.label, 1)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setAccessibleName(entry["label"])
+        self.setToolTip("Click: show or hide this one. Right click: the style of all of them.")
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            # After this event: the rows are rebuilt, this one too.
+            QTimer.singleShot(0, lambda panel=self.panel, group=self.group, key=self.entry["key"]:
+                              panel.instance_clicked.emit(group, key))
+            event.accept()
+        elif event.button() == Qt.RightButton:
+            self.panel.open_menu(GROUP_ITEMS[self.group][0], self.mapToGlobal(event.position().toPoint()))
+            event.accept()
+        else:
+            super().mousePressEvent(event)
+
+
 class StyleEditor(QWidget):
     """The controls of an item's style menu."""
 
@@ -568,6 +603,8 @@ class StyleEditor(QWidget):
 class ViewPanel(QFrame):
     """Collapsible groups of view items over the view; drag the header to move, it snaps to corners."""
     style_changed = Signal(str)  # Item key.
+    instance_clicked = Signal(str, object)  # (group, key) of one surface.
+    instances_shown = Signal(str, bool)  # (group, show): the eye of a group of single things (surfaces).
 
     def __init__(self, parent, top_right_offset=0):
         super().__init__(parent)
@@ -601,6 +638,7 @@ class ViewPanel(QFrame):
         self.body = QWidget()
         body_layout = QVBoxLayout(self.body); body_layout.setContentsMargins(0, 2, 0, 0); body_layout.setSpacing(1)
         self.group_buttons, self.group_bodies, self.group_eyes, self.rows = {}, {}, {}, {}
+        self.instances, self.instance_rows = {}, {}  # Per group: its single things (surfaces).
         for group, title_text, items in GROUPS:
             head = QWidget()
             head_layout = QHBoxLayout(head); head_layout.setContentsMargins(0, 0, 0, 0); head_layout.setSpacing(0)
@@ -622,6 +660,8 @@ class ViewPanel(QFrame):
                 row = ItemRow(self, item)
                 g_layout.addWidget(row)
                 self.rows[item.key] = row
+                if group in INSTANCE_GROUPS:
+                    row.hide()  # Its things have the rows (set_instances); it holds only their style.
             body_layout.addWidget(group_body)
             self.group_buttons[group], self.group_bodies[group] = button, group_body
         self.scroll = QScrollArea()
@@ -659,10 +699,30 @@ class ViewPanel(QFrame):
             self._refresh_eye(group)
         self.place()
 
+    def set_instances(self, group, entries):
+        """The group's own things (surfaces), one row each: dicts with key, label, visible, selected."""
+        if self.instances.get(group, []) == entries:
+            return
+        self.instances[group] = entries
+        layout = self.group_bodies[group].layout()
+        for row in self.instance_rows.pop(group, []):
+            layout.removeWidget(row)
+            row.hide()
+            row.deleteLater()
+        rows = self.instance_rows[group] = [InstanceRow(self, group, entry) for entry in entries]
+        for row in rows:
+            layout.addWidget(row)
+            row.show()  # Now, not at the next event: place() leaves hidden rows out of the height.
+        self._refresh_eye(group)
+        self.place()
+
     # ----- State -----
     def load(self, styles, state):
         self.styles = styles
         self.state = {**load_panel(None), **state}
+        for group in INSTANCE_GROUPS:  # Each surface has its own switch; an older "all hidden" is dropped.
+            for key in GROUP_ITEMS[group]:
+                self.styles[key]["visible"] = True
         for row in self.rows.values():
             row.refresh()
         self._show_state()
@@ -737,10 +797,15 @@ class ViewPanel(QFrame):
         self.show(key, not self.is_shown(key))
 
     def group_shown(self, group):
+        if group in INSTANCE_GROUPS:
+            return any(entry["visible"] for entry in self.instances.get(group, []))
         return any(self.is_shown(key) for key in GROUP_ITEMS[group])
 
     def toggle_group(self, group):
         """Hide everything in the group, or bring back what was shown before (all, if nothing is known)."""
+        if group in INSTANCE_GROUPS:
+            self.instances_shown.emit(group, not self.group_shown(group))
+            return
         if self.group_shown(group):
             shown = [key for key in GROUP_ITEMS[group] if self.is_shown(key)]
             self.state["group_restore"][group] = shown
@@ -782,10 +847,13 @@ class ViewPanel(QFrame):
         corner = self.state["corner"]
         top = PANEL_MARGIN + (self.top_right_offset if corner == "top_right" else 0)
         available = max(80, parent.height() - top - PANEL_MARGIN)
-        self.body.adjustSize()
+        for body in self.group_bodies.values():
+            body.layout().activate()
+        self.body.layout().activate()
         content = self.header.sizeHint().height() + 14
         if not self.state["collapsed"]:
             content += self.body.sizeHint().height() + 4
+        self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff if content <= available else Qt.ScrollBarAsNeeded)
         self.setFixedSize(self.panel_width(), min(content, available))
         x = PANEL_MARGIN if corner.endswith("left") else parent.width() - self.width() - PANEL_MARGIN
         y = top if corner.startswith("top") else parent.height() - self.height() - PANEL_MARGIN

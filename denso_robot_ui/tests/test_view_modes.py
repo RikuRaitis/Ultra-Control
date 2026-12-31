@@ -71,12 +71,33 @@ class ViewModeTests(unittest.TestCase):
         for item in (outline, path, *self.view.plotter_items["drawing"].items.values()):
             self.assertTrue(depth_tested(item))
             self.assertAlmostEqual(lift(item), XRAY_OFF_LIFT_M)
+        self.assertTrue(depth_tested(self.view.surface_line_item))
+        self.assertTrue(depth_tested(self.view.surface_fill_item))
         self.assertIn("X-ray off", self.view.xray_button.toolTip())
         self.assertEqual(self.view.view_mode, "3d")  # Not one of the mode buttons.
         self.view.set_xray(True)
         self.assertTrue(self.view.xray_button.isChecked())
         self.assertFalse(depth_tested(outline))
         self.assertAlmostEqual(lift(outline), 0.0)
+        for item in (self.view.surface_line_item, self.view.surface_fill_item, self.view.selected_fill_item):
+            self.assertFalse(depth_tested(item))
+
+    def test_markers_and_names_behind_the_robot_follow_xray(self):
+        view = self.view.view
+        eye, centre = np.array(view.cameraPosition()), np.array(view.opts["center"].toTuple())
+        near, far = eye + 0.3 * (centre - eye), eye + 1.2 * (centre - eye)
+        pixels = np.ones((50, 60), np.float32)
+        view.robot_depth = pixels
+        self.view.set_xray(False)
+        self.assertEqual(view.behind_robot([near, far]).tolist(), [False, False])  # No robot there.
+        matrix = np.array((view.projectionMatrix((0, 0, view.width(), view.height()), (0, 0, view.width(), view.height()))
+                           * view.viewMatrix()).data()).reshape(4, 4).T
+        clip = matrix @ [*centre, 1.0]
+        pixels[:] = (clip[2] / clip[3] + 1.0) / 2.0  # The robot at the view's centre depth.
+        self.assertEqual(view.behind_robot([near, far, centre]).tolist(), [False, True, False])
+        self.view.set_xray(True)
+        self.assertFalse(view.behind_robot([near, far]).any())
+        self.assertFalse(any(layer.behind for layer in self.view.joint_center_items))
 
     def test_2d_looks_straight_down_at_the_drawing(self):
         self.view.set_plotter_layer("outline", OUTLINE)

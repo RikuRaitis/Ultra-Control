@@ -115,7 +115,9 @@ class CollisionGeometryTests(unittest.TestCase):
         rng = np.random.default_rng(3)
         poses = [COLLIDING, CLEAR, *(np.array(CLEAR) + rng.uniform(-1, 1, (60, 6)) * [170, 60, 60, 180, 110, 180])]
         expected = [guard.collisions(pose) for pose in poses]
-        with patch.object(guard, "_linprog", side_effect=no_answer):
+        # Without the quick plane test, which settles most of these before the solve.
+        with patch.object(guard, "_linprog", side_effect=no_answer), \
+                patch.object(guard, "_plane_between", return_value=False):
             self.assertEqual([guard.collisions(pose) for pose in poses], expected)
         self.assertGreater(len(undecided), 5)
         self.assertTrue(any(expected))
@@ -137,6 +139,24 @@ class ClearManyTests(unittest.TestCase):
         self.assertFalse((clear & ~exact).any())  # Never clear where the guard finds a collision.
         self.assertGreater(clear.sum(), 0.8 * exact.sum())  # And most clear poses are found.
         self.assertFalse(clear[-4] or clear[-1])
+
+    def test_doubts_find_the_same_collisions(self):
+        from denso_robot_ui import config
+        from denso_robot_ui.robot.collision import TOOL_BOX_MM
+        guard = SelfCollisionChecker(checker().model)
+        guard.set_tool_box(dict(TOOL_BOX_MM))
+        limits = np.array([config.JOINT_LIMITS[f"J{i}"] for i in range(1, 7)], float)
+        poses = np.random.default_rng(11).uniform(limits[:, 0], limits[:, 1], (200, 6))
+        poses = np.vstack([poses, COLLIDING, PATH_START, LINEAR_START])
+        found = 0
+        with patch.object(SelfCollisionChecker, "_plane_between", return_value=False):
+            exact = [guard.collisions(row) for row in poses]  # Every pair, by the last test itself.
+        for row, doubts, truth in zip(poses, guard.doubts_many(poses), exact):
+            only = () if doubts is None else guard.collisions(row, only=doubts[0], ground=doubts[1])
+            self.assertEqual(only, truth)
+            self.assertEqual(guard.collisions(row), truth)
+            found += bool(truth)
+        self.assertGreater(found, 10)
 
     def test_batch_poses_match_the_model(self):
         guard = checker()

@@ -60,7 +60,7 @@ class SettingsTests(unittest.TestCase):
                     view.set_tcp_axes_visible(False, 0)
                     view.panel.set_style("robot", opacity=0.25, opacity_2d=0.5)
                     view.panel.set_style("robot_target", opacity=0.7)
-                    window.axis_down.setCurrentIndex(2)
+                    window.orientation.setCurrentIndex(1)
                     window.self_collision_guard.setChecked(True)
                     view.set_tool_axes_visible(False, 0)
                     view.set_tool_tip_visible(False)
@@ -161,7 +161,7 @@ assert restored.ip.text() == '192.0.2.42'
 assert restored.port.value() == 5010
 assert restored.rate.value() == 7
 assert restored.speed.value() == 2.5
-assert restored.axis_down.currentIndex() == 2
+assert restored.orientation_text() == "Perpendicular to Ground"
 assert restored.self_collision_guard.isChecked()
 assert all(item.opts['color'][3] == 0.25 for _, item in restored.robot_view.solid_items)
 assert all(item.opts['color'][3] == 0.70 for _, item in restored.robot_view.target_items)

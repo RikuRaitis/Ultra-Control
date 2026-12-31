@@ -54,6 +54,19 @@ TURN_DEG_S2_PER_PERCENT = 18.0
 JOINT_SPEED_DEG_S = np.array([180.0, 180.0, 180.0, 300.0, 300.0, 300.0])
 SPLINE_SLOTS = 20                # Free curves 1-20; the first 20 are defined before the first move,
                                  # each later one once the curve 20 before it has ended (run_engine).
+JOINED_CURVES_HELD = 10          # See curve_released_after.
+
+
+def curve_released_after(paths, move):
+    """The move after which the number of the free curve `move` may be defined again. A curve
+    that runs straight into further curves is kept until they have ended too (at most
+    JOINED_CURVES_HELD of them: a long chain, as Self-motion's, must not use up all numbers):
+    defining it just as the next one started raised 0x685B and stopped the plot (robot, 2026-12-31,
+    five times at four joins; probably also 2026-12-10)."""
+    last = move
+    while last - move < JOINED_CURVES_HELD and last + 1 < len(paths) and paths[last + 1] == "spline":
+        last += 1
+    return last
 
 
 def speed_mm_s(percent):
@@ -200,6 +213,7 @@ def plot_timeline(track, moves, draw_speed, travel_speed, acceleration, turns=No
     # still), each later one in the background once the curve SPLINE_SLOTS before it has ended
     # (run_engine).
     curves = [k for k, move in enumerate(moves) if move.path == "spline"]
+    paths = [move.path for move in moves]
     curve_count = {move: count for count, move in enumerate(curves)}
     ended_at = {}  # Move number -> time the move ended.
     # The first SPLINE_SLOTS are defined before the run's first move (before the way to the
@@ -214,7 +228,7 @@ def plot_timeline(track, moves, draw_speed, travel_speed, acceleration, turns=No
         if move.path == "spline":
             count = curve_count[number]
             if count >= SPLINE_SLOTS:
-                freed = ended_at.get(curves[count - SPLINE_SLOTS], clock)
+                freed = ended_at.get(curve_released_after(paths, curves[count - SPLINE_SLOTS]), clock)
                 defining_until = max(defining_until, freed) + SPLINE_POINT_DEFINE_S * len(move.points)
             if defining_until > clock and v_join == 0.0:
                 clock = defining_until

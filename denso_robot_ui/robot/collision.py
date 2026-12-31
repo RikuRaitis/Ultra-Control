@@ -10,6 +10,7 @@ are sampled as joint interpolation, linear moves as a straight J6-flange line.
 """
 from dataclasses import dataclass
 from itertools import combinations, product
+import math
 
 import numpy as np
 
@@ -17,6 +18,8 @@ from .motion import MotionRejected
 
 TOOL_LINK = "tool0"  # The flange frame; the tool box is fixed to it.
 GROUND = "ground"  # The plane Z = 0 of the robot base, in collision pairs.
+SURFACE = "surface "  # Before a taught surface's name in collision pairs ("surface Board").
+GROUND_PLANE = (GROUND, (0.0, 0.0, 1.0), 0.0)  # (name, unit normal out of it, normal · point in m).
 GROUND_TOLERANCE_M = 0.001  # The pen tip touches paper lying on the ground: this much below is allowed.
 GROUND_FREE_LINKS = {"base_link", "link1"}  # They stand on the ground and never come nearer.
 # Tool box defaults (mm, flange frame; the pen points along +X): from the flange axis 90 mm
@@ -96,8 +99,17 @@ class SelfCollisionChecker:
         self.tool_box_mm = None
         self.tool_shapes_mm = []
         self.tool_wrist_check = False
-        self.ground_check = True  # Settings tab.
+        self.planes = [GROUND_PLANE]  # Checked surfaces (Settings tab): each without an edge.
         self._geometry = (self.boxes, self._pairs(self.boxes))
+
+    @property
+    def ground_check(self):
+        """Whether the ground (Z = 0) is one of the checked planes."""
+        return any(plane[0] == GROUND for plane in self.planes)
+
+    @ground_check.setter
+    def ground_check(self, on):
+        self.planes = ([GROUND_PLANE] if on else []) + [plane for plane in self.planes if plane[0] != GROUND]
 
     def _pairs(self, boxes, skip=()):
         skip = self._adjacent | set(skip)
@@ -140,24 +152,28 @@ class SelfCollisionChecker:
         self.tool_box_mm = None
         self.tool_shapes_mm = [np.asarray(shape, float) for shape in shapes_mm]
         self._geometry = (boxes, self._pairs(boxes, skip))
+        self._padded_corners = {}  # _padded: without the parts of the tool before.
 
     def ground_depths(self, joints):
-        """{link: how far (m) it reaches below the ground}, for links below it."""
+        """{(plane's name, link): how far (m) it reaches behind that checked plane}, for links behind one."""
         poses = self.model.forward_kinematics(self._joint_dict(np.asarray(joints, dtype=float)))
         depths = {}
-        for box in self._geometry[0]:
-            if box.link in GROUND_FREE_LINKS:
-                continue
-            pose = poses[box.link]
-            depth = -float((box.vertices @ pose[2, :3]).min() + pose[2, 3])
-            if depth > 0:
-                depths[box.link] = max(depth, depths.get(box.link, 0.0))
+        for name, normal, offset in self.planes:
+            normal = np.asarray(normal, float)
+            for box in self._geometry[0]:
+                if box.link in GROUND_FREE_LINKS:
+                    continue
+                pose = poses[box.link]
+                depth = offset - float((box.vertices @ (normal @ pose[:3, :3])).min() + normal @ pose[:3, 3])
+                if depth > 0:
+                    depths[name, box.link] = max(depth, depths.get((name, box.link), 0.0))
         return depths
 
-    def collisions(self, joints, ground_allowed=None, ground=True):
-        """Colliding pairs (link, link) at a pose, the ground as GROUND. `ground_allowed`
-        (ground_depths) lets links be that deep: an arm already too low may move up. `ground`
-        False leaves the ground out of this check."""
+    def collisions(self, joints, ground_allowed=None, ground=True, only=None):
+        """Colliding pairs (link, link) at a pose, a checked plane by its name (GROUND, SURFACE + name).
+        `ground_allowed` (ground_depths) lets links be that deep: an arm already too low may move up.
+        `ground` False leaves the planes out of this check. `only`: check just these pairs (indexes in
+        _geometry; from doubts_many, which has cleared the others)."""
         angles = np.asarray(joints, dtype=float)
         if angles.shape != (6,) or not np.isfinite(angles).all():
             raise ValueError("Self-collision check requires six finite joint angles")
@@ -172,7 +188,7 @@ class SelfCollisionChecker:
             extent = np.abs(rotation) @ box.half_size
             boxes.append((center, rotation, box.half_size, center - extent, center + extent))
         collisions = set()
-        for a, b in pairs:
+        for a, b in pairs if only is None else [pairs[k] for k in only]:
             first, second = boxes[a], boxes[b]
             if np.any(first[4] < second[3]) or np.any(second[4] < first[3]):
                 continue
@@ -188,6 +204,8 @@ class SelfCollisionChecker:
             pa, pb = projected
             gap = 2 * self.margin_m
             if np.any(pa.max(axis=0) + gap < pb.min(axis=0)) or np.any(pb.max(axis=0) + gap < pa.min(axis=0)):
+                continue
+            if self._plane_between(envelopes[a], poses[envelopes[a].link], envelopes[b], poses[envelopes[b].link]):
                 continue
             normals, offsets = [], []
             for index in (a, b):
@@ -205,12 +223,58 @@ class SelfCollisionChecker:
                 collisions.add((envelopes[a].link, envelopes[b].link))
             elif result.status != 2 and self._overlap_depth(np.vstack(normals), np.concatenate(offsets)) >= -1e-9:
                 collisions.add((envelopes[a].link, envelopes[b].link))
-        if self.ground_check and ground:
+        if self.planes and ground:
             allowed = ground_allowed or {}
-            for link, depth in self.ground_depths(angles).items():
-                if depth > max(GROUND_TOLERANCE_M, allowed.get(link, 0.0) + 1e-6):
-                    collisions.add((GROUND, link))
+            for pair, depth in self.ground_depths(angles).items():
+                if depth > max(GROUND_TOLERANCE_M, allowed.get(pair, 0.0) + 1e-6):
+                    collisions.add(pair)
         return tuple(sorted(collisions))
+
+    PLANE_TRIES = 60
+    PLANE_GAP_M = 1e-6  # The plane must part the padded volumes by this much, against rounding.
+
+    def _padded(self, box):
+        """Corners (3, N) of the part's padded volume, in its own frame: its hull with every face moved
+        out by the margin, the volume collisions' last test uses. None when they can't be worked out."""
+        cache = self.__dict__.setdefault("_padded_corners", {})
+        kept = cache.get(id(box))
+        if kept is None or kept[0] is not box:
+            from scipy.spatial import HalfspaceIntersection, QhullError
+            planes = box.planes.copy()
+            planes[:, 3] -= self.margin_m
+            try:
+                corners = HalfspaceIntersection(planes, box.vertices.mean(axis=0)).intersections
+                corners = corners.T if np.isfinite(corners).all() else None
+            except (QhullError, ValueError):
+                corners = None
+            kept = cache[id(box)] = (box, corners)
+        return kept[1]
+
+    def _plane_between(self, first, first_pose, second, second_pose):
+        """True when a plane is found with one padded part on each side: proof that they do not
+        overlap, found much faster than by collisions' last test (2026-12-31: 17 ms for parts with
+        4000 faces). False proves nothing. Looks along the shortest way between the parts (Gilbert's
+        method on their Minkowski difference)."""
+        one, two = self._padded(first), self._padded(second)
+        if one is None or two is None:
+            return False
+        one = first_pose[:3, :3] @ one + first_pose[:3, 3:4]
+        two = second_pose[:3, :3] @ two + second_pose[:3, 3:4]
+        way = two.mean(axis=1) - one.mean(axis=1)  # From a point of `one` to a point of `two`.
+        for _ in range(self.PLANE_TRIES):
+            length = math.sqrt(way @ way)
+            if length < 1e-9:
+                return False
+            corner = two[:, np.argmin(way @ two)] - one[:, np.argmax(way @ one)]
+            if way @ corner > self.PLANE_GAP_M * length:
+                return True
+            step = corner - way
+            square = step @ step
+            part = -(way @ step) / square if square > 0 else 0.0
+            if part <= 0:
+                return False
+            way = way + min(part, 1.0) * step
+        return False
 
     def _poses_many(self, joints):
         """{link: (N, 4, 4) pose} of many poses (degrees, (N, 6)); model.forward_kinematics for
@@ -246,10 +310,25 @@ class SelfCollisionChecker:
         allowed below it): every pair is parted by collisions' own quick tests (bounding boxes,
         box faces and edges, the fixed directions) and no link is below the ground, each with
         CLEAR_SLACK_M to spare. False rows may still be clear: check them with collisions."""
+        pairs, ground = self._doubts(joints)
+        return ~(pairs.any(axis=1) | ground)
+
+    def doubts_many(self, joints):
+        """Per row what clear_many can't clear: None when it is clear, else (pair indexes, ground or
+        not) for collisions' `only` and `ground`: it finds the same as with every pair."""
+        pairs, ground = self._doubts(joints)
+        return [(np.flatnonzero(row).tolist(), bool(low)) if row.any() or low else None
+                for row, low in zip(pairs, ground)]
+
+    def _doubts(self, joints):
+        """((N, pairs), (N,)) True where a pair of parts, or a link and the ground, is not certain
+        to be apart (clear_many)."""
         joints = np.asarray(joints, float).reshape(-1, 6)
         clear = np.isfinite(joints).all(axis=1)
+        doubts = np.repeat(~clear[:, None], len(self._geometry[1]), axis=1)
+        sunk = ~clear
         if not len(joints):
-            return clear
+            return doubts, sunk
         poses = self._poses_many(np.where(clear[:, None], joints, 0.0))
         envelopes, pairs = self._geometry
         slack = self.CLEAR_SLACK_M
@@ -260,26 +339,28 @@ class SelfCollisionChecker:
             center = rotation @ box.center + position
             extent = np.abs(rotation) @ box.half_size
             frames.append((rotation, position, center, extent))
-        if self.ground_check:
+        for _, normal, offset in self.planes:
+            normal = np.asarray(normal, float)
             for box, (rotation, position, _, _) in zip(envelopes, frames):
                 if box.link not in GROUND_FREE_LINKS:
-                    depth = -((box.vertices @ rotation[:, 2, :].T).T.min(axis=1) + position[:, 2])
-                    clear &= depth < GROUND_TOLERANCE_M - slack
+                    depth = offset - ((box.vertices @ (normal @ rotation).T).T.min(axis=1) + position @ normal)
+                    sunk |= ~(depth < GROUND_TOLERANCE_M - slack)
         gap = 2 * self.margin_m
-        for a, b in pairs:
+        for number, (a, b) in enumerate(pairs):
             rows = np.flatnonzero(clear)
+            (_, _, ca, ea), (_, _, cb, eb) = frames[a], frames[b]
+            rows = rows[~((ca + ea + slack < cb - eb) | (cb + eb + slack < ca - ea)).any(axis=1)[rows]]
             if not len(rows):
-                break
+                continue  # Bounding boxes apart everywhere; only the other poses need the slower tests.
             ra, pa, ca, ea = (x[rows] for x in frames[a])
             rb, pb, cb, eb = (x[rows] for x in frames[b])
-            apart = ((ca + ea + slack < cb - eb) | (cb + eb + slack < ca - ea)).any(axis=1)
             # Box faces and edges (boxes_overlap): apart on any axis that is not near zero.
             ta, tb = np.swapaxes(ra, 1, 2), np.swapaxes(rb, 1, 2)
             axes = np.concatenate([ta, tb, np.cross(ta[:, :, None, :], tb[:, None, :, :]).reshape(-1, 9, 3)], axis=1)
             used = np.linalg.norm(axes, axis=2) > 1e-10 * 2
             distance = np.abs(np.einsum("nki,ni->nk", axes, cb - ca))
             extent = (np.abs(axes @ ra) @ envelopes[a].half_size + np.abs(axes @ rb) @ envelopes[b].half_size)
-            apart |= (used & (distance > extent + 1e-10 + slack)).any(axis=1)
+            apart = (used & (distance > extent + 1e-10 + slack)).any(axis=1)
             rest = ~apart
             if rest.any():
                 # The fixed directions, turned with each part (collisions' third test).
@@ -293,8 +374,8 @@ class SelfCollisionChecker:
                     low.append(projected.min(axis=2) + shift)
                     high.append(projected.max(axis=2) + shift)
                 apart[sub] = ((high[0] + gap + slack < low[1]) | (high[1] + gap + slack < low[0])).any(axis=1)
-            clear[rows[~apart]] = False
-        return clear
+            doubts[rows[~apart], number] = True
+        return doubts, sunk
 
     def _overlap_depth(self, normals, offsets):
         """How deep (m, at most 1) a point can lie inside all the half-spaces; negative when they
@@ -366,7 +447,7 @@ class SelfCollisionChecker:
         else:
             steps = max(1, int(np.ceil(np.max(np.abs(end - start)) / self.step_deg)))
             checks += [(index / steps, start + (end - start) * (index / steps)) for index in range(1, steps)]
-        ground_allowed = self.ground_depths(start) if self.ground_check and ground else None
+        ground_allowed = self.ground_depths(start) if self.planes and ground else None
         for fraction, joints in checks:
             if cancelled():
                 raise MotionRejected("Move cancelled during self-collision check")

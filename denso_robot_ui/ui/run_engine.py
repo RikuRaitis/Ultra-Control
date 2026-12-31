@@ -7,7 +7,7 @@ import time
 import numpy as np
 from PySide6.QtCore import QTimer, Slot
 from . import motion_preview
-from ..plotter.timing import JOINT_SPEED_DEG_S, SPLINE_SLOTS, speed_mm_s
+from ..plotter.timing import JOINT_SPEED_DEG_S, SPLINE_SLOTS, curve_released_after, speed_mm_s
 
 LOG = logging.getLogger(__name__)
 SEQUENCE_REACHED_DEG = 0.1  # Every joint within this of the point before moving on.
@@ -101,7 +101,8 @@ class RunEngineMixin:
         on_move(index) is called when the robot starts each move.
 
         prechecked: the path through moves 1.. was self-collision checked in advance
-        (the first move, from the live pose, is still checked by the worker).
+        (the first move, from the live pose, is still checked by the worker). A list says it for
+        each move: the worker checks the others as it sends them.
         first_prechecked: the first move's path was checked too, from the live pose it starts
         at (Self-motion's free curve, planned from the actual pose).
         trust_motion_complete: advance as soon as the controller reports the move
@@ -142,7 +143,12 @@ class RunEngineMixin:
         if acceleration is not None:
             self.acceleration_requested.emit(float(acceleration) if acceleration else None)
         if prechecked:
-            self.prechecked_requested.emit([tuple(j) for j in joints[0 if first_prechecked else 1:]])
+            known = prechecked if isinstance(prechecked, (list, tuple)) else [True] * len(joints)
+            # The worker knows moves by their target: one shared with a move not checked yet is left out.
+            rounded = [tuple(round(float(v), 6) for v in j[:6]) for j in joints]
+            unknown = {rounded[k] for k in range(1, len(joints)) if not known[k]}
+            self.prechecked_requested.emit([tuple(j) for k, j in enumerate(joints) if known[k] and (k or first_prechecked)
+                                            and rounded[k] not in unknown])
         continuous = ", continuous" if self.sequence["blends"] else ""
         self.message(f"{kind}: {len(joints)} moves ({self.sequence['speed']:g}%{continuous})")
         seq = self.sequence
@@ -256,8 +262,8 @@ class RunEngineMixin:
         count = seq.get("prepared", 0)
         while count < len(curves):
             move = curves[count]
-            if count >= SPLINE_SLOTS and curves[count - SPLINE_SLOTS] >= seq["index"]:
-                break  # Its curve number may still be running or waiting.
+            if count >= SPLINE_SLOTS and curve_released_after(seq["paths"], curves[count - SPLINE_SLOTS]) >= seq["index"]:
+                break  # Its curve number may still be running or waiting, or be joined to a running curve.
             if move > seq.get("sent", -1):  # A move already sent defines its own curve.
                 self._curve_requests = getattr(self, "_curve_requests", 0) + 1
                 self.spline_prepare_requested.emit(self._via(seq, move))

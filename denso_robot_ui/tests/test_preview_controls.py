@@ -54,17 +54,17 @@ class PreviewControlTests(unittest.TestCase):
         with patch.object(window.robot_view, "solve_target_xyz_mm") as solve:
             for spin, value in zip(window.joint_spins, [10, 120, 120, 15, 5, 25]):
                 spin.setValue(value)  # No restriction: only the edited joint changes.
-                self.assertEqual(window.axis_down.currentText(), "Free")
+                self.assertEqual(window.orientation.currentText(), "Free")
                 self.assert_cartesian_matches_joints()
             self.assertLess(window.xyz[2].value(), 0)
             for spin, value in zip(window.joint_spins[3:], [15, 5, 25]):
-                with QSignalBlocker(window.axis_down):
-                    window.axis_down.setCurrentIndex(1)
+                with QSignalBlocker(window.orientation):
+                    window.orientation.setCurrentIndex(1)
                 spin.setValue(value + 1)  # J4-J6 set the orientation: the restriction goes off.
-                self.assertEqual(window.axis_down.currentText(), "Free")
+                self.assertEqual(window.orientation.currentText(), "Free")
                 self.assert_cartesian_matches_joints()
-            with QSignalBlocker(window.axis_down):
-                window.axis_down.setCurrentIndex(3)
+            with QSignalBlocker(window.orientation):
+                window.orientation.setCurrentIndex(1)
             window.joint_sliders[3].setValue(200)
             self.assertEqual(window.joint_spins[3].value(), 20)
             self.assertIsNone(window.selected_down_axis())
@@ -74,26 +74,26 @@ class PreviewControlTests(unittest.TestCase):
 
     def test_cartesian_edit_keeps_restriction_and_updates_joint_sliders(self):
         window = self.window
-        with QSignalBlocker(window.axis_down):
-            window.axis_down.setCurrentIndex(1)
+        with QSignalBlocker(window.orientation):
+            window.orientation.setCurrentIndex(1)
         original = window.robot_view.solve_target_xyz_mm
         with patch.object(window.robot_view, "solve_target_xyz_mm", wraps=original) as solve:
             window.xyz[0].setValue(200)
             solve.assert_called_once()
-            self.assertEqual(solve.call_args.args[1], 2)
-        self.assertEqual(window.axis_down.currentText(), "Tool Z down")
+            self.assertEqual(solve.call_args.args[1:], (window.tool_axis(), (0.0, 0.0, -1.0)))
+        self.assertEqual(window.orientation.currentText(), "Perpendicular")
         self.assertEqual([slider.value() for slider in window.joint_sliders],
                          [round(spin.value() * 10) for spin in window.joint_spins])
 
     def test_copy_actual_syncs_pose_and_clears_restriction(self):
         window = self.window
         window.snapshot = SimpleNamespace(joints=[15, -30, 90, 10, 45, 20], motion=None)
-        with QSignalBlocker(window.axis_down):
-            window.axis_down.setCurrentIndex(2)
+        with QSignalBlocker(window.orientation):
+            window.orientation.setCurrentIndex(1)
         with patch.object(window.robot_view, "solve_target_xyz_mm") as solve:
             window.copy_actual_targets()
             solve.assert_not_called()
-        self.assertEqual(window.axis_down.currentText(), "Free")
+        self.assertEqual(window.orientation.currentText(), "Free")
         self.assert_cartesian_matches_joints()
 
     def test_move_request_carries_selected_path_type(self):

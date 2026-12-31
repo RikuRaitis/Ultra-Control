@@ -18,6 +18,7 @@ import math
 
 import numpy as np
 
+from .arm_ik import ClosedForm
 from .solve import (J5_MIN_DEG, PEN_ANGLES_DEG, WRIST_SEEDS_DEG, pen_orientation, solve_track,
                     solve_track_best, wrist_travel_deg)
 
@@ -156,7 +157,7 @@ class QuickCollisions:
         from ..robot.collision import GROUND_FREE_LINKS, GROUND_TOLERANCE_M, TOOL_LINK
         self.tool = TOOL_LINK
         self.radius = [(box.center, float(np.linalg.norm(box.vertices - box.center, axis=1).max())) for box in envelopes]
-        self.ground = GROUND_TOLERANCE_M if checker.ground_check else None
+        self.planes = [(np.asarray(normal, float), offset - GROUND_TOLERANCE_M) for _, normal, offset in checker.planes]
         self.ground_free = GROUND_FREE_LINKS
         directions = np.vstack([checker.directions, -checker.directions])
         coarse = [self._around(vertices, directions) for vertices in self.vertices]
@@ -230,10 +231,10 @@ class QuickCollisions:
         joints = np.asarray(joints, float)
         poses = self._link_poses(joints)
         hit = np.zeros(len(joints), bool)
-        if self.ground is not None:
+        for normal, lowest in self.planes:
             for link, vertices, (rotation, position) in zip(self.links, self.vertices, poses):
                 if link not in self.ground_free:
-                    hit |= (rotation[:, 2] @ vertices.T).min(axis=1) + position[:, 2] < -self.ground
+                    hit |= ((normal @ rotation) @ vertices.T).min(axis=1) + position @ normal < lowest
         for a, b in self.pairs:
             near = np.flatnonzero(~hit)
             centres = [poses[i][1] + poses[i][0] @ self.radius[i][0] for i in (a, b)]
@@ -264,12 +265,7 @@ class ReachPlanner:
         self.offset = np.zeros(3) if tool_offset_m is None else np.asarray(tool_offset_m, float)
         self.angles = np.arange(0.0, 360.0, TURN_STEP_DEG)
         self.rotations = np.array([pen_orientation(pen_axis, pen_direction, a) for a in self.angles])
-        j = {joint.name: joint.origin[:3, 3] for joint in model.arm_joints}
-        self.shoulder_z = float(j["joint1"][2] + j["joint2"][2])
-        self.upper = float(j["joint3"][2])
-        forearm = j["joint4"] + j["joint5"]
-        self.forearm, self.forearm_angle = math.hypot(forearm[0], forearm[2]), math.atan2(forearm[0], forearm[2])
-        self.wrist = float(j["joint6"][2])
+        self.closed_form = ClosedForm(model)
         self.last = None  # The plan solved last.
         self.missed = False  # A piece was left out because the pen could not get to its start.
         self.turn_up = self.turn_drawing = False  # As planned now (plan).
@@ -297,25 +293,8 @@ class ReachPlanner:
         points = np.asarray(points, float) / 1000.0
         n, a = len(points), len(self.angles)
         flange = points[:, None] - self.rotations @ self.offset  # (N, A, 3)
-        wrist = flange - self.wrist * self.rotations[:, :, 2]
-        q1 = np.arctan2(wrist[..., 1], wrist[..., 0])
-        radius, height = np.hypot(wrist[..., 0], wrist[..., 1]), wrist[..., 2] - self.shoulder_z
-        cosine = (radius ** 2 + height ** 2 - self.upper ** 2 - self.forearm ** 2) / (2 * self.upper * self.forearm)
+        joints, cosine = self.closed_form.joints(flange, self.rotations)
         within = np.abs(cosine) <= math.cos(math.radians(MIN_BEND_DEG))
-        bend = np.arccos(np.clip(cosine, -1.0, 1.0))
-        q3 = bend - self.forearm_angle
-        q2 = np.arctan2(radius, height) - np.arctan2(self.forearm * np.sin(bend),
-                                                     self.upper + self.forearm * np.cos(bend))
-        c1, s1, c, s = np.cos(q1), np.sin(q1), np.cos(q2 + q3), np.sin(q2 + q3)
-        arm = np.stack([np.stack([c1 * c, -s1, c1 * s], -1), np.stack([s1 * c, c1, s1 * s], -1),
-                        np.stack([-s, np.zeros_like(s), c], -1)], -2)
-        hand = np.swapaxes(arm, -1, -2) @ self.rotations
-        joints = np.empty((n, a, 2, 6))
-        for k, sign in enumerate((1.0, -1.0)):
-            q5 = sign * np.arctan2(np.hypot(hand[..., 0, 2], hand[..., 1, 2]), hand[..., 2, 2])
-            q4 = np.arctan2(sign * hand[..., 1, 2], sign * hand[..., 0, 2])
-            q6 = np.arctan2(sign * hand[..., 2, 1], -sign * hand[..., 2, 0])
-            joints[:, :, k] = np.stack([q1, q2, q3, q4, q5, q6], -1)
         # The model itself decides: a pose that does not put the flange there does not count.
         tips = self.model.kinematics.forward(joints.reshape(-1, 6))[:, :3, 3].reshape(n, a, 2, 3)
         exact = np.linalg.norm(tips - flange[:, :, None], axis=-1) < POSE_ERROR_M
@@ -734,10 +713,68 @@ class ReachPlanner:
         turned = float(np.abs(np.diff(angles)).sum())
         return plan["drawn_mm"] - LIFT_COST_MM * len(plan["pieces"]) - TURN_COST * turned
 
-    def single_angle_may_do(self):
-        """True when some pen angle reaches every sample of the drawing."""
-        reach = np.logical_and.reduce([line.reach.any(axis=2).all(axis=0) for line in self.lines])
-        return bool(reach.any())
+    def line_plan(self):
+        """Turn pen while up, tried first: every line whole at one pen angle, the same for all but the
+        lines it can't draw (out of reach or colliding there), which take the nearest angle that can.
+        None when some line has no such angle: plan() then looks for more. Much faster than plan(),
+        which follows the pen angle along every line (2026-12-31: 205 lines, seconds, not minutes)."""
+        whole = np.array([(line.reach & ~line.blocked).all(axis=0) for line in self.lines])  # (lines, angles, wrists)
+        count, angles = len(self.lines), len(self.angles)
+        free = {}
+
+        def draws(line, angle, wrist):
+            if not whole[line, angle, wrist]:
+                return False
+            key = (line, angle, wrist)
+            if key not in free:
+                self._check_cancelled()
+                samples = np.unique(np.append(np.arange(0, len(self.lines[line].pos), 2), len(self.lines[line].pos) - 1))
+                poses = np.column_stack([samples, np.full(len(samples), angle), np.full(len(samples), wrist)])
+                free[key] = self.checker is None or not self._check_hits(self.lines[line], poses).any()
+            return free[key]
+        totals, best = whole.sum(axis=0), None
+        for flat in np.argsort(-totals, axis=None, kind="stable"):
+            angle, wrist = np.unravel_index(flat, totals.shape)
+            if best is not None and totals[angle, wrist] <= best[0]:
+                break
+            drawn = 0
+            for line in range(count):
+                drawn += draws(line, angle, wrist)
+                if best is not None and drawn + count - 1 - line <= best[0]:
+                    break
+            if best is None or drawn > best[0]:
+                best = (drawn, int(angle), int(wrist))
+        _, base, wrist = best
+        turns = []  # Per line, 5° steps from the pen angle of most lines.
+        for line in range(count):
+            step = next((d for d in sorted(range(-(angles // 2), angles // 2), key=abs)
+                         if draws(line, (base + d) % angles, wrist)), None)
+            if step is None:
+                return None
+            turns.append(step)
+        up, position, shown = self.normal * self.travel_lift, self.lines[0].points[0], None
+        ends = np.array([[line.points[0], line.points[-1]] for line in self.lines])
+        left, pieces = np.ones(count, bool), []
+        for _ in range(count):  # The nearest line end next, as in _plan_for.
+            distance = np.where(left[:, None], np.linalg.norm(ends - position, axis=2), np.inf)
+            number, flip = (int(i) for i in np.unravel_index(int(np.argmin(distance)), distance.shape))
+            left[number] = False
+            line, travel = self.lines[number], None
+            angle = float(self.angles[base]) + TURN_STEP_DEG * turns[number]
+            start, end = ends[number][flip], ends[number][1 - flip]
+            if shown is None:
+                seed = line.joints[-flip, (base + turns[number]) % angles, wrist].astype(float).tolist()
+            elif angle != shown:  # Turn where the pen left the paper, then across.
+                steps = np.linspace(shown, angle, round(abs(angle - shown) / TURN_STEP_DEG) + 1)[1:]
+                travel = [[*map(float, position + up), float(step)] for step in steps]
+                travel += [[*map(float, point), angle] for point in self._between(position + up, start + up)[1:]]
+            pieces.append({"line": line.index, "from": line.length if flip else 0.0, "to": 0.0 if flip else line.length,
+                           "angles": [[0.0, angle], [line.length, angle]], "travel": travel})
+            position, shown = end, angle
+        poses, good = self._poses((position + self.normal * self.start_lift)[None])
+        high = good[0, (base + turns[number]) % angles, wrist]
+        return {"pieces": pieces, "seed": seed, "drawn_mm": self.total, "total_mm": self.total,
+                "end_lift": self.start_lift if high else self.travel_lift}
 
     def along_plan(self, pen_axis, pen_direction):
         """Rotate pen along line: the parts to draw at the pen's angle to the line that draws
@@ -805,9 +842,14 @@ def solve_reachable(planner, rebuild, common, turn_up=False, turn_drawing=False,
     model, cancelled, progress = planner.model, planner.cancelled, planner.progress
     planner.change_config = change_config and not along  # Lift pen to change arm configuration.
     solution = track = None
-    for _ in range(PLAN_ROUNDS):
+    quick = planner.line_plan() if turn_up and not along else None
+    for _ in range(PLAN_ROUNDS + (quick is not None)):
         round_started()
-        plan = planner.last = planner.along_plan(*common[1:3]) if along else planner.plan(turn_up, turn_drawing)
+        plan, trying = quick, quick is not None  # The quick plan once; what it gets wrong is not blocked.
+        quick = None
+        if not trying:
+            plan = planner.along_plan(*common[1:3]) if along else planner.plan(turn_up, turn_drawing)
+        planner.last = plan
         if plan is None or (whole and plan["total_mm"] - plan["drawn_mm"] > 1e-3 * len(plan["pieces"])):
             return None, None
         track = rebuild(plan)
@@ -830,7 +872,8 @@ def solve_reachable(planner, rebuild, common, turn_up=False, turn_drawing=False,
         solution.wrist_travel_deg = wrist_travel_deg(solution.joints)
         if solution.reachable:
             break
-        planner.block(track, solution.failed)
+        if not trying:
+            planner.block(track, solution.failed)
     return solution, track
 
 

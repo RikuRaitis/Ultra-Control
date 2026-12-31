@@ -1,22 +1,23 @@
 """The Surface tab (user, 2026-12-30): flat surfaces taught with the pen tip.
 
-Each surface is a list of points: the user jogs the calibrated pen tip onto the surface and stores
+The *Ground* (level, Z 0 mm) is always there. Every other surface is a list of points: the user jogs the calibrated pen tip onto the surface and stores
 it (Execute: the robot's pen tip; Simulate: the target's, as Calibrate). Points can be typed,
 deleted, reordered and added later. The best-fit plane through them (plotter/surface.py) is shown in
-the 3D view, and the Plotter can plot on it (Plotter tab, Paper: the surface)."""
+the 3D view, and the Plotter can plot on it (Plotter tab, Plot to)."""
 from __future__ import annotations
 
 import logging
 
 import numpy as np
 from PySide6.QtCore import QSignalBlocker, Qt, QTimer, Signal
+from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QDoubleSpinBox, QGridLayout, QGroupBox, QHBoxLayout,
                                QHeaderView, QLabel, QListWidget, QListWidgetItem, QMessageBox, QPushButton,
                                QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 from .. import config
-from ..plotter.surface import (FLAT_WARNING_MM, Surface, SurfaceError, SurfacePoint, fit_plane, next_name,
-                               surface_to_dict, surfaces_from_settings)
+from ..plotter.surface import (FLAT_WARNING_MM, Surface, SurfaceError, SurfacePoint, next_name, surface_to_dict,
+                               surfaces_from_settings, with_ground)
 from .flow_layout import FlowLayout
 
 LOG = logging.getLogger(__name__)
@@ -25,6 +26,7 @@ STEPS_MM = (10.0, 1.0, -1.0, -10.0)
 
 class SurfaceTab(QWidget):
     changed = Signal()  # A surface, its points or the selection changed.
+    picked = Signal(object, object)  # The user chose (surface, point or None) in this tab.
 
     def __init__(self, window):
         super().__init__()
@@ -33,6 +35,15 @@ class SurfaceTab(QWidget):
         self.surfaces, problems = surfaces_from_settings(getattr(config, "SURFACES", None))
         for problem in problems:
             LOG.warning("Saved surface left out: %s", problem)
+        names = [(s, s.name) for s in self.surfaces]
+        self.surfaces = with_ground(self.surfaces, bool(getattr(config, "COLLISION_GROUND_CHECK", True)))
+        # A taught "Ground" that does not lie at Z 0 got another name: what was set to it follows.
+        self.renamed = {old: s.name for s, old in names if s.name != old}
+        self._reach_job = None  # (future, surface, cancel flag) of Generate reach line.
+        self._reach_percent = 0.0
+        self._reach_timer = QTimer(self)
+        self._reach_timer.setInterval(200)
+        self._reach_timer.timeout.connect(self._poll_reach)
         self._view_timer = QTimer(self)
         self._view_timer.setSingleShot(True)
         self._view_timer.setInterval(80)
@@ -40,7 +51,7 @@ class SurfaceTab(QWidget):
         v = QVBoxLayout(self)
         note = QLabel(self.tr("Flat surfaces to plot on: jog the calibrated pen tip onto the surface and store "
                               "at least 3 points, spread over the area. Execute stores the robot's pen tip, "
-                              "Simulate the target's."))
+                              "Simulate the target's. Ground (level, Z 0 mm) is always there."))
         note.setWordWrap(True)
         note.setStyleSheet("color:#777")
         v.addWidget(note)
@@ -48,7 +59,8 @@ class SurfaceTab(QWidget):
         v.addWidget(self._build_points())
         v.addWidget(self._build_jog())
         v.addStretch()
-        self._fill_list(getattr(config, "SURFACE_SELECTED", None))
+        selected = getattr(config, "SURFACE_SELECTED", None)
+        self._fill_list(self.renamed.get(selected, selected))
 
     # ----- Building -----
     def _build_surfaces(self):
@@ -78,6 +90,8 @@ class SurfaceTab(QWidget):
         grid.addWidget(self.fit_label, 3, 0, 1, 2)
         self.list.currentRowChanged.connect(self._surface_selected)
         self.list.itemChanged.connect(self._renamed)
+        self.list.itemClicked.connect(lambda *_: self.picked.emit(self.selected(), None))
+        QShortcut(QKeySequence.Delete, self.list, self.delete_surface, context=Qt.WidgetShortcut)
         self.add_surface_button.clicked.connect(self.add_surface)
         self.delete_surface_button.clicked.connect(self.delete_surface)
         self.surface_up_button.clicked.connect(lambda: self.move_surface(-1))
@@ -113,9 +127,17 @@ class SurfaceTab(QWidget):
         self.recompute_button = QPushButton(self.tr("Recompute from joints"))
         self.recompute_button.setToolTip(self.tr("After a new calibration or tool: put every point that was "
                                                  "stored from the pen tip where the pen tip is now at its joints."))
+        self.reach_button = QPushButton(self.tr("Generate reach line"))
+        self.reach_button.setToolTip(self.tr(
+            "Work out where the loaded tool's pen tip reaches the selected surface, the pen perpendicular to it, and "
+            "show it as a line in the 3D view. Takes some minutes in the background; press again to cancel. A guide "
+            "only: Generate toolpath checks every drawing."))
+        self.reach_label = QLabel()
+        self.reach_label.setWordWrap(True)
         buttons = FlowLayout()
         for button in (self.add_point_button, self.update_point_button, self.preview_point_button,
-                       self.delete_point_button, self.point_up_button, self.point_down_button, self.recompute_button):
+                       self.delete_point_button, self.point_up_button, self.point_down_button, self.recompute_button,
+                       self.reach_button):
             buttons.addWidget(button)
         grid.addLayout(buttons, 1, 0, 1, 2)
         self.add_point_button.clicked.connect(self.add_point_from_pen)
@@ -125,6 +147,10 @@ class SurfaceTab(QWidget):
         self.point_up_button.clicked.connect(lambda: self.move_point(-1))
         self.point_down_button.clicked.connect(lambda: self.move_point(1))
         self.recompute_button.clicked.connect(self.recompute_from_joints)
+        self.reach_button.clicked.connect(self.generate_reach_line)
+        grid.addWidget(self.reach_label, 2, 0, 1, 2)
+        self.table.cellClicked.connect(lambda *_: self.picked.emit(self.selected(), self.selected_point()))
+        QShortcut(QKeySequence.Delete, self.table, self.delete_point, context=Qt.WidgetShortcut)
         self.table.itemChanged.connect(self._point_renamed)
         self.table.itemSelectionChanged.connect(self.update_buttons)
         return box
@@ -163,7 +189,7 @@ class SurfaceTab(QWidget):
         if surface is None:
             return None, self.tr("no surface")
         try:
-            return fit_plane(surface.xyz(), surface.flip), None
+            return surface.plane(), None
         except SurfaceError as exc:
             return None, str(exc)
 
@@ -174,7 +200,8 @@ class SurfaceTab(QWidget):
                 self.list.clear()
                 for surface in self.surfaces:
                     item = QListWidgetItem(surface.name)
-                    item.setFlags(item.flags() | Qt.ItemIsEditable)
+                    if not surface.fixed:
+                        item.setFlags(item.flags() | Qt.ItemIsEditable)
                     self.list.addItem(item)
                 names = [s.name for s in self.surfaces]
                 row = names.index(select) if select in names else (0 if names else -1)
@@ -214,18 +241,61 @@ class SurfaceTab(QWidget):
         self._fill_list(name)
         self.window.message(f"{name} added: jog the pen tip onto it and add at least 3 points")
 
-    def delete_surface(self):
+    def add(self, surface):
+        """Add a ready surface, keeping the selection."""
+        self.surfaces.append(surface)
+        chosen = self.selected()
+        self._fill_list(chosen.name if chosen else surface.name)
+
+    def select(self, surface, point=None):
+        """Show `surface` (and its `point`) as the selected one (picked in the 3D view)."""
+        if surface in self.surfaces:
+            self.list.setCurrentRow(self.surfaces.index(surface))
+            if point in surface.points:
+                self.table.selectRow(surface.points.index(point))
+            else:
+                self.table.clearSelection()
+
+    def selected_point(self):
+        surface, row = self.selected(), self.selected_point_row()
+        return surface.points[row] if surface is not None and row is not None and row < len(surface.points) else None
+
+    def put_back(self, surface, row):
+        """Undo of a deleted surface (Ctrl+Z in the 3D view)."""
+        if surface.name in {s.name for s in self.surfaces}:
+            surface.name = next_name({s.name for s in self.surfaces}, surface.name + " ")
+        self.surfaces.insert(min(row, len(self.surfaces)), surface)
+        self._fill_list(surface.name)
+        self.window.message(f"{surface.name} is back")
+        return True
+
+    def put_point_back(self, surface, point, row):
+        if surface not in self.surfaces:
+            return False
+        surface.points.insert(min(row, len(surface.points)), point)
+        self.select(surface)
+        self._fill_table()
+        self.table.selectRow(surface.points.index(point))
+        self.window.message(f"{surface.name}: point {point.name} is back")
+        self._changed()
+        return True
+
+    def delete_surface(self, ask=True):
         surface = self.selected()
         if surface is None:
             return
-        if surface.points and QMessageBox.question(
+        if surface.fixed:
+            self.window.message(f"{surface.name} is always there: it can't be deleted", logging.WARNING)
+            return
+        if ask and surface.points and QMessageBox.question(
                 self, self.tr("Delete surface"),
                 self.tr("Delete {0} and its {1} points?").format(surface.name, len(surface.points))) != QMessageBox.Yes:
             return
         row = self.surfaces.index(surface)
         self.surfaces.remove(surface)
+        self.window.deleted(lambda: self.put_back(surface, row))
         self._fill_list(self.surfaces[min(row, len(self.surfaces) - 1)].name if self.surfaces else None)
-        self.window.message(f"{surface.name} deleted")
+        self.window.message(f"{surface.name} deleted; Ctrl+Z in the 3D view brings it back")
 
     def move_surface(self, step):
         surface = self.selected()
@@ -240,6 +310,7 @@ class SurfaceTab(QWidget):
         surface = self.selected()
         if surface is not None:
             surface.flip = bool(on)
+            surface.reach = None
             self._changed()
 
     # ----- Points -----
@@ -314,7 +385,7 @@ class SurfaceTab(QWidget):
 
     def add_point_from_pen(self):
         surface = self.selected()
-        if surface is None:
+        if surface is None or surface.fixed:
             self.add_surface()
             surface = self.selected()
         tip = self._pen_tip_or_say("Add point")
@@ -353,7 +424,8 @@ class SurfaceTab(QWidget):
         self.table.removeRow(row)
         if self.table.rowCount():
             self.table.selectRow(min(row, self.table.rowCount() - 1))
-        self.window.message(f"{surface.name}: point {point.name} deleted")
+        self.window.deleted(lambda: self.put_point_back(surface, point, row))
+        self.window.message(f"{surface.name}: point {point.name} deleted; Ctrl+Z in the 3D view brings it back")
         self._changed()
 
     def move_point(self, step):
@@ -402,6 +474,74 @@ class SurfaceTab(QWidget):
             return
         self.window.jog_pen_tip(plane.normal * step_mm, f"Jog {step_mm:+g} mm along the normal")
 
+    # ----- Reach line -----
+    def reach_line(self, surface):
+        """(N, 3) mm of the surface's reach line, or None without one for the loaded tool and this plane."""
+        reach = surface.reach if surface is not None else None
+        plane = self.plane(surface)[0] if reach else None
+        if plane is None or reach.get("tool") != self.window.tool_tab.tool.name:
+            return None
+        line = np.array(reach["line"], float)
+        return line if np.abs((line - plane.centre) @ plane.normal).max() < 1.0 else None  # The points moved.
+
+    def generate_reach_line(self):
+        """Work the selected surface's reach line out in the background; a second press cancels."""
+        from concurrent.futures import ThreadPoolExecutor
+        from ..plotter.reach_map import surface_reach
+        window, surface = self.window, self.selected()
+        if self._reach_job is not None:
+            self._reach_job[2]["stop"] = True
+            return
+        plane, why = self.plane(surface)
+        if plane is None or window.tool_tab.tool.folder is None:
+            window.message(f"Generate reach line: {why or 'no tool is loaded (Tool tab)'}", logging.WARNING)
+            return
+        checker = window.collision_checker()
+        if checker is None:
+            window.message("Generate reach line: the self-collision guard is not available", logging.WARNING)
+            return
+        stop = {"stop": False}
+        self._reach_percent = 0.0
+        pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="surface-reach")
+        future = pool.submit(surface_reach, window.robot_view.model, checker,
+                             np.asarray(window.robot_view.tool_offset, float).copy(),
+                             window.plotter.pen_axis.currentData(), plane, dict(config.JOINT_LIMITS),
+                             cancelled=lambda: stop["stop"],
+                             progress=lambda percent: setattr(self, "_reach_percent", percent))
+        pool.shutdown(wait=False)
+        self._reach_job = (future, surface, stop, window.tool_tab.tool.name)
+        self._reach_timer.start()
+        self._poll_reach()
+
+    def _poll_reach(self):
+        from datetime import datetime
+        from ..plotter.reach import Cancelled
+        if self._reach_job is None:
+            self._reach_timer.stop()
+            return
+        future, surface, stop, tool = self._reach_job
+        if not future.done():
+            self.reach_button.setText(self.tr("Cancel reach line ({0:.0f} %)").format(self._reach_percent))
+            return
+        self._reach_job = None
+        self._reach_timer.stop()
+        self.reach_button.setText(self.tr("Generate reach line"))
+        try:
+            line = future.result()
+        except Cancelled:
+            self.window.message("Reach line cancelled")
+        except Exception as exc:  # Shown to the user.
+            self.window.message(f"Reach line of {surface.name} failed: {exc}", logging.WARNING)
+        else:
+            surface.reach = {"tool": tool, "generated": datetime.now().strftime("%Y-%m-%d %H:%M"),
+                             "line": np.round(line, 2).tolist()}
+            self.window.message(f"Reach line of {surface.name} ready ({tool})")
+        self._changed()
+
+    def shutdown(self):
+        if self._reach_job is not None:
+            self._reach_job[2]["stop"] = True
+
     # ----- State -----
     def _changed(self):
         self._show_fit()
@@ -421,6 +561,9 @@ class SurfaceTab(QWidget):
             self.fit_label.setText(self.tr("Not a plane yet: {0}.").format(why))
             return
         n = plane.normal
+        if surface.fixed:
+            self.fit_label.setText(self.tr("Level at Z 0 mm of the robot. Always there; it has no points."))
+            return
         text = self.tr("Plane through {0} points: tilt {1:.1f}°, normal ({2:.3f}, {3:.3f}, {4:.3f}); "
                        "flatness {5:.2f} mm (largest point distance from the plane).").format(
             len(surface.points), plane.tilt_deg, *n, plane.flatness_mm)
@@ -436,23 +579,40 @@ class SurfaceTab(QWidget):
         for button in (self.update_point_button, self.preview_point_button, self.delete_point_button,
                        self.point_up_button, self.point_down_button):
             button.setEnabled(has_point)
-        for button in (self.delete_surface_button, self.surface_up_button, self.surface_down_button, self.flip):
+        taught = surface is not None and not surface.fixed
+        for button in (self.delete_surface_button, self.flip):
+            button.setEnabled(taught)
+        for button in (self.surface_up_button, self.surface_down_button):
             button.setEnabled(surface is not None)
         self.recompute_button.setEnabled(surface is not None and any(p.joints is not None for p in surface.points))
         plane_ok = self.plane()[0] is not None
         for button in self.jog_buttons:
             button.setEnabled(plane_ok)
+        self.reach_button.setEnabled(self._reach_job is not None or plane_ok)
+        reach = surface.reach if surface is not None else None
+        if reach is None:
+            text = self.tr("No reach line for this surface yet.")
+        elif self.reach_line(surface) is None:
+            text = self.tr("The reach line was made for {0} or before the points changed: generate it again.").format(
+                reach.get("tool", "?"))
+        else:
+            text = self.tr("Reach line of {0} ({1}).").format(reach["tool"], reach.get("generated", "?"))
+        self.reach_label.setText(text)
 
     def view_data(self):
-        """For the 3D view: [(outline mm or None, points mm, names, selected, centre, normal)]."""
+        """For the 3D view: one dict per surface."""
         chosen = self.selected()
         result = []
         for surface in self.surfaces:
             plane, _ = self.plane(surface)
             points = surface.xyz()
-            outline = plane.outline(points) if plane is not None else None
-            result.append((outline, points, [p.name for p in surface.points], surface is chosen,
-                           None if plane is None else plane.centre, None if plane is None else plane.normal))
+            result.append({"surface": surface, "name": surface.name, "selected": surface is chosen,
+                           "visible": surface.visible, "points": points, "items": list(surface.points), "names": [p.name for p in surface.points],
+                           "outline": plane.outline(points) if plane is not None and len(points) else None,
+                           "disc": plane.disc() if plane is not None else None,
+                           "centre": None if plane is None else plane.centre,
+                           "normal": None if plane is None else plane.normal,
+                           "reach": self.reach_line(surface)})
         return result
 
     def settings(self):

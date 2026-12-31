@@ -195,6 +195,29 @@ class PlannerTests(unittest.TestCase):
         self.assertTrue(len(turning))
         self.assertFalse(track.down[turning].any())
 
+    def test_one_angle_per_line_draws_the_whole_drawing(self):
+        paths = [line((280, y, 0), (320, y + 15, 0)) for y in (-40, 0, 40)]
+        solution, track = self.solve(paths, turn_up=True)
+        self.assertEqual(sorted(piece["line"] for piece in solution.plan["pieces"]), [0, 1, 2])
+        self.assertAlmostEqual(solution.plan["drawn_mm"], solution.plan["total_mm"])
+        self.assertFalse(np.abs(np.diff(track.pen_angle)).any())  # No line needs another angle.
+
+    def test_only_the_line_that_needs_it_takes_another_angle(self):
+        planner = self.planner([line((280, y, 0), (320, y + 15, 0)) for y in (-40, 0, 40)])
+        free = planner.line_plan()["pieces"]
+        angle = next(piece["angles"][0][1] for piece in free if piece["line"] == 1)
+        away = np.abs((planner.angles - angle + 180) % 360 - 180)
+        planner.lines[0].blocked[:, away > 2.0] = planner.lines[2].blocked[:, away > 2.0] = True
+        planner.lines[1].blocked[:, away < 12.0] = True
+        pieces = planner.line_plan()["pieces"]
+        by_line = {piece["line"]: piece["angles"] for piece in pieces}
+        self.assertEqual(by_line[0], by_line[2])
+        self.assertAlmostEqual(abs(by_line[1][0][1] - by_line[0][0][1]), 15.0)
+        turned = next(piece for piece in pieces if piece["line"] == 1 or piece["travel"])
+        self.assertTrue(turned["travel"] or pieces[0]["line"] == 1)
+        planner.lines[1].blocked[:] = True  # No angle draws it: plan() must look for its parts.
+        self.assertIsNone(planner.line_plan())
+
     def test_turning_only_while_drawing_keeps_the_angle_in_the_air(self):
         paths = [line((330, -330, 0), (330, -30, 0)), line((330, 30, 0), (330, 330, 0))]
         _, track = self.solve(paths, OFF_J6, turn_drawing=True)

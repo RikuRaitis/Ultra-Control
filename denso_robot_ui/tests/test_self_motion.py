@@ -262,7 +262,7 @@ class SelfMotionWindowTests(unittest.TestCase):
         with patch.object(config, "POINTS", [], create=True), \
                 patch.object(config, "VIEW_ITEMS", default_styles(), create=True), \
                 patch.object(config, "TOOL_PATH", str(make_test_tool(tcp_mm=list(OFFSET * 1000)))), \
-                patch.object(config, "SELF_MOTION_ORIENTATION", None, create=True), \
+                patch.object(config, "SELF_MOTION_ORIENTATION", 1, create=True), \
                 patch.object(config, "SELF_MOTION_TILT_LIMIT_DEG", sm.DEFAULT_TILT_LIMIT_DEG, create=True):
             self.client = MockRobotClient()
             self.window = UltraWindow(self.client, mock=True)
@@ -301,16 +301,13 @@ class SelfMotionWindowTests(unittest.TestCase):
         self.assertEqual((tab.tilt.minimum(), tab.tilt.maximum()), (0, 90))
         self.assertIn(tab.start_button, window.move_buttons())
 
-    def test_orientation_defaults_to_the_jog_tab_unless_it_is_free(self):
+    def test_orientation_defaults_to_the_tools_axis(self):
         window = self.window
-        window.axis_down.setCurrentIndex(3)  # Tool Y down.
-        with patch.object(config, "SELF_MOTION_ORIENTATION", None, create=True):
-            tab = type(self.tab)(window)
-            self.assertEqual(tab.orientation.currentText(), "Tool Y down")
-        window.axis_down.setCurrentIndex(0)  # Free.
-        with patch.object(config, "SELF_MOTION_ORIENTATION", None, create=True):
-            tab = type(self.tab)(window)
-            self.assertEqual(tab.orientation.currentText(), "Tool Z down")
+        for axis, text in ((1, "Tool Y down"), (2, "Tool Z down")):
+            window.tool_axis = lambda axis=axis: axis
+            with patch.object(config, "SELF_MOTION_ORIENTATION", None, create=True):
+                tab = type(self.tab)(window)
+                self.assertEqual(tab.orientation.currentText(), text)
 
     def test_free_disables_the_tilt_limit_and_is_saved(self):
         tab = self.tab

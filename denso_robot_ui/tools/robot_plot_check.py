@@ -322,9 +322,9 @@ def main():
                        (plotter.pen_change_blend, args.blend_pen_changes),
                        (plotter.return_to_start, True),
                        (plotter.skip_unreachable, args.skip_unreachable), (plotter.change_config, args.change_config),
-                       (window.self_collision_guard, True),
-                       (window.ground_check, True)):
+                       (window.self_collision_guard, True)):
         box.setChecked(value)
+    window.check_surface("Ground", True)
     plotter.sharp_corner.setValue(40)
     if args.high_path_accuracy:
         window.high_path_accuracy.setChecked(args.high_path_accuracy == "on")
@@ -352,9 +352,9 @@ def main():
     if top > plotter.speed_top_percent():  # Limits' limit (20%): off for this run only.
         plotter.speed_limit.setChecked(False)
         say(f"speed limit off for this check: a run asks for {top:g}%")
-    paper = plotter.place_spins["z"].value()
+    paper = plotter.frame().z
     plotter.load_file(str(Path(args.drawing)), quiet=True)
-    plotter.place_spins["z"].setValue(paper + args.lift)
+    plotter.surface_lift_mm = args.lift  # Out along the surface's normal.
     if args.at:
         for key, value in zip(("x", "y", "rz"), args.at.split(",")):
             plotter.place_spins[key].setValue(float(value))

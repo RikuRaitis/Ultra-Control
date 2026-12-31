@@ -7,12 +7,13 @@ import logging
 import time
 
 import numpy as np
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QTimer, Qt
 from PySide6.QtWidgets import QDialog, QLabel, QMessageBox, QTableWidget, QTableWidgetItem, QVBoxLayout
 
 from .. import config
 from ..logging_setup import LOG_DIR
 from ..plotter.recording import recording_folder, save_recording
+from ..plotter.resume import CannotContinue, last_drawing_move, resume_moves, start_at
 from ..plotter.solve import check_track_collisions
 from ..plotter.start_path import NoSafeStart, start_moves
 from ..plotter.timing import accel_mm_s2, accel_percent, speed_mm_s, speed_percent
@@ -68,10 +69,10 @@ class PlotRunMixin:
         self.stop_simulation()
         window = self.window
         previous = [spin.value() for spin in window.joint_spins]
-        start = self.robot_moves(self.solution, previous)[0]
         try:  # The same way as on the robot: up, across at a safe height, down.
+            start = self._from_start_move(self.robot_moves(self.solution, previous))[0]
             legs = self._start_legs(previous, start)
-        except NoSafeStart as exc:
+        except (CannotContinue, NoSafeStart) as exc:
             window.message(f"No safe way to the start position: {exc}")
             return
         if window._preview_move is not None:
@@ -159,6 +160,51 @@ class PlotRunMixin:
         draw, travel, accel = self.speeds_mm_s()
         return speed_percent(draw), speed_percent(travel), accel_percent(accel) if accel else 0
 
+    # ----- Start from move (user, 2026-12-31) -----
+    def _from_start_move(self, moves):
+        """start_at() for the toolpath's `moves` and the Start from move field."""
+        return start_at(self.view.model, self.view.tool_offset, self.track, moves, self.start_move.value(),
+                        self.frame().normal(), max(self.travel_lift.value(), 1.0), dict(config.JOINT_LIMITS))
+
+    def _start_waypoint(self):
+        """The track waypoint where the plot starts (0: the whole plot)."""
+        moves, number = self._start_moves, self.start_move.value()
+        return moves[number - 1].point_index if moves and 1 < number < len(moves) else 0
+
+    def _start_time_s(self):
+        """Planned time (s) of the whole plot that Start from move leaves out."""
+        timeline, waypoint = self.timeline, self._start_waypoint()
+        if timeline is None or waypoint == 0:
+            return 0.0
+        at = int(np.searchsorted(timeline.index, waypoint + 1e-9, side="right")) - 1
+        return float(timeline.times[max(at, 0)])
+
+    def set_start_moves(self, moves):
+        """The toolpath's moves (None: no toolpath): the field's range; another toolpath starts at 0."""
+        self._start_moves = moves
+        self.start_move.setMaximum(last_drawing_move(self.track, moves) if moves else 0)
+        if not moves:
+            self.start_move.setValue(0)
+        for holder in getattr(self, "spin_sliders", ()):
+            if holder.spin is self.start_move:
+                holder.refresh()
+        self.show_start_move()
+
+    def show_start_move(self, *_):
+        """What Start from move means, under the slider, and its place in the 3D view (yellow)."""
+        moves, number, waypoint = self._start_moves, self.start_move.value(), self._start_waypoint()
+        self.start_move.setEnabled(bool(moves))
+        self.view.set_plotter_layer("start_from", self.track.points[[waypoint]] if waypoint else None)
+        if not moves:
+            text = self.tr("Generate a toolpath first.")
+        elif not waypoint:
+            text = self.tr("The whole plot: moves 0–{0}.").format(self.start_move.maximum())
+        else:
+            left = round(self.timeline.total_s - self._start_time_s()) if self.timeline is not None else 0
+            text = self.tr("Starts at {0}; about {1}:{2:02d} min left of the plot. The lines before it are not drawn.").format(
+                moves[number].label, left // 60, left % 60)
+        self.start_info.setText(text)
+
     def _start_legs(self, from_joints, start, last_label="start position"):
         """Moves from `from_joints` to the start move `start`: straight up, across at a safe
         height, straight down (plotter/start_path.py), so the pen never sweeps below the
@@ -182,9 +228,16 @@ class PlotRunMixin:
         With `from_joints` (the arm's pose) the way to the start goes up, across and down;
         the return to the start always does. Raises NoSafeStart."""
         planned = self.robot_moves(self.solution, from_joints)
-        start, rest = planned[0], planned[1:]
+        try:
+            start, rest, first = self._from_start_move(planned)
+        except CannotContinue as exc:
+            raise NoSafeStart(str(exc)) from exc
+        home = planned[0]  # Return to start goes to the drawing's own start.
         lead = [start] if from_joints is None else self._start_legs(from_joints, start)
-        self._plan_lead = len(lead)  # Run move lead + k - 1 is the plot's move k (plot_durations).
+        self._plan_back = 0  # Its last moves that return to the start.
+        self._plan_lead = len(lead)
+        # Run move _plan_offset + k is the plot's move k (plot_durations).
+        self._plan_offset = len(lead) + len(rest) - len(planned)
         if start_only:
             moves = lead
             for move in moves:
@@ -192,23 +245,26 @@ class PlotRunMixin:
         else:
             moves = lead + rest
             if self.return_to_start.isChecked() and \
-                    np.abs(np.subtract(start.joints, moves[-1].joints)).max() >= MIN_MOVE_DEG:
+                    np.abs(np.subtract(home.joints, moves[-1].joints)).max() >= MIN_MOVE_DEG:
                 # Back to the start pose (safe height above the first line) after the final lift.
-                # Its path is not in the precheck, so the worker checks it for self-collision.
+                # Its path is not in the precheck, so the worker checks it for self-collision (_start_run).
                 moves[-1].blend = moves[-1].ahead = False
                 end = moves[-1]
-                back = self._start_legs(end.joints, start, "return to start")
+                back = self._start_legs(end.joints, home, "return to start")
                 for move in back:
                     move.point_index = end.point_index
                 moves += back
+                self._plan_back = len(back)
+        return moves, *self._shares(moves)
+
+    def _shares(self, moves):
+        """(each move's % of the external speed, or None with one speed; the external speed)."""
         draw, travel, _ = self.speed_percents()
         speed = max(draw, travel)
         if draw == travel:
-            shares = None
-        else:
-            shares = [None if move.path == "joint" else round((draw if move.drawing else travel) / speed * 100, 3)
-                      for move in moves]
-        return moves, shares, speed
+            return None, speed
+        return [None if move.path == "joint" else round((draw if move.drawing else travel) / speed * 100, 3)
+                for move in moves], speed
 
     def plot_durations(self, moves):
         """Planned duration (s) of each move of a run_plan() just made, from the plot's
@@ -216,10 +272,10 @@ class PlotRunMixin:
         durations = [None] * len(moves)
         if self.timeline is None or not self.timeline.durations:
             return durations
-        lead = getattr(self, "_plan_lead", 1)
+        offset, lead = getattr(self, "_plan_offset", 0), getattr(self, "_plan_lead", 1)
         for number, duration in enumerate(self.timeline.durations[1:], 1):
-            if lead + number - 1 < len(moves):
-                durations[lead + number - 1] = duration
+            if lead <= offset + number < len(moves):
+                durations[offset + number] = duration
         return durations
 
     def show_commands(self):
@@ -316,34 +372,169 @@ class PlotRunMixin:
         except NoSafeStart as exc:
             self.window.message(f"No safe way to the start position: {exc}")
             return
+        durations = None if start_only else self.plot_durations(moves)
         self.stop_simulation()
         self.view.clear_plotter_layers("sim_trail", "sim_pen", "actual_trail")
         self.actual_trail = []
+        self._drawn_from = self._start_waypoint()
+        if self._drawn_from:
+            self.window.message(f"Start from move {self.start_move.value()} of {self.start_move.maximum()}: "
+                                f"{self._start_moves[self.start_move.value()].label}")
+        self._start_run(PLOT_KINDS[1] if start_only else PLOT_KINDS[0], moves, shares, speed, durations,
+                        self._plan_lead, self._plan_back)
+
+    def _start_run(self, kind, moves, shares, speed, durations, lead, back):
+        """Send a run's moves; the first `lead` are the way to the start, the last `back` the return
+        to it. Generate's collision check covers only the moves between: the worker checks these as
+        it sends them (2026-12-31: before, it checked only the first)."""
+        plot = kind == PLOT_KINDS[0]
         self._run_moves = moves
-        kind = PLOT_KINDS[1] if start_only else PLOT_KINDS[0]
+        self._run_index = 0
+        self.interrupted = None
         self.track_status.setStyleSheet("")
         if not self.window.start_moves(kind, [m.label for m in moves], [m.joints for m in moves],
                                 [m.path for m in moves], self.track_status, self._robot_move_sent,
                                 blends=[m.blend for m in moves], aheads=[m.ahead for m in moves], vias=[m.points if m.path == "spline" else m.via for m in moves],
-                                prechecked=self.solution.collision_checked, trust_motion_complete=True,
+                                prechecked=[lead <= k < len(moves) - back for k in range(len(moves))]
+                                if self.solution.collision_checked else False, trust_motion_complete=True,
                                 speed=speed, acceleration=self.speed_percents()[2], shares=shares,
-                                durations=None if start_only else self.plot_durations(moves)):
-            return  # Rejected (the window says why): no progress, no recording.
+                                durations=durations):
+            return False  # Rejected (the window says why): no progress, no recording.
+        self._run = {"moves": moves, "lead": lead, "back": back, "durations": durations, "speeds": self.speeds_mm_s(),
+                     "wrist": getattr(self, "_wrist_offsets", (False, 0.0, 0.0)), "offset": np.array(self.view.tool_offset)}
         self._plot_started = time.monotonic()
-        self._start_progress(None if start_only else moves)
+        self._start_progress(moves if plot else None)
         self._recording = None
         worker = getattr(self.window, "worker", None)
         live = not getattr(self.window, "mock", True)
-        if not start_only and live and worker is not None and hasattr(worker, "start_recording"):
+        if plot and live and worker is not None and hasattr(worker, "start_recording"):
             worker.start_recording()  # Feedback of every real plot is saved for robot tests.
             self._recording = (self._plot_started, moves, shares, speed)
+        return True
+
+    # ----- Continue after an error or a pause (user, 2026-12-31) -----
+    CONTINUE_WAIT_S = 40.0  # Connect, RobSlave and motors must be ready within this.
+    CONTINUE_FRESH_S = 0.5  # The first look at the robot's state comes this late: feedback from before the error
+    #                         may still be on its way and show the robot ready.
+
+    def continue_plot(self):
+        """Go on with the plot that was paused or stopped on an error: connect again if needed, start RobSlave, turn
+        the motors on, then plot from where the pen is. The error is cleared on the pendant first."""
+        if self.interrupted is None or self.continuing:
+            return
+        window = self.window
+        self.continuing = time.monotonic()
+        self.track_status.setStyleSheet("")
+        window.message("Continue: getting the robot ready (connection, RobSlave, motors)")
+        QTimer.singleShot(round(self.CONTINUE_FRESH_S * 1000), self._continue_look)
+
+    def _continue_look(self):
+        self._states_before = self.window.states_seen  # Only a sample that comes after this counts.
+        self._continue_enable()
+
+    def _robot_ready(self):
+        """Ready by feedback read after Continue was pressed: an old sample still says "ready" right
+        after an error, for as long as no new one has come (test on a loaded PC, 2026-12-31)."""
+        return self.window._can_run and self.window.states_seen > self._states_before
+
+    def _continue_enable(self):
+        if self.continuing and self.window.state == "Connected" and self.window.states_seen <= self._states_before \
+                and time.monotonic() - self.continuing < 3.0:
+            QTimer.singleShot(50, self._continue_enable)  # No new feedback yet.
+            return
+        if self.continuing and self.interrupted is not None and self.window.execute_mode.isChecked() \
+                and not self.window.closing and not self._robot_ready():
+            self.window.enable_robot()
+        self._continue_when_ready()
+
+    def _continue_when_ready(self):
+        window, started = self.window, self.continuing
+        if not started:
+            return  # Stopped meanwhile.
+        waited = time.monotonic() - started
+        if self.interrupted is None or window.closing or not window.execute_mode.isChecked():
+            self.continuing = None
+        elif self._robot_ready():
+            self.continuing = None
+            self._resume()
+        elif waited > self.CONTINUE_WAIT_S or (window._robot_step is None and waited > 3.0):
+            self.continuing = None
+            window.message(f"Continue: the robot is not ready ({', '.join(window._robot_problems()) or 'no reason given'}). "
+                           "Clear the error on the pendant, then press Continue again", logging.WARNING)
+        else:
+            QTimer.singleShot(200, self._continue_when_ready)
+            return
+        window._update_controls()
+
+    def forget_interrupted(self):
+        """Stop chosen instead of Continue (or while it gets the robot ready)."""
+        self.continuing = None
+        self.interrupted = None
+        self.window.message("Plot ended: it won't be continued")
+        self.window._update_controls()
+
+    def _tip_mm(self, joints):
+        return self.view.model.tcp_pose({f"joint{i}": float(v) for i, v in enumerate(joints[:6], 1)},
+                                        self.view.tool_offset)[:3, 3] * 1000.0
+
+    def _resume(self):
+        """Send what is left of the interrupted plot, from the arm's pose."""
+        run, window = self.interrupted, self.window
+        arm, frame = self._arm_joints(), self.frame()
+        if np.abs(run["offset"] - np.asarray(self.view.tool_offset)).max() > 1e-6:
+            window.message("Continue: the tool changed since the plot stopped; plot again from the start", logging.WARNING)
+            return
+        normal = frame.normal()
+        height = float(normal @ [frame.x, frame.y, frame.z])
+        flip, j4_offset, j6_offset = run["wrist"]
+        joints = np.array(self.solution.joints, float)
+        joints[:, 3] += j4_offset
+        joints[:, 4] *= -1.0 if flip else 1.0
+        joints[:, 5] += j6_offset
+
+        def left(tip):
+            return resume_moves(self.view.model, self.view.tool_offset, self.track, joints, run["moves"], run["index"],
+                                run["lead"], tip, normal, height, max(self.travel_lift.value(), 1.0), dict(config.JOINT_LIMITS))
+        try:
+            rest = left(self._tip_mm(arm))
+            if rest is not None and not rest.on_line and run["tip"] is not None:
+                rest = left(run["tip"])  # The arm was moved away meanwhile: where it stopped.
+            if rest is None:  # It stopped on the way to the start: nothing is drawn yet.
+                self.run_on_robot()
+                return
+            legs = self._start_legs(arm, RobotMove(rest.entry, "joint", "", rest.entry_index), "above the line")
+        except (CannotContinue, NoSafeStart) as exc:
+            window.message(f"Continue: {exc}", logging.WARNING)
+            return
+        moves = legs + rest.moves
+        shares, speed = self._shares(moves)
+        durations = None
+        if run["durations"] is not None and run["speeds"] == self.speeds_mm_s():
+            kept = run["durations"][rest.skipped:]
+            durations = [None] * (len(moves) - len(kept)) + list(kept)
+        self._wrist_offsets = run["wrist"]
+        if self._start_run(PLOT_KINDS[0], moves, shares, speed, durations, len(legs), min(run["back"], len(rest.moves))):
+            self._run["before"] = run
+            window.message(f"Plot continues at {rest.moves[0].label}, {len(rest.moves)} moves left")
+        else:
+            self.interrupted = run
 
     def record_actual(self, joints):
         """Feedback while plotting: extend the pen tip's actual track."""
-        if not self.plotting:
+        run = self.interrupted
+        coasting = not self.plotting and run is not None and run.get("coasting")
+        if not self.plotting and not coasting:
             return
         names = (f"joint{i}" for i in range(1, 7))
         tip = self.view.model.tcp_pose(dict(zip(names, joints[:6])), self.view.tool_offset)[:3, 3] * 1000.0
+        if coasting:  # Paused: where the pen really comes to rest.
+            window, motion = self.window, self.window.snapshot.motion if self.window.snapshot else None
+            if window._last_move is not None or window.sequence is not None:
+                run["coasting"] = False  # The user moves the arm: the place stays as it was.
+                return
+            run["tip"] = tip
+            # The first samples can be from just before a move that was on its way started: "not moving".
+            run["coasting"] = bool(motion and motion.moving) or time.monotonic() - run["paused_at"] < 1.0
         if self.actual_trail and np.linalg.norm(tip - self.actual_trail[-1]) < 0.05:
             return
         self.actual_trail.append(tip)
@@ -368,10 +559,22 @@ class PlotRunMixin:
             self._save_recording(text)
         self._plot_started = None
         self._start_progress(None)
+        paused = text.endswith(" paused")
+        if (problem or paused) and kind == PLOT_KINDS[0] and self.track is not None:
+            # A continued plot that stopped again on its way back to the line: as it was before.
+            self.interrupted = self._run["before"] if "before" in self._run and self._run_index < self._run["lead"] \
+                else {**self._run, "index": self._run_index, "tip": self.actual_trail[-1] if self.actual_trail else None}
+            # A pause: the arm still slows down, so record_actual notes where it stops (not on the way back
+            # to the line: there the place noted before stays).
+            self.interrupted.update(paused=paused, paused_at=time.monotonic(), coasting=paused and self.interrupted["index"] == self._run_index
+                                    and self.interrupted["moves"] is self._run["moves"])
         self.track_status.setStyleSheet("color: #e45b4a; font-weight: bold" if problem else "")
         if problem:
             box = QMessageBox(QMessageBox.Warning, kind, text, QMessageBox.Ok, self)
-            box.setInformativeText("The robot stopped. Check the message, then start again.")
+            box.setInformativeText(
+                "The robot stopped. Check the message and clear the error on the pendant. Then use the button at the bottom "
+                "right of the Plotter tab: Stop ends the plot; Continue (its small arrow) goes on from where the pen stopped."
+                if self.interrupted is not None else "The robot stopped. Check the message, then start again.")
             box.setModal(False)
             box.open()
             self._stop_box = box
@@ -416,6 +619,7 @@ class PlotRunMixin:
                 "sharp_corner_deg": self.sharp_corner.value(),
                 "split_curve_deg": self.split_curve.value(),
                 "placement": self.frame().as_dict(),  # The paper plane; each object's own above.
+                "start_from_move": self.start_move.value(),
                 "pen_angle_deg": getattr(self.solution, "pen_angle_deg", None),
                 "moves": [{"label": m.label, "path": m.path, "blend": bool(m.blend), "pass": pass_text(m.blend),
                            "share": None if shares is None else shares[i]} for i, m in enumerate(moves)],
@@ -428,6 +632,7 @@ class PlotRunMixin:
 
     def _robot_move_sent(self, index):
         """Draw the lines finished so far while the robot runs the track."""
+        self._run_index = index
         if self._progress_plan is not None:
             # The progress timer (4 Hz) shows it: a progress repaint over the 3D view per move took
             # about 18 ms on the main thread (2026-12-17).
@@ -449,7 +654,6 @@ class PlotRunMixin:
             return
         reached = np.searchsorted(timeline.index, [m.point_index - 1e-9 for m in moves])
         ends = np.asarray(timeline.times, float)[np.minimum(reached, len(timeline.times) - 1)]
-        ends[0] = 0.0
         ends = np.maximum.accumulate(ends)  # The return to start ends with the plot.
         self._progress_plan = (ends, float(timeline.total_s))
         self._progress_move = (0, time.monotonic())
@@ -464,7 +668,7 @@ class PlotRunMixin:
         ends, total = self._progress_plan
         index, started = self._progress_move
         index = min(index, len(ends) - 1)
-        begin = ends[index - 1] if index > 0 else 0.0
+        begin = ends[index - 1] if index > 0 else ends[0]  # Start from move: not from 0.
         reached = min(begin + time.monotonic() - started, ends[index], total)
         self.progress.set_progress(self.tr("Plot"), reached / max(total, 1e-9), total - reached, self._moves_sent())
 
@@ -477,7 +681,7 @@ class PlotRunMixin:
 
     def _drawn_until(self, at, pen=None):
         """Pen-down polylines of the track as drawn, up to fractional waypoint index `at`."""
-        shown = self.display_index <= at + 1e-9
+        shown = (self.display_index <= at + 1e-9) & (self.display_index >= self._drawn_from - 1e-9)
         points, index = self.display[shown], self.display_index[shown]
         if pen is not None:
             points, index = np.vstack([points, pen]), np.append(index, at)
