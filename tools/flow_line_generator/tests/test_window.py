@@ -15,6 +15,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from flow_line_generator import svg
+from flow_line_generator.presets import PRESET_GROUPS, PRESETS
 from flow_line_generator.settings import MODIFIER_TYPES
 from flow_line_generator.window import Window
 
@@ -196,6 +197,15 @@ class WindowTests(unittest.TestCase):
         window.undo()
         window.undo()
         self.assertEqual(window.text_fields["name"].text(), "")
+
+    def test_every_preset_is_in_the_list_under_a_heading(self):
+        box = self.window.preset_box
+        items = [box.model().item(n) for n in range(1, box.count())]
+        self.assertEqual([i.text() for i in items if i.isEnabled()], list(PRESETS))
+        self.assertEqual([i.text() for i in items if not i.isEnabled()], list(PRESET_GROUPS))
+        before = self.window.art.to_json()
+        self.window._preset_chosen(box.findText("Nature"))
+        self.assertEqual(self.window.art.to_json(), before)
 
     def test_every_setting_is_in_the_window(self):
         window = self.window

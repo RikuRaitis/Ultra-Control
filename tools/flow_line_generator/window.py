@@ -17,7 +17,7 @@ from .generator import effort, generate
 from .lettering import missing
 from .modifiers import scatter
 from .page_view import PageView
-from .presets import KEPT, PRESETS, surprise
+from .presets import KEPT, PRESET_GROUPS, PRESETS, surprise
 from .settings import (CHOICES, GENERATOR_VERSION, LAYER_KEYS, MAX_MODIFIERS, MAX_SEED, MODIFIER_TYPES, SLIDERS, TEXTS,
                        Artwork, Modifier, SettingsError)
 
@@ -115,7 +115,11 @@ class Window(QMainWindow):
         self.preset_box = QuietCombo()
         self.preset_box.setAccessibleName("Preset")
         self.preset_box.addItem("Choose…")
-        self.preset_box.addItems(list(PRESETS))
+        for group, presets in PRESET_GROUPS.items():
+            self.preset_box.addItem(group)  # A heading: can't be chosen.
+            self.preset_box.model().item(self.preset_box.count() - 1).setEnabled(False)
+            self.preset_box.addItems([*presets])
+        self.preset_box.setMaxVisibleItems(self.preset_box.count())
         self.preset_box.setToolTip("Replaces all settings and modifiers, but not the name and the artist. "
                                    "Undo brings them back.")
         self.preset_box.activated.connect(self._preset_chosen)
@@ -494,7 +498,7 @@ class Window(QMainWindow):
         self.changed()
 
     def _preset_chosen(self, index):
-        if index > 0:
+        if self.preset_box.itemText(index) in PRESETS:
             art = PRESETS[self.preset_box.itemText(index)]()
             for key in KEPT:
                 art.set(key, self.art[key])

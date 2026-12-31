@@ -60,7 +60,7 @@ def curves(line):
         p0, p3 = line[i], line[j]
         p1, p2 = p0 + h * slope[i], p3 - h * slope[j]
         worst = np.zeros(len(todo))
-        for part in (0.25, 0.5, 0.75):
+        for part in np.arange(1, LONGEST_CURVE) / LONGEST_CURVE:
             at = i + np.rint((j - i) * part).astype(int)
             t = ((at - i) / (j - i))[:, None]
             r = 1.0 - t

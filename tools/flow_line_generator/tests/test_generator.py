@@ -20,14 +20,34 @@ from flow_line_generator.settings import (CHOICES, GENERATOR_VERSION, LAYER_KEYS
 # SHA-256 of each preset's SVG. A change here means that old artwork would look different:
 # raise GENERATOR_VERSION and then update these.
 KNOWN = {
-    "Flow sheet": "931de725e55dedf32c1630ecd03b03bc4ea53031d93290c82dde4427b8519a92",
-    "Folded ribbons": "6ae262fe3437ca32c4c7739e478b06c8ecb712108b67fcfc7f5eabd9c81dd0e6",
-    "Pinned cloth": "f5346809c923f3eea6cef78e4eeecc1d69c5afde9de28b4d91eed88a1c519eda",
-    "Whirlpools": "ef8386937d103869f71f14eaddf2ac05fcd9cb39e0ecd6753f9b8a7e6f1da081",
-    "Layered folds": "7df1d9e6a71631d255503a6587b57272fd3460e07c5896aeb34683a767669fc7",
-    "Woven ribbons": "bcff2b5d3bc44ba0ba11df07a5c9637735229e533d29f4f32f5d09d2d6722d03",
-    "Fire": "e9f89c1cc060fd4d64df6a7d01160132e6206a4e5b1188ab5429d007fa8437bc",
-    "Smoke": "c737c3dcbe4ba3fa4b9058c96e7df99793d9df018f2eb0dbe69daf3cc5dbd0cb",
+    "Flow sheet": "61235156e2295c6059b79c7405e0f7ea8945a4bb4f33a637e57a7be93c949dde",
+    "Folded ribbons": "e5f68da7462d40bdcc27556b559517fcff1dbf79d20e8a9563b814a312cedfb1",
+    "Pinned cloth": "1963677ff281c7dc454c1de0d03c74651e4fcb912456517b4ea6a42cb2f98fb8",
+    "Whirlpools": "68d53c37bc80fcbd7bebf695383554c8de5f86aeb8d8c0925799ff81c4aa116a",
+    "Layered folds": "374ac4a8a1f91f612ceb8fe5c45b978675ae779a351d9105d772104dd868a1f5",
+    "Woven ribbons": "167f2d558284ae77e64318fdc6627a45cbc919b9f57d4c070bfaf72e4814d7ce",
+    "Fire": "4bc8cd148d8bdf08840c690ef4103e69da9e8f44b142db597342b3cc50232a51",
+    "Smoke": "eb9c11b80e6a4489cd1e16b0efd74cbd80278d3cef22764b4986a2831a30f613",
+    "Dunes": "512ffbc57085ef68b40b6c1032952aec7fd392d58e253293925427fec9d2d2ec",
+    "Mountains": "7e01edaa9c17480857cdbefb2648463fa14a42dde1c29502d7adde005c8435d5",
+    "Ocean": "ae58689fb30dbdbd4813091804709555d1ba8347dc3cd8f17ef4b02863b67564",
+    "Aurora": "03e9302f2ae8f436955a60366fc853c326d1e3a0646d276081feb07a445f5a16",
+    "Wood grain": "67d8d4b617e58f53a21ef76c139f782712d4300eec3f0352fe197bc224b8f326",
+    "Agave": "194703a017fd1ddb139908c693ed80826dda453021d5868096987c367af13ade",
+    "Hurricane": "4b2437723fc9da3ba8e3fd7d9563f5ee8b476d3ab90610adc51dd7c483837707",
+    "Op art": "f3eb5d6d61ce8146d05f53b310f084028e5e012b73542ab5e03fe6668e81ee63",
+    "Silk": "5b6fcf7154ab7d8c082606f203ab09457d3c9d3f08017b9616b30ef6c2826e26",
+    "Starry sky": "f838eacc118d4bd0877e02158b708857061371d8dec37c291f36f06c66732d31",
+    "Zen garden": "3fcf34ebb3765669c1073a31425be90867828080ac069e5df81107ad00d54427",
+    "Marbled paper": "43f4aea1f9c902a1b2a3b2f8076a290e86062cdb194d6462c49220efdb59284e",
+    "Art deco": "2fe4cb04f7673efe3bc37b535a42b4d7f34e568a4e9190d6c44ffb6d2b3e14a9",
+    "Brush strokes": "8fb85167b9f36e25fb254f4f50b641e88ae0ec0b6a78b14a6fcbfdebce319bc6",
+    "Pulse": "6508e9a0380c54afa2d594db29cee3d179af7ec711dfd0ce866cc692fa95411f",
+    "Sound wave": "160b953435e0cf2827a865902daa86d3195dcea77a73d3bf63157c261eba96f8",
+    "Magnetic field": "aa4d0aa477ffa56e626b5528dda801a6463098e3b11a1fa97b1534f517befdb6",
+    "Fibre optics": "41237cbce92c58c171c4d13f90d0a0794f98bd8e44640e8793bfac1cbe3a710e",
+    "Wind tunnel": "a56fc3e03d2d9f201393f3198450126f10387d9e022768bbf95095c41faac4be",
+    "Moiré": "34e19e68dca8ce34bb780caaa3494caf8d2c83a2932f6045397233f86d02b7d8",
 }
 
 
@@ -55,6 +75,17 @@ def random_art(number):
 
 def crossings(u):
     return int((np.diff(u, axis=0) < 0).sum())
+
+
+class PresetTests(unittest.TestCase):
+    def test_presets_draw_on_the_page_and_are_saved_as_they_are(self):
+        self.assertEqual(len(PRESETS), 28)
+        for name, preset in PRESETS.items():
+            with self.subTest(name):
+                art = preset()
+                self.assertEqual(Artwork.from_json(art.to_json())[0].to_json(), art.to_json())
+                self.assertFalse(art["name"] or art["artist"])
+                self.assertGreaterEqual(len(generate(art, draft=True).lines), 40)
 
 
 class SameEveryTimeTests(unittest.TestCase):
@@ -498,7 +529,7 @@ class SvgTests(unittest.TestCase):
             path = Path(folder, "x.svg")
             text = svg.to_svg(Artwork())
             for bad in ("<svg/>", text.replace('"seed":1', '"seed":"x"'), text.replace("generator_version", "v"),
-                        text.replace('"generator_version":1', '"generator_version":99'),
+                        text.replace(f'"generator_version":{GENERATOR_VERSION}', '"generator_version":99'),
                         text.replace('"swing":5.0', '"swing":NaN'), text.replace('"Sheet"', '"Other"')):
                 path.write_text(bad, encoding="utf-8")
                 with self.assertRaises(SettingsError):

@@ -16,7 +16,7 @@ tool on the `.bat` file to open it.
 
 ## Use
 
-1. Choose a **Preset** at the top, or press **Surprise me** for random settings and modifiers (paper,
+1. Choose a **Preset** at the top (28, by theme: basics, nature, art and technology), or press **Surprise me** for random settings and modifiers (paper,
    line width, name and artist stay; Undo brings the old artwork back).
 2. Press **New seed** until you like the drawing, then adjust the dropdowns and sliders on the left.
    Point at a setting to see what it does. A grey slider has no effect with the current choices.

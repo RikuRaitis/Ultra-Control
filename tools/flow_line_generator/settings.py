@@ -7,7 +7,8 @@ import json
 from .lettering import FONTS
 
 # Raise this when a change to the generator changes the drawing made from the same settings.
-GENERATOR_VERSION = 1
+# 2 (2026-12-31): curves in the SVG follow every generated point; version 1 could be 0.14 mm off in tight bends.
+GENERATOR_VERSION = 2
 MAX_MODIFIERS = 100
 MAX_LINES = 5000        # In all layers together.
 MAX_SEED = 999_999_999
@@ -41,7 +42,7 @@ class Slider:
     toggle: bool = False   # On or off: a checkbox.
 
     def clean(self, value):
-        value = round(min(max(float(value), self.low), self.high), self.decimals)
+        value = round(float(min(max(float(value), self.low), self.high)), self.decimals)
         return value if self.decimals else int(value)
 
 
