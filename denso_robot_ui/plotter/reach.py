@@ -745,10 +745,27 @@ class ReachPlanner:
             if best is None or drawn > best[0]:
                 best = (drawn, int(angle), int(wrist))
         _, base, wrist = best
+        guard = getattr(self.checker, "checker", None)
+
+        def allowed(line, angle):
+            """draws(), but where the quick test sees a collision the guard itself decides: the quick
+            test also refuses some poses that are only close."""
+            if not whole[line, angle, wrist]:
+                return False
+            hits = self.lines[line].hits[:, angle, wrist]
+            for sample in np.flatnonzero(hits > 0):
+                self._check_cancelled()
+                if guard.collisions(self.lines[line].joints[sample, angle, wrist].astype(float)):
+                    return False
+            hits[hits > 0] = 0
+            return True
         turns = []  # Per line, 5° steps from the pen angle of most lines.
         for line in range(count):
             step = next((d for d in sorted(range(-(angles // 2), angles // 2), key=abs)
                          if draws(line, (base + d) % angles, wrist)), None)
+            if step is None and guard is not None:
+                step = next((d for d in sorted(range(-(angles // 2), angles // 2), key=abs)
+                             if allowed(line, (base + d) % angles)), None)
             if step is None:
                 return None
             turns.append(step)

@@ -2,6 +2,7 @@
 import json
 import math
 from pathlib import Path
+from types import SimpleNamespace
 import unittest
 
 import numpy as np
@@ -217,6 +218,19 @@ class PlannerTests(unittest.TestCase):
         self.assertTrue(turned["travel"] or pieces[0]["line"] == 1)
         planner.lines[1].blocked[:] = True  # No angle draws it: plan() must look for its parts.
         self.assertIsNone(planner.line_plan())
+
+    def test_the_guard_decides_where_the_quick_test_sees_a_collision(self):
+        paths = [line((280, y, 0), (320, y + 15, 0)) for y in (-40, 0, 40)]
+
+        def plan(collisions):
+            class Quick:  # Sees a collision in every pose, as it may where parts are only close.
+                checker = SimpleNamespace(collisions=lambda joints: collisions)
+
+                def __call__(self, joints):
+                    return np.ones(len(joints), bool)
+            return self.planner(paths, checker=Quick()).line_plan()
+        self.assertEqual(sorted(piece["line"] for piece in plan([])["pieces"]), [0, 1, 2])
+        self.assertIsNone(plan([("tool", "J2")]))  # A real one: no angle draws the line.
 
     def test_turning_only_while_drawing_keeps_the_angle_in_the_air(self):
         paths = [line((330, -330, 0), (330, -30, 0)), line((330, 30, 0), (330, 330, 0))]

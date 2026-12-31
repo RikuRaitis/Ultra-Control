@@ -697,8 +697,9 @@ def solve_track_best(model, track, tool_offset_m, pen_axis, pen_direction, joint
 
     Independent of the arm's current pose: angles from `angles` are tried from a fixed
     start posture per entry of `wrists`, every other angle first and then the neighbours
-    of those that work. Each is screened on the move targets (fast) and scored by wrist
-    travel; the best are then solved in full, and `check(solution, first_only=…)` (the
+    of those that work; the rest only when none of these passes (2026-12-31: a drawing that fits
+    at 195° and 345° only was sent to the slow planner). Each is screened on the move targets
+    (fast) and scored by wrist travel; the best are then solved in full, and `check(solution, first_only=…)` (the
     self-collision check) marks problems and returns False when cancelled: candidates are
     checked to their first collision, the one reported in full. Returns the best solution
     that passes, else the best one only the check failed, else a full report of the first
@@ -814,9 +815,12 @@ def solve_track_best(model, track, tool_offset_m, pen_axis, pen_direction, joint
     if not screen_all([angle for index, angle in enumerate(angles) if angle not in tried and
                        working.intersection((angles[index - 1], angles[(index + 1) % len(angles)]))]):
         return None
-    # The wrist's two postures often travel the same: rounding must not choose between them (a run
-    # turns the wrist to the one nearest the arm anyway, nearest_wrist).
-    candidates.sort(key=lambda candidate: (round(candidate[0], 2), candidate[1]))
+
+    def by_travel(candidate):
+        # The wrist's two postures often travel the same: rounding must not choose between them (a run
+        # turns the wrist to the one nearest the arm anyway, nearest_wrist).
+        return round(candidate[0], 2), candidate[1]
+    candidates.sort(key=by_travel)
     collision_failure = None  # The best solution that only the check failed: the most useful report.
     unchecked = None  # Its marks before its check, which stopped at the first collision.
     solved = {}  # Candidates solved ahead, in a batch.
@@ -840,9 +844,19 @@ def solve_track_best(model, track, tool_offset_m, pen_axis, pen_direction, joint
             solved.update(zip(group, solutions))
         return solved.pop(number)
 
-    for number, (travel, angle, wrist, start, orientation) in enumerate(candidates):
+    number = -1
+    while True:
+        number += 1
         if cancelled():
             return None
+        if number == len(candidates):  # None passed: the angles not tried yet, before giving up.
+            rest = [angle for angle in angles if angle not in tried]
+            if rest and not screen_all(rest):
+                return None
+            candidates[number:] = sorted(candidates[number:], key=by_travel)
+            if number == len(candidates):
+                break
+        travel, angle, wrist, start, orientation = candidates[number]
         notify("start", stage="solve", angle=angle, wrist=wrist, joints=start)
         solution = mark(full(number))
         if solution is None:

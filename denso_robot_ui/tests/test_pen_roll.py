@@ -85,8 +85,20 @@ class PenAngleTests(unittest.TestCase):
         _, calls = self.search({180: (True, True, 5.0)})
         screened = [angle for angle, screen in calls if screen]
         self.assertEqual(screened, [0, 180, 90, 270])
-        _, calls = self.search({})
-        self.assertEqual([angle for angle, screen in calls if screen], [0, 180])
+
+    def test_the_other_angles_are_tried_before_giving_up(self):
+        # A drawing that fits at 195° and 345° only (robot settings of 2026-12-31): every other angle
+        # and their neighbours fail, and it went to the slow planner.
+        solution, calls = self.search({90: (True, True, 30.0), 270: (True, True, 20.0)})
+        self.assertEqual([angle for angle, screen in calls if screen], [0, 180, 90, 270])
+        self.assertTrue(solution.reachable)
+        self.assertEqual(solution.pen_angle_deg, 270.0)
+        # Also when an angle passes the screening but not the full solve.
+        angles = (0.0, 45.0, 90.0, 135.0, 180.0, 225.0, 270.0, 315.0)
+        with patch(f"{__name__}.ANGLES", angles):
+            solution, _ = self.search({0: (True, False, 5.0), 135: (True, True, 30.0)})
+        self.assertTrue(solution.reachable)
+        self.assertEqual(solution.pen_angle_deg, 135.0)
 
     def test_collision_check_failure_tries_the_next_best(self):
         def check(solution, first_only=False):
