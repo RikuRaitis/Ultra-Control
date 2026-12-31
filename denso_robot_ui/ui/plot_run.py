@@ -17,7 +17,7 @@ from ..plotter.resume import CannotContinue, last_drawing_move, resume_moves, st
 from ..plotter.solve import check_track_collisions
 from ..plotter.start_path import NoSafeStart, start_moves
 from ..plotter.timing import accel_mm_s2, accel_percent, speed_mm_s, speed_percent
-from ..plotter.track import MIN_MOVE_DEG, RobotMove
+from ..plotter.track import MIN_MOVE_DEG, RobotMove, shift_wrist
 from ..robot.command_list import controller_commands
 from ..robot.denso_client import pass_text
 
@@ -50,6 +50,11 @@ class PlotRunMixin:
     def plotting(self):
         sequence = self.window.sequence
         return sequence is not None and sequence["kind"] in PLOT_KINDS
+
+    @property
+    def plot_paused(self):
+        """The user paused the plot (not: it stopped on an error), and Continue is offered for it."""
+        return bool(self.interrupted and self.interrupted.get("paused") and self.window.execute_mode.isChecked())
 
     def plot_or_stop(self):
         if self.plotting:
@@ -244,18 +249,54 @@ class PlotRunMixin:
                 move.blend = False
         else:
             moves = lead + rest
-            if self.return_to_start.isChecked() and \
-                    np.abs(np.subtract(home.joints, moves[-1].joints)).max() >= MIN_MOVE_DEG:
-                # Back to the start pose (safe height above the first line) after the final lift.
-                # Its path is not in the precheck, so the worker checks it for self-collision (_start_run).
-                moves[-1].blend = moves[-1].ahead = False
-                end = moves[-1]
-                back = self._start_legs(end.joints, home, "return to start")
-                for move in back:
-                    move.point_index = end.point_index
-                moves += back
-                self._plan_back = len(back)
+            back = self._way_back(moves[-1], home)
+            moves += back
+            self._plan_back = len(back)
         return moves, *self._shares(moves)
+
+    def _way_back(self, end, home):
+        """Return to start: the moves from the plot's last move `end` back to the start pose `home` (safe height
+        above the first line); none with it off. They are not in the precheck, so the worker checks them for
+        self-collision (_start_run). `end` then stops. Raises NoSafeStart."""
+        if not self.return_to_start.isChecked() or \
+                np.abs(np.subtract(home.joints, end.joints)).max() < MIN_MOVE_DEG:
+            return []
+        end.blend = end.ahead = False
+        back = self._start_legs(end.joints, home, "return to start")
+        for move in back:
+            move.point_index = end.point_index
+        return back
+
+    def _join_settings(self):
+        """The settings that decide how a plot's moves join and whether it returns: they need no new toolpath."""
+        return (self.continuous.isChecked(), self.corner_stops.isChecked(), self.corner_pass_value(),
+                self.sharp_corner.value(), self.pen_change_blend.isChecked(), self.return_to_start.isChecked())
+
+    def _with_new_settings(self, run):
+        """The interrupted `run` with the speeds, blending, corners and Return to start as they are set now (user,
+        2026-12-31). The moves go to the same places; the way back is planned anew. Raises NoSafeStart."""
+        if (run["speeds"], run["joins"]) == (self.speeds_mm_s(), self._join_settings()):
+            return run
+        planned = self.robot_moves(self.solution)
+        shift_wrist(planned, *run["wrist"])
+        timed = self.timeline.durations if self.timeline is not None else []
+        durations = dict(zip(((m.point_index, m.label) for m in planned), timed))
+        now = {(m.point_index, m.label): m for m in planned}
+        end = len(run["moves"]) - run["back"]
+        moves = [dataclasses.replace(move) for move in run["moves"]]
+        for move in moves[run["lead"]:end]:  # One not in the plan, down in the middle of a line, stays as it is.
+            new = now.get((move.point_index, move.label))
+            if new is not None:
+                move.blend, move.ahead = new.blend, new.ahead
+        back = moves[end:]
+        if run["index"] < end:
+            back = self._way_back(moves[end - 1], planned[0])
+        elif back:  # Already on its way back: it goes on.
+            moves[end - 1].blend = moves[end - 1].ahead = False
+        moves = moves[:end] + back
+        return {**run, "moves": moves, "back": len(back), "speeds": self.speeds_mm_s(), "joins": self._join_settings(),
+                "durations": [durations.get((m.point_index, m.label)) if run["lead"] <= k < end else None
+                              for k, m in enumerate(moves)]}
 
     def _shares(self, moves):
         """(each move's % of the external speed, or None with one speed; the external speed)."""
@@ -401,7 +442,7 @@ class PlotRunMixin:
                                 durations=durations):
             return False  # Rejected (the window says why): no progress, no recording.
         self._run = {"moves": moves, "lead": lead, "back": back, "durations": durations, "speeds": self.speeds_mm_s(),
-                     "wrist": getattr(self, "_wrist_offsets", (False, 0.0, 0.0)), "offset": np.array(self.view.tool_offset)}
+                     "joins": self._join_settings(), "wrist": getattr(self, "_wrist_offsets", (False, 0.0, 0.0)), "offset": np.array(self.view.tool_offset)}
         self._plot_started = time.monotonic()
         self._start_progress(moves if plot else None)
         self._recording = None
@@ -480,6 +521,11 @@ class PlotRunMixin:
     def _resume(self):
         """Send what is left of the interrupted plot, from the arm's pose."""
         run, window = self.interrupted, self.window
+        try:
+            run = self._with_new_settings(run)
+        except NoSafeStart as exc:
+            window.message(f"Continue: {exc}", logging.WARNING)
+            return
         arm, frame = self._arm_joints(), self.frame()
         if np.abs(run["offset"] - np.asarray(self.view.tool_offset)).max() > 1e-6:
             window.message("Continue: the tool changed since the plot stopped; plot again from the start", logging.WARNING)
@@ -509,7 +555,7 @@ class PlotRunMixin:
         moves = legs + rest.moves
         shares, speed = self._shares(moves)
         durations = None
-        if run["durations"] is not None and run["speeds"] == self.speeds_mm_s():
+        if run["durations"] is not None:
             kept = run["durations"][rest.skipped:]
             durations = [None] * (len(moves) - len(kept)) + list(kept)
         self._wrist_offsets = run["wrist"]

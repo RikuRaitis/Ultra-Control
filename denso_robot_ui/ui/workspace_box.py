@@ -272,7 +272,7 @@ class WorkspaceMixin:
             self.window.tabs.setCurrentWidget(self.window.text_tab)
 
     def _locked(self):
-        return self.sim is not None or self.plotting
+        return self.sim is not None or self.plotting or self.plot_paused
 
     # ----- The merged drawing and the view -----
     def frame(self):

@@ -111,6 +111,7 @@ class PauseMixin:
         if what in ("simulation", "preview"):
             self.paused = None
             if what == "simulation":
+                self.plotter.simulate_new_settings()
                 kept["object"]["last"] = now
                 self.plotter.sim_timer.start()
             else:

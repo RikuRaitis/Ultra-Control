@@ -715,7 +715,7 @@ class PlotterTab(WorkspaceMixin, ToolpathStoreMixin, PlotRunMixin, QWidget):
         for signal in (self.corner_pass.valueChanged, self.corner_pass_scope.currentIndexChanged):
             signal.connect(lambda *_: self.show_moves() if self.solution is not None else None)
         self.corner_pass_scope.currentIndexChanged.connect(lambda *_: self._update_buttons())
-        self.setup_boxes = (file_box, plot_box, self.advanced, plot_to_box, start_box, self.travel_lift, self.start_lift)  # Locked while plotting.
+        self.setup_boxes = (file_box, plot_box, self.advanced, plot_to_box, start_box)  # Locked while plotting.
         # A slider left of every number field, the field editable on its right (user, 2026-12-18; the
         # AxisRow Pen Z keeps its own row).
         self.spin_sliders = add_sliders(self, skip=(self.pen_row.spin, self.corner_pass))
@@ -760,6 +760,23 @@ class PlotterTab(WorkspaceMixin, ToolpathStoreMixin, PlotRunMixin, QWidget):
             self.line_moves.setChecked(True)
         self._usable_state()
 
+    PAUSED_REASON = "Needs a new toolpath: press Stop first"
+
+    def _lock_while_paused(self, tags):
+        """A paused plot (user, 2026-12-31): what changes the toolpath is locked, so that Continue is not lost
+        by accident; speeds, blending, corners and Return to start can change (plot_run.py _with_new_settings)."""
+        free = not self.plot_paused
+        for widget in (self.rotate_along, self.skip_unreachable, self.paper_on, *self.paper_spins.values(),
+                       self.calibrate_button):
+            set_usable(tags, widget, free, self.PAUSED_REASON)
+        if free:
+            return  # The others are as _usable_state and refresh_buttons left them.
+        for widget in (self.free_curves, self.arc_moves, self.line_moves, self.tolerance, self.split_curve, self.turn_up,
+                       self.turn_drawing, self.change_config, self.travel_lift, self.start_lift):
+            set_usable(tags, widget, False, self.PAUSED_REASON)
+        if self.rotate_along.isChecked():
+            set_usable(tags, self.sharp_corner, False, self.PAUSED_REASON)
+
     def _usable_state(self, *_):
         """Settings that do nothing with the others as they are are greyed out, their tag saying
         why (2026-12-17; one place for every such rule)."""
@@ -794,6 +811,9 @@ class PlotterTab(WorkspaceMixin, ToolpathStoreMixin, PlotRunMixin, QWidget):
         set_usable(tags, self.split_curve, free and not along, not_along if along else "Needs Free curves")
         set_usable(tags, self.sharp_corner, along or (blending and (
             sharp_rounding or not rounding and self.corner_stops.isChecked())), "Not used now")
+        for widget in (self.travel_lift, self.start_lift):
+            set_usable(tags, widget, not self.plotting)
+        self._lock_while_paused(tags)
 
     def curve_mode(self):
         """The toolpath mode from the Move types: "spline" with free curves, else "arc" with
@@ -1421,7 +1441,7 @@ class PlotterTab(WorkspaceMixin, ToolpathStoreMixin, PlotRunMixin, QWidget):
 
     def handle_view_mouse(self, kind, ev):
         """Shift + mouse in the 3D view; returns True when the event was used."""
-        if self.sim is not None:
+        if self.sim is not None or self.plot_paused:
             return False
         if kind == "press" and ev.button() in (Qt.LeftButton, Qt.RightButton) and self._grab_paper(ev):
             return self._drag_paper(kind, ev)
@@ -1924,6 +1944,14 @@ class PlotterTab(WorkspaceMixin, ToolpathStoreMixin, PlotRunMixin, QWidget):
         self.window._start_preview([(m.joints, m.path) for m in legs], end, speed=travel,
                                    joint_speed=max(draw, travel), what="the return to start")
 
+    def simulate_new_settings(self):
+        """A paused simulation goes on: with the speeds and corners as they are now, from the same place."""
+        sim, timeline = self.sim, self.timeline
+        if sim is None or timeline is None or timeline is sim["timeline"]:
+            return
+        place = sim["timeline"].position(sim["t"])
+        sim.update(timeline=timeline, t=float(np.interp(place, timeline.index, timeline.times)), begin=self._start_time_s())
+
     def stop_simulation(self, text=None, keep=False):
         """`keep`: Stop pressed, the target stays where the simulation stopped, as the real arm does."""
         if self.sim is None:
@@ -1954,8 +1982,10 @@ class PlotterTab(WorkspaceMixin, ToolpathStoreMixin, PlotRunMixin, QWidget):
         self.start_button.setEnabled(self.can_simulate() and self.sim is None if simulating else self.can_plot())
         for box in self.setup_boxes:
             box.setEnabled(not plotting)
+        for box in (self.page_boxes["workspace"], self.page_boxes["start_from"]):
+            box.setEnabled(not plotting and not self.plot_paused)
         self._usable_state()  # The boxes above lock everything while plotting.
-        self.generate_button.setEnabled(self.drawing is not None and not plotting)
+        self.generate_button.setEnabled(self.drawing is not None and not plotting and not self.plot_paused)
         self.commands_button.setEnabled(self.solution is not None and self.solution.reachable and not busy)
 
     def can_simulate(self):

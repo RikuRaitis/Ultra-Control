@@ -79,6 +79,85 @@ class PauseTests(unittest.TestCase):
         self.wait_for(lambda: window.sequence is None, timeout=90)
         self.assertRegex(plotter.track_status.text(), r"^Plot complete", list(window.recent_messages)[-8:])
 
+    def test_settings_that_need_no_new_toolpath_change_in_a_pause(self):
+        window, plotter = self.window, self.plotter
+        for box in (plotter.continuous, plotter.return_to_start):
+            box.setChecked(True)
+        self.start_plot()
+        self.assertFalse(plotter.draw_speed.isEnabled())
+        self.pause_plot()
+        locked = (plotter.free_curves, plotter.tolerance, plotter.turn_up, plotter.rotate_along, plotter.skip_unreachable,
+                  plotter.travel_lift, plotter.start_lift, plotter.place_spins["x"], plotter.paper_on,
+                  plotter.generate_button, plotter.start_move, plotter.calibrate_button)
+        for widget in locked:
+            self.assertFalse(widget.isEnabled(), widget.accessibleName() or widget)
+        for widget in (plotter.draw_speed, plotter.travel_speed, plotter.plot_acceleration, plotter.continuous,
+                       plotter.corner_stops, plotter.return_to_start, plotter.speed_units, plotter.pen_row):
+            self.assertTrue(widget.isEnabled(), widget.accessibleName() or widget)
+        old, solution = plotter.interrupted, plotter.solution
+        draw = plotter.speeds_mm_s()[0]
+        plotter.draw_speed.setValue(plotter.draw_speed.value() / 2)
+        plotter.plot_acceleration.setValue(7)
+        plotter.continuous.setChecked(False)
+        plotter.return_to_start.setChecked(False)
+        self.assertIs(plotter.solution, solution)  # The toolpath is still there.
+        self.assertIs(plotter.interrupted, old)
+        sent = []
+        start = window.start_moves
+        window.start_moves = lambda *args, **kwargs: sent.append(kwargs) or start(*args, **kwargs)
+        window.move_or_stop()
+        self.wait_for(lambda: window.sequence is not None, timeout=10)
+        run = plotter._run
+        percent, _, acceleration = plotter.speed_percents()
+        self.assertAlmostEqual(run["speeds"][0], draw / 2, delta=0.5)
+        self.assertAlmostEqual(sent[0]["speed"], max(plotter.speed_percents()[:2]))
+        self.assertEqual(sent[0]["acceleration"], acceleration)
+        # The rest of the drawing, the same moves, and no way back to the start.
+        plan = plotter.robot_moves(solution)
+        rest = run["moves"][run["lead"] + 2:]
+        self.assertEqual([(m.label, m.point_index, m.blend, m.ahead) for m in rest],
+                         [(m.label, m.point_index, m.blend, m.ahead) for m in plan[len(plan) - len(rest):]])
+        self.assertEqual(run["back"], 0)
+        self.assertTrue(any(m.blend for m in old["moves"][old["lead"]:]))
+        durations = plotter.timeline.durations
+        self.assertEqual(run["durations"][-len(rest):], list(durations[len(durations) - len(rest):]))
+        self.wait_for(lambda: window.sequence is None, timeout=120)
+        self.assertRegex(plotter.track_status.text(), r"^Plot complete", list(window.recent_messages)[-8:])
+        for widget in locked[1:]:
+            if widget not in (plotter.tolerance, plotter.calibrate_button):
+                self.assertTrue(widget.isEnabled(), widget.accessibleName() or widget)
+
+    def test_return_to_start_can_be_turned_on_in_a_pause(self):
+        self.plotter.return_to_start.setChecked(False)
+        self.start_plot()
+        window, plotter = self.window, self.plotter
+        self.pause_plot()
+        plotter.return_to_start.setChecked(True)
+        window.move_or_stop()
+        self.wait_for(lambda: window.sequence is not None, timeout=10)
+        run = plotter._run
+        self.assertGreater(run["back"], 0)
+        self.assertEqual(run["moves"][-1].label, "return to start")
+        np.testing.assert_allclose(self.tip(run["moves"][-1].joints), self.tip(plotter.solution.joints[0]), atol=0.1)
+        self.wait_for(lambda: window.sequence is None, timeout=120)
+        self.assertRegex(plotter.track_status.text(), r"^Plot complete", list(window.recent_messages)[-8:])
+
+    def test_a_paused_simulation_goes_on_with_new_speeds(self):
+        self.generate()
+        window, plotter = self.window, self.plotter
+        window.simulate_mode.setChecked(True)
+        window.tabs.setCurrentWidget(plotter)
+        window.move_or_stop()
+        self.wait_for(lambda: plotter.sim["t"] > 0.5)
+        window.pause_action.trigger()
+        old, place = plotter.sim["timeline"], plotter.sim["timeline"].position(plotter.sim["t"])
+        plotter.draw_speed.setValue(plotter.draw_speed.value() / 4)
+        window.move_or_stop()
+        self.assertIs(plotter.sim["timeline"], plotter.timeline)
+        self.assertGreater(plotter.timeline.total_s, old.total_s)
+        self.assertAlmostEqual(plotter.timeline.position(plotter.sim["t"]), place, delta=0.5)
+        plotter.stop_simulation()
+
     def test_stop_ends_a_paused_plot(self):
         self.start_plot()
         self.pause_plot()

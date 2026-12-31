@@ -266,7 +266,9 @@ preferences and are not restored.
     *Pause*. The arm stops where it is and the button changes to *Continue*; its arrow offers
     *Stop*. The pen stays on the paper if it was drawing: jog Pen Z up if the ink bleeds, and
     Continue comes back to the same place. For plots, moves, point runs, Self-motion and
-    simulations.
+    simulations. While a plot is paused you can change the speeds, the acceleration, Blend moves,
+    the corner settings and Return to start; Continue uses them for the rest of the plot. Settings
+    that need a new toolpath are locked until you press Stop.
   - **After an error**: when a plot stops on an error, a small arrow appears beside the button
     at the bottom: *Stop* (the default) ends the plot; *Continue* goes on. Clear the error on
     the pendant first. Continue connects again if needed, starts RobSlave and turns the motors
